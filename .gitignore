@@ -1,0 +1,27 @@
+/target
+/plan
+.claude/
+*.swp
+.DS_Store
+# Internal project notes stay private; only the public MCP guide is tracked
+/docs/*
+!/docs/MCP.md
+!/docs/images/
+/dist/
+/graphify-out/
+
+# Never commit credentials, dumps or runtime config (the app keeps these in ~/.config)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ecdsa*
+id_ed25519*
+vault.json
+connections.json
+settings.json
+*.sql.gz
+/dumps/

@@ -1,0 +1,11 @@
+[package]
+name = "dbcraft-sql"
+description = "SQL text tools per dialect: tokenizer for highlighting, statement splitting, identifier quoting. No IO."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# internal (layer in brackets; a crate may only depend on lower layers)
+dbcraft-i18n = { path = "crates/i18n" }     # L0
+dbcraft-sql = { path = "crates/sql" }       # L1
+dbcraft-ui-egui = { path = "crates/ui-egui" } # L3
+# external
+# Date and time (chrono is unmaintained). Default features: system time zone, bundled tz database on Windows.
+jiff = { version = "1", features = ["serde"] }
+egui = "0.37"
+eframe = { version = "0.37", default-features = false }
+# PNG for screenshots.
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+todo = "deny"
+unreachable = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Keep target/ small: no debug info for dependencies, only line tables for our own crates
+# (enough for backtraces), no incremental cache in tests.
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+debug = false
+[profile.test]
+debug = "line-tables-only"
+incremental = false

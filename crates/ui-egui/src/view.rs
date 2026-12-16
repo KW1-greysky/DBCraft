@@ -1,0 +1,1425 @@
+//! Main window: title bar with menus, toolbar, connection tree, object tabs, bottom panel
+//! (jobs, history, log) and status bar.
+
+use dbcraft_i18n::{tr, trf};
+use egui::{
+    Align, Align2, Color32, CornerRadius, FontId, Id, Key, KeyboardShortcut, Layout, Margin, Modifiers, Order, Rect,
+    RichText, Sense, Stroke, TextEdit, Ui, pos2, vec2,
+};
+
+use crate::app::{App, BottomTab, JobState, MENUS, ObjRef, Tab, UI_COMMANDS, command_meta};
+use crate::demo::{self, DbKind, Mark};
+use crate::icons::{self, Icon};
+use crate::theme::{ThemeMode, Tokens};
+use crate::widgets;
+
+const TAB_H: f32 = 34.0;
+const TREE_ROW_H: f32 = 24.0;
+
+pub fn mark_color(t: &Tokens, m: Mark) -> Option<Color32> {
+    match m {
+        Mark::None => None,
+        Mark::Red => Some(t.danger),
+        Mark::Amber => Some(t.warning),
+        Mark::Green => Some(t.success),
+        Mark::Blue => Some(t.accent),
+    }
+}
+
+/// A group below a schema: id, label, icon and its items as (name, hint).
+type ObjectGroup<'a> = (&'a str, &'a str, Icon, Vec<(String, String)>);
+
+/// One visible row of the connection tree (built first, drawn second).
+struct TreeRow {
+    key: String,
+    depth: usize,
+    label: String,
+    hint: String,
+    icon: Icon,
+    icon_color: Color32,
+    expandable: bool,
+    expanded: bool,
+    muted: bool,
+    kind: RowKind,
+}
+
+#[derive(Clone)]
+enum RowKind {
+    Folder,
+    Conn(usize),
+    Container,
+    Table(ObjRef),
+    Object,
+}
+
+enum TreeAction {
+    Toggle(String, Option<usize>),
+    Select(String),
+    Open(ObjRef),
+    Run(&'static str, String),
+}
+
+impl App {
+    pub fn show(&mut self, ui: &mut Ui) {
+        let t = Tokens::for_theme(ui.ctx().theme());
+        let dt = f64::from(ui.input(|i| i.stable_dt).min(0.1));
+        if self.tick(dt) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        if let Some((_, until)) = &self.notice {
+            if self.now > *until {
+                self.notice = None;
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            }
+        }
+        if let Some(text) = self.clipboard.take() {
+            ui.ctx().copy_text(text);
+        }
+        self.shortcuts(ui);
+        if self.custom_frame {
+            window_frame(ui);
+        }
+
+        egui::Panel::top("menubar")
+            .frame(egui::Frame::new().fill(t.bg).inner_margin(Margin {
+                left: 12,
+                right: 6,
+                top: 0,
+                bottom: 0,
+            }))
+            .show_separator_line(false)
+            .exact_size(42.0)
+            .show(ui, |ui| self.title_bar(ui, &t));
+        egui::Panel::top("toolbar")
+            .frame(egui::Frame::new().fill(t.bg).inner_margin(Margin {
+                left: 10,
+                right: 12,
+                top: 0,
+                bottom: 8,
+            }))
+            .show_separator_line(false)
+            .show(ui, |ui| self.toolbar(ui, &t));
+        egui::Panel::bottom("status")
+            .frame(
+                egui::Frame::new()
+                    .fill(t.surface)
+                    .stroke(Stroke::new(1.0, t.border))
+                    .inner_margin(Margin::symmetric(12, 0)),
+            )
+            .show_separator_line(false)
+            .exact_size(28.0)
+            .show(ui, |ui| self.status_bar(ui, &t));
+        if self.sidebar_open {
+            egui::Panel::left("tree")
+                .frame(egui::Frame::new().fill(t.bg).inner_margin(Margin {
+                    left: 12,
+                    right: 0,
+                    top: 0,
+                    bottom: 10,
+                }))
+                .show_separator_line(false)
+                .resizable(true)
+                .default_size(280.0)
+                .size_range(220.0..=420.0)
+                .show(ui, |ui| self.sidebar(ui, &t));
+        }
+        if self.bottom_open {
+            egui::Panel::bottom("bottom")
+                .frame(egui::Frame::new().fill(t.bg).inner_margin(Margin {
+                    left: 10,
+                    right: 12,
+                    top: 0,
+                    bottom: 10,
+                }))
+                .show_separator_line(false)
+                .resizable(true)
+                .default_size(210.0)
+                .size_range(120.0..=480.0)
+                .show(ui, |ui| self.bottom_panel(ui, &t));
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(t.bg).inner_margin(Margin {
+                left: 10,
+                right: 12,
+                top: 0,
+                bottom: 10,
+            }))
+            .show(ui, |ui| self.tab_area(ui, &t));
+
+        self.palette_overlay(ui, &t);
+        self.dialogs(ui, &t);
+        self.notice_toast(ui, &t);
+
+        if self.quit_requested {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        ui.ctx().set_theme(self.theme.preference());
+    }
+
+    // ---- shortcuts ------------------------------------------------------------------------
+
+    fn shortcuts(&mut self, ui: &mut Ui) {
+        if self.dialog.is_some() || self.palette.is_some() {
+            return;
+        }
+        let cmd = Modifiers::COMMAND;
+        let shift = Modifiers::SHIFT;
+        // egui matches Shift loosely: Shift variants first (lesson from FTPCraft issue #4).
+        let table: [(Modifiers, Key, &str); 19] = [
+            (cmd | shift, Key::Enter, "query.runAll"),
+            (cmd, Key::Enter, "query.run"),
+            (cmd, Key::E, "query.explain"),
+            (cmd, Key::Space, "query.complete"),
+            (cmd, Key::K, "app.palette"),
+            (cmd, Key::N, "conn.new"),
+            (cmd, Key::T, "query.new"),
+            (cmd, Key::W, "tab.close"),
+            (Modifiers::CTRL, Key::Tab, "tab.next"),
+            (cmd, Key::B, "view.toggleSidebar"),
+            (cmd, Key::J, "view.toggleBottom"),
+            (cmd, Key::S, "data.apply"),
+            (cmd, Key::I, "data.addRow"),
+            (cmd, Key::Delete, "data.deleteRow"),
+            (cmd, Key::F, "data.filter"),
+            (cmd, Key::D, "table.design"),
+            (cmd, Key::Q, "app.quit"),
+            (Modifiers::NONE, Key::F5, "data.refresh"),
+            (cmd, Key::Comma, "app.about"),
+        ];
+        let mut fire = Vec::new();
+        ui.input_mut(|i| {
+            for (m, k, id) in table {
+                if i.consume_shortcut(&KeyboardShortcut::new(m, k)) {
+                    fire.push(id);
+                }
+            }
+        });
+        for id in fire {
+            if self.enabled(id) {
+                self.run(id);
+            }
+        }
+    }
+
+    // ---- title bar ------------------------------------------------------------------------
+
+    fn title_bar(&mut self, ui: &mut Ui, t: &Tokens) {
+        let bar = ui.max_rect();
+        let drag = ui.interact(bar, Id::unique("title_drag"), Sense::click_and_drag());
+        if self.custom_frame {
+            if drag.drag_started_by(egui::PointerButton::Primary) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if drag.double_clicked() {
+                let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+            }
+        }
+        ui.horizontal_centered(|ui| {
+            let w = &mut ui.visuals_mut().widgets;
+            w.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            w.inactive.bg_stroke = Stroke::NONE;
+            w.hovered.bg_stroke = Stroke::NONE;
+            w.hovered.weak_bg_fill = t.surface_alt;
+            w.open.bg_stroke = Stroke::NONE;
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().button_padding.x = 8.0;
+            logo(ui, t);
+            ui.add_space(6.0);
+            ui.label(RichText::new("DBCraft").strong().size(14.0));
+            ui.add_space(12.0);
+            for (menu, ids) in MENUS {
+                ui.menu_button(RichText::new(tr(menu)).color(t.text_muted), |ui| {
+                    ui.set_min_width(250.0);
+                    for id in *ids {
+                        if *id == "-" {
+                            ui.separator();
+                            continue;
+                        }
+                        let Some((label, shortcut)) = command_meta(id) else {
+                            continue;
+                        };
+                        let mut b = egui::Button::new(tr(label));
+                        if let Some(s) = shortcut {
+                            b = b.shortcut_text(s);
+                        }
+                        if ui.add_enabled(self.enabled(id), b).clicked() {
+                            self.run(id);
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.custom_frame {
+                    window_controls(ui, t);
+                    ui.add_space(10.0);
+                }
+                let (icon, tip) = match self.theme {
+                    ThemeMode::System => (Icon::Gear, tr("Theme: System (click for Light)")),
+                    ThemeMode::Light => (Icon::Sun, tr("Theme: Light (click for Dark)")),
+                    ThemeMode::Dark => (Icon::Moon, tr("Theme: Dark (click for System)")),
+                };
+                if icons::button(ui, t, icon, tip).clicked() {
+                    self.run("app.theme");
+                }
+                // Palette trigger styled like a search field.
+                let (rect, resp) = ui.allocate_exact_size(vec2(260.0, 26.0), Sense::click());
+                let resp = resp.on_hover_text(tr("Search commands, tables and connections"));
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr("Search…")));
+                ui.painter().rect(
+                    rect,
+                    t.r_small(),
+                    if resp.hovered() { t.surface_alt } else { t.surface },
+                    Stroke::new(1.0, t.border),
+                    egui::StrokeKind::Inside,
+                );
+                icons::paint(
+                    ui,
+                    Rect::from_center_size(rect.left_center() + vec2(15.0, 0.0), vec2(14.0, 14.0)),
+                    Icon::Search,
+                    t.text_muted,
+                );
+                ui.painter().text(
+                    rect.left_center() + vec2(28.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    tr("Search…"),
+                    FontId::proportional(12.5),
+                    t.text_muted,
+                );
+                ui.painter().text(
+                    rect.right_center() - vec2(10.0, 0.0),
+                    Align2::RIGHT_CENTER,
+                    "Ctrl+K",
+                    FontId::proportional(11.0),
+                    t.text_muted,
+                );
+                if resp.clicked() {
+                    self.run("app.palette");
+                }
+            });
+        });
+    }
+
+    // ---- toolbar --------------------------------------------------------------------------
+
+    fn toolbar(&mut self, ui: &mut Ui, t: &Tokens) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let items: [(Icon, &str, &'static str); 4] = [
+                (Icon::Plug, tr("New connection"), "conn.new"),
+                (Icon::Query, tr("New query"), "query.new"),
+                (Icon::Table, tr("Open table"), "table.open"),
+                (Icon::Design, tr("Design"), "table.design"),
+            ];
+            for (icon, label, id) in items {
+                if icons::tool(ui, t, icon, label, self.enabled(id)).clicked() {
+                    self.run(id);
+                }
+            }
+            widgets::vsep(ui, t);
+            let items: [(Icon, &str, &'static str); 3] = [
+                (Icon::Download, tr("Export"), "table.export"),
+                (Icon::Upload, tr("Import"), "table.import"),
+                (Icon::Database, tr("Dump"), "table.dump"),
+            ];
+            for (icon, label, id) in items {
+                if icons::tool(ui, t, icon, label, self.enabled(id)).clicked() {
+                    self.run(id);
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icons::button_ex(
+                    ui,
+                    t,
+                    Icon::Panel,
+                    tr("Show jobs and log (Ctrl+J)"),
+                    self.bottom_open,
+                    true,
+                )
+                .clicked()
+                {
+                    self.run("view.toggleBottom");
+                }
+                if icons::button_ex(
+                    ui,
+                    t,
+                    Icon::Sidebar,
+                    tr("Show connections (Ctrl+B)"),
+                    self.sidebar_open,
+                    true,
+                )
+                .clicked()
+                {
+                    self.run("view.toggleSidebar");
+                }
+            });
+        });
+    }
+
+    // ---- connection tree ------------------------------------------------------------------
+
+    fn tree_rows(&self, t: &Tokens) -> Vec<TreeRow> {
+        let filter = self.tree_filter.trim().to_lowercase();
+        let filtering = !filter.is_empty();
+        let mut rows = Vec::new();
+        let mut folders: Vec<Option<String>> = Vec::new();
+        for c in &self.conns {
+            if !folders.contains(&c.folder) {
+                folders.push(c.folder.clone());
+            }
+        }
+        // Connections without a folder come last.
+        folders.sort_by_key(Option::is_none);
+        for folder in folders {
+            let base = if let Some(f) = &folder {
+                rows.push(TreeRow {
+                    key: format!("f/{f}"),
+                    depth: 0,
+                    label: f.clone(),
+                    hint: String::new(),
+                    icon: Icon::Schema,
+                    icon_color: t.text_muted,
+                    expandable: false,
+                    expanded: true,
+                    muted: true,
+                    kind: RowKind::Folder,
+                });
+                1
+            } else {
+                0
+            };
+            for (ci, c) in self.conns.iter().enumerate().filter(|(_, c)| c.folder == folder) {
+                let ckey = format!("c/{ci}");
+                let open = c.online && (filtering || self.expanded.contains(&ckey));
+                rows.push(TreeRow {
+                    key: ckey.clone(),
+                    depth: base,
+                    label: c.name.clone(),
+                    hint: c.kind.label().to_string(),
+                    icon: Icon::Database,
+                    icon_color: mark_color(t, c.mark).unwrap_or(t.object),
+                    expandable: true,
+                    expanded: open,
+                    muted: !c.online,
+                    kind: RowKind::Conn(ci),
+                });
+                if !open {
+                    continue;
+                }
+                for db in &c.databases {
+                    let dkey = format!("{ckey}/{}", db.name);
+                    let dopen = filtering || self.expanded.contains(&dkey);
+                    rows.push(TreeRow {
+                        key: dkey.clone(),
+                        depth: base + 1,
+                        label: db.name.clone(),
+                        hint: String::new(),
+                        icon: Icon::Database,
+                        icon_color: t.text_muted,
+                        expandable: true,
+                        expanded: dopen,
+                        muted: false,
+                        kind: RowKind::Container,
+                    });
+                    if !dopen {
+                        continue;
+                    }
+                    for s in &db.schemas {
+                        let skey = format!("{dkey}/{}", s.name);
+                        let mut depth = base + 2;
+                        if c.kind.has_schemas() {
+                            let sopen = filtering || self.expanded.contains(&skey);
+                            rows.push(TreeRow {
+                                key: skey.clone(),
+                                depth,
+                                label: s.name.clone(),
+                                hint: tr("schema").into(),
+                                icon: Icon::Schema,
+                                icon_color: t.text_muted,
+                                expandable: true,
+                                expanded: sopen,
+                                muted: false,
+                                kind: RowKind::Container,
+                            });
+                            if !sopen {
+                                continue;
+                            }
+                            depth += 1;
+                        }
+                        let groups: [ObjectGroup; 5] = [
+                            (
+                                "tables",
+                                tr("Tables"),
+                                Icon::Table,
+                                s.tables
+                                    .iter()
+                                    .map(|tb| (tb.name.clone(), group_digits(tb.rows)))
+                                    .collect(),
+                            ),
+                            (
+                                "views",
+                                tr("Views"),
+                                Icon::View,
+                                s.views.iter().map(|v| (v.clone(), String::new())).collect(),
+                            ),
+                            (
+                                "procedures",
+                                tr("Procedures"),
+                                Icon::Procedure,
+                                s.procedures.iter().map(|v| (v.clone(), String::new())).collect(),
+                            ),
+                            (
+                                "functions",
+                                tr("Functions"),
+                                Icon::Function,
+                                s.functions.iter().map(|v| (v.clone(), String::new())).collect(),
+                            ),
+                            (
+                                "triggers",
+                                tr("Triggers"),
+                                Icon::Trigger,
+                                s.triggers.iter().map(|v| (v.clone(), String::new())).collect(),
+                            ),
+                        ];
+                        for (gid, glabel, icon, items) in groups {
+                            let items: Vec<_> = items
+                                .into_iter()
+                                .filter(|(n, _)| !filtering || n.to_lowercase().contains(&filter))
+                                .collect();
+                            if filtering && items.is_empty() {
+                                continue;
+                            }
+                            let gkey = format!("{skey}/{gid}");
+                            let gopen = filtering || self.expanded.contains(&gkey);
+                            rows.push(TreeRow {
+                                key: gkey.clone(),
+                                depth,
+                                label: glabel.to_string(),
+                                hint: items.len().to_string(),
+                                icon,
+                                icon_color: t.text_muted,
+                                expandable: !items.is_empty(),
+                                expanded: gopen,
+                                muted: false,
+                                kind: RowKind::Container,
+                            });
+                            if !gopen {
+                                continue;
+                            }
+                            for (name, hint) in items {
+                                let kind = if gid == "tables" {
+                                    RowKind::Table(ObjRef {
+                                        conn: ci,
+                                        db: db.name.clone(),
+                                        schema: s.name.clone(),
+                                        table: name.clone(),
+                                    })
+                                } else {
+                                    RowKind::Object
+                                };
+                                let key = match &kind {
+                                    RowKind::Table(o) => App::table_key(o),
+                                    _ => format!("{gkey}/{name}"),
+                                };
+                                rows.push(TreeRow {
+                                    key,
+                                    depth: depth + 1,
+                                    label: name,
+                                    hint,
+                                    icon,
+                                    icon_color: if gid == "tables" { t.object } else { t.text_muted },
+                                    expandable: false,
+                                    expanded: false,
+                                    muted: false,
+                                    kind,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui, t: &Tokens) {
+        t.card().show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        widgets::section_label(ui, t, tr("Connections"));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icons::button(ui, t, Icon::Plus, tr("New connection (Ctrl+N)")).clicked() {
+                                self.run("conn.new");
+                            }
+                        });
+                    });
+                    ui.add(
+                        TextEdit::singleline(&mut self.tree_filter)
+                            .hint_text(tr("Filter tables…"))
+                            .desired_width(f32::INFINITY),
+                    )
+                    .accessible_name(tr("Filter tables"));
+                });
+            let rows = self.tree_rows(t);
+            let mut actions = Vec::new();
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .id_salt("tree_scroll")
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for row in &rows {
+                        self.tree_row(ui, t, row, &mut actions);
+                    }
+                    ui.add_space(8.0);
+                });
+            for a in actions {
+                match a {
+                    TreeAction::Toggle(key, conn) => {
+                        if let Some(ci) = conn
+                            && self.conns.get(ci).is_some_and(|c| !c.online)
+                        {
+                            self.connect(ci);
+                        } else if !self.expanded.remove(&key) {
+                            self.expanded.insert(key);
+                        }
+                    }
+                    TreeAction::Select(key) => self.tree_sel = Some(key),
+                    TreeAction::Open(obj) => {
+                        self.tree_sel = Some(App::table_key(&obj));
+                        self.open_data(obj);
+                    }
+                    TreeAction::Run(id, key) => {
+                        self.tree_sel = Some(key);
+                        self.run(id);
+                    }
+                }
+            }
+        });
+    }
+
+    fn tree_row(&self, ui: &mut Ui, t: &Tokens, row: &TreeRow, actions: &mut Vec<TreeAction>) {
+        let w = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, TREE_ROW_H), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TreeItem, true, &row.label));
+        let selected = self.tree_sel.as_deref() == Some(row.key.as_str());
+        if selected {
+            ui.painter()
+                .rect_filled(rect.shrink2(vec2(4.0, 1.0)), t.r_small(), t.row_selected);
+        } else if resp.hovered() && !matches!(row.kind, RowKind::Folder) {
+            ui.painter()
+                .rect_filled(rect.shrink2(vec2(4.0, 1.0)), t.r_small(), t.row_hover);
+        }
+        let x0 = rect.left() + 8.0 + row.depth as f32 * 14.0;
+        if matches!(row.kind, RowKind::Folder) {
+            ui.painter().text(
+                pos2(x0, rect.center().y),
+                Align2::LEFT_CENTER,
+                row.label.to_uppercase(),
+                FontId::proportional(10.5),
+                t.text_muted,
+            );
+            return;
+        }
+        if row.expandable {
+            icons::paint(
+                ui,
+                Rect::from_center_size(pos2(x0 + 6.0, rect.center().y), vec2(12.0, 12.0)),
+                if row.expanded {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                },
+                t.text_muted,
+            );
+        }
+        let ix = x0 + 22.0;
+        icons::paint(
+            ui,
+            Rect::from_center_size(pos2(ix, rect.center().y), vec2(15.0, 15.0)),
+            row.icon,
+            if row.muted { t.text_muted } else { row.icon_color },
+        );
+        let mut right = rect.right() - 12.0;
+        let conn = match &row.kind {
+            RowKind::Conn(ci) => self.conns.get(*ci),
+            _ => None,
+        };
+        if let Some(c) = conn
+            && c.production
+        {
+            let g = ui
+                .painter()
+                .layout_no_wrap(tr("PROD").to_string(), FontId::proportional(9.5), t.danger);
+            let r = Rect::from_min_size(
+                pos2(right - g.size().x - 8.0, rect.center().y - g.size().y / 2.0 - 2.0),
+                g.size() + vec2(8.0, 4.0),
+            );
+            ui.painter()
+                .rect_filled(r, CornerRadius::same(3), t.danger.gamma_multiply(0.15));
+            ui.painter().galley(r.min + vec2(4.0, 2.0), g, t.danger);
+            right = r.left() - 6.0;
+        }
+        if !row.hint.is_empty() {
+            let g = ui
+                .painter()
+                .layout_no_wrap(row.hint.clone(), FontId::proportional(11.0), t.text_muted);
+            right -= g.size().x;
+            ui.painter()
+                .galley(pos2(right, rect.center().y - g.size().y / 2.0), g, t.text_muted);
+            right -= 8.0;
+        }
+        let text_col = if row.muted { t.text_muted } else { t.text };
+        let label_rect = Rect::from_min_max(pos2(ix + 12.0, rect.top()), pos2(right.max(ix + 40.0), rect.bottom()));
+        ui.painter().with_clip_rect(label_rect).text(
+            pos2(ix + 13.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            &row.label,
+            FontId::proportional(13.0),
+            text_col,
+        );
+
+        let conn_idx = match &row.kind {
+            RowKind::Conn(ci) => Some(*ci),
+            _ => None,
+        };
+        if resp.clicked() {
+            match &row.kind {
+                RowKind::Table(_) | RowKind::Object => actions.push(TreeAction::Select(row.key.clone())),
+                _ => {
+                    actions.push(TreeAction::Select(row.key.clone()));
+                    if row.expandable {
+                        actions.push(TreeAction::Toggle(row.key.clone(), conn_idx));
+                    }
+                }
+            }
+        }
+        if resp.double_clicked()
+            && let RowKind::Table(obj) = &row.kind
+        {
+            actions.push(TreeAction::Open(obj.clone()));
+        }
+        let key = row.key.clone();
+        match &row.kind {
+            RowKind::Table(obj) => {
+                let obj = obj.clone();
+                resp.context_menu(|ui| {
+                    ui.set_min_width(220.0);
+                    if ui.button(tr("Open table")).clicked() {
+                        actions.push(TreeAction::Open(obj.clone()));
+                        ui.close();
+                    }
+                    for id in [
+                        "table.design",
+                        "table.newQuery",
+                        "-",
+                        "table.export",
+                        "table.import",
+                        "-",
+                        "table.drop",
+                    ] {
+                        if id == "-" {
+                            ui.separator();
+                        } else if let Some((label, _)) = command_meta(id)
+                            && ui.button(tr(label)).clicked()
+                        {
+                            actions.push(TreeAction::Run(id, key.clone()));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button(tr("Copy name")).clicked() {
+                        ui.ctx().copy_text(obj.table.clone());
+                        ui.close();
+                    }
+                });
+            }
+            RowKind::Conn(ci) => {
+                let online = self.conns.get(*ci).is_some_and(|c| c.online);
+                resp.context_menu(|ui| {
+                    ui.set_min_width(220.0);
+                    let ids: &[&'static str] = if online {
+                        &["query.new", "-", "conn.edit", "conn.disconnect"]
+                    } else {
+                        &["conn.connect", "-", "conn.edit"]
+                    };
+                    for id in ids {
+                        if *id == "-" {
+                            ui.separator();
+                        } else if let Some((label, _)) = command_meta(id)
+                            && ui.button(tr(label)).clicked()
+                        {
+                            actions.push(TreeAction::Run(id, key.clone()));
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+
+    // ---- tabs -----------------------------------------------------------------------------
+
+    fn tab_area(&mut self, ui: &mut Ui, t: &Tokens) {
+        t.card().show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            if self.tabs.is_empty() {
+                self.welcome(ui, t);
+                return;
+            }
+            self.tab_bar(ui, t);
+            let prod = self
+                .active_conn()
+                .and_then(|c| self.conns.get(c))
+                .is_some_and(|c| c.production);
+            if prod {
+                // Production: a red line under the tab bar plus a text badge in the tab toolbar.
+                let r = ui.max_rect();
+                ui.painter().rect_filled(
+                    Rect::from_min_size(pos2(r.left(), ui.cursor().top()), vec2(r.width(), 2.0)),
+                    CornerRadius::ZERO,
+                    t.danger,
+                );
+            }
+            let i = self.active;
+            match self.tabs.get(i) {
+                Some(Tab::Data(_)) => crate::grid::data_tab(self, ui, t),
+                Some(Tab::Query(_)) => crate::editor::query_tab(self, ui, t),
+                Some(Tab::Design(_)) => crate::design::design_tab(self, ui, t),
+                None => {}
+            }
+        });
+    }
+
+    fn tab_bar(&mut self, ui: &mut Ui, t: &Tokens) {
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), TAB_H), Sense::hover());
+        ui.painter()
+            .line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, t.border));
+        let mut x = bar.left() + 6.0;
+        let mut activate = None;
+        let mut close = None;
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let title = tab.title();
+            let conn = self.conns.get(tab.conn());
+            let icon = match tab {
+                Tab::Data(_) => Icon::Table,
+                Tab::Query(_) => Icon::Query,
+                Tab::Design(_) => Icon::Design,
+            };
+            let g = ui
+                .painter()
+                .layout_no_wrap(title.clone(), FontId::proportional(13.0), t.text);
+            let w = (g.size().x + 74.0).min(240.0);
+            if x + w > bar.right() {
+                break;
+            }
+            let r = Rect::from_min_size(pos2(x, bar.top() + 4.0), vec2(w, TAB_H - 4.0));
+            let resp = ui.interact(r, Id::unique(("tab", i)), Sense::click());
+            let label = match conn {
+                Some(c) => format!("{title} ({})", c.name),
+                None => title.clone(),
+            };
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Tab, true, &label));
+            let active = i == self.active;
+            if active {
+                ui.painter().rect_filled(
+                    r,
+                    CornerRadius {
+                        nw: 6,
+                        ne: 6,
+                        sw: 0,
+                        se: 0,
+                    },
+                    t.surface_alt,
+                );
+                ui.painter().rect_filled(
+                    Rect::from_min_max(pos2(r.left(), r.bottom() - 2.0), r.right_bottom()),
+                    CornerRadius::ZERO,
+                    t.accent,
+                );
+            } else if resp.hovered() {
+                ui.painter().rect_filled(r, CornerRadius::same(6), t.row_hover);
+            }
+            let mut ix = r.left() + 10.0;
+            if let Some(col) = conn.and_then(|c| mark_color(t, c.mark)) {
+                ui.painter().rect_filled(
+                    Rect::from_min_size(pos2(r.left() + 3.0, r.top() + 7.0), vec2(3.0, r.height() - 14.0)),
+                    CornerRadius::same(2),
+                    col,
+                );
+                ix += 2.0;
+            }
+            icons::paint(
+                ui,
+                Rect::from_min_size(pos2(ix, r.center().y - 7.0), vec2(14.0, 14.0)),
+                icon,
+                if active { t.accent } else { t.text_muted },
+            );
+            let text_col = if active { t.text } else { t.text_muted };
+            let clip = Rect::from_min_max(pos2(ix + 20.0, r.top()), pos2(r.right() - 28.0, r.bottom()));
+            ui.painter().with_clip_rect(clip).text(
+                pos2(ix + 20.0, r.center().y),
+                Align2::LEFT_CENTER,
+                &title,
+                FontId::proportional(13.0),
+                text_col,
+            );
+            // Unsaved: a dot instead of the close cross until hovered.
+            let cr = Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(18.0, 18.0));
+            let cresp = ui.interact(cr, Id::unique(("tab_close", i)), Sense::click());
+            cresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr("Close tab")));
+            if tab.dirty() && !cresp.hovered() {
+                ui.painter().circle_filled(cr.center(), 3.5, t.warning);
+            } else if resp.hovered() || active || cresp.hovered() {
+                if cresp.hovered() {
+                    ui.painter().rect_filled(cr, CornerRadius::same(4), t.border);
+                }
+                icons::paint(ui, cr.shrink(4.0), Icon::Close, t.text_muted);
+            }
+            if cresp.clicked() || resp.middle_clicked() {
+                close = Some(i);
+            } else if resp.clicked() {
+                activate = Some(i);
+            }
+            x += w + 2.0;
+        }
+        let pr = Rect::from_min_size(pos2(x + 2.0, bar.top() + 6.0), vec2(26.0, 24.0));
+        if pr.right() <= bar.right() {
+            let presp = ui.interact(pr, Id::unique("tab_plus"), Sense::click());
+            presp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr("New query")));
+            if presp.hovered() {
+                ui.painter().rect_filled(pr, t.r_small(), t.surface_alt);
+            }
+            icons::paint(ui, pr.shrink(6.0), Icon::Plus, t.text_muted);
+            if presp.on_hover_text(tr("New query (Ctrl+T)")).clicked() && self.enabled("query.new") {
+                self.run("query.new");
+            }
+        }
+        if let Some(i) = activate {
+            self.active = i;
+        }
+        if let Some(i) = close {
+            self.close_tab(i);
+        }
+    }
+
+    fn welcome(&mut self, ui: &mut Ui, t: &Tokens) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() * 0.25);
+            let (r, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
+            ui.painter().rect_filled(r, CornerRadius::same(14), t.accent_soft);
+            icons::paint(ui, r.shrink(14.0), Icon::Database, t.accent);
+            ui.add_space(12.0);
+            ui.label(RichText::new(tr("No table open")).size(18.0).strong());
+            ui.label(widgets::muted(
+                t,
+                tr("Double-click a table in the tree, or open a query with Ctrl+T."),
+            ));
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                let w = 300.0;
+                ui.add_space((ui.available_width() - w).max(0.0) / 2.0);
+                if widgets::primary(ui, t, tr("New connection…")).clicked() {
+                    self.run("conn.new");
+                }
+                if widgets::secondary(ui, t, tr("New query")).clicked() && self.enabled("query.new") {
+                    self.run("query.new");
+                }
+            });
+        });
+    }
+
+    // ---- bottom panel ---------------------------------------------------------------------
+
+    fn bottom_panel(&mut self, ui: &mut Ui, t: &Tokens) {
+        t.card().show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let running = self.jobs.iter().filter(|j| j.state == JobState::Running).count();
+                        let jobs_label = if running > 0 {
+                            trf("Jobs ({n})", &[("n", &running.to_string())])
+                        } else {
+                            tr("Jobs").to_string()
+                        };
+                        let mut tab = self.bottom_tab;
+                        let opts = [
+                            (BottomTab::Jobs, jobs_label.as_str()),
+                            (BottomTab::History, tr("History")),
+                            (BottomTab::Log, tr("Log")),
+                        ];
+                        if widgets::segmented(ui, t, &mut tab, &opts) {
+                            self.bottom_tab = tab;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icons::button(ui, t, Icon::Close, tr("Hide panel")).clicked() {
+                                self.bottom_open = false;
+                            }
+                        });
+                    });
+                });
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .id_salt("bottom_scroll")
+                .show(ui, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(Margin::symmetric(12, 4))
+                        .show(ui, |ui| match self.bottom_tab {
+                            BottomTab::Jobs => self.jobs_list(ui, t),
+                            BottomTab::History => history_list(ui, t),
+                            BottomTab::Log => log_list(ui, t),
+                        });
+                });
+        });
+    }
+
+    fn jobs_list(&mut self, ui: &mut Ui, t: &Tokens) {
+        if self.jobs.is_empty() {
+            ui.label(widgets::muted(
+                t,
+                tr("No jobs. Exports, imports and dumps run here with progress."),
+            ));
+            return;
+        }
+        let mut remove = None;
+        for (i, j) in self.jobs.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let (icon, col, state) = match j.state {
+                    JobState::Running => (Icon::Refresh, t.accent, tr("running")),
+                    JobState::Done => (Icon::Check, t.success, tr("done")),
+                    JobState::Failed => (Icon::Warning, t.danger, tr("failed")),
+                };
+                icons::show(ui, icon, 16.0, col);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&j.label).strong());
+                        widgets::badge(ui, t, state, col);
+                    });
+                    ui.label(widgets::muted(t, &j.detail).size(12.0));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let tip = if j.state == JobState::Running {
+                        tr("Cancel")
+                    } else {
+                        tr("Remove")
+                    };
+                    if icons::button(ui, t, Icon::Close, tip).clicked() {
+                        remove = Some(i);
+                    }
+                    ui.label(widgets::muted(t, format!("{:.0} %", j.progress * 100.0)));
+                    widgets::progress(ui, t, 180.0, j.progress, col);
+                });
+            });
+            ui.add_space(6.0);
+        }
+        if let Some(i) = remove {
+            self.jobs.remove(i);
+        }
+    }
+
+    // ---- status bar -----------------------------------------------------------------------
+
+    fn status_bar(&mut self, ui: &mut Ui, t: &Tokens) {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let conn = self.active_conn().and_then(|c| self.conns.get(c));
+            match conn {
+                Some(c) => {
+                    let (dot, state) = if c.online {
+                        (t.success, tr("connected"))
+                    } else {
+                        (t.text_muted, tr("offline"))
+                    };
+                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 4.0, dot);
+                    ui.label(RichText::new(&c.name).strong().size(12.0));
+                    ui.label(widgets::muted(t, format!("{state} · {}", c.version)).size(12.0));
+                    ui.add_space(4.0);
+                    let (icon, text, col) = if c.tls {
+                        (Icon::Lock, tr("TLS 1.3"), t.success)
+                    } else {
+                        (Icon::Unlock, tr("unencrypted"), t.warning)
+                    };
+                    icons::show(ui, icon, 12.0, col);
+                    ui.label(RichText::new(text).size(12.0).color(col));
+                    if c.ssh.is_some() {
+                        icons::show(ui, Icon::Tunnel, 12.0, t.text_muted);
+                        ui.label(widgets::muted(t, tr("SSH tunnel")).size(12.0));
+                    }
+                    if c.production {
+                        widgets::badge(ui, t, tr("PRODUCTION"), t.danger);
+                    }
+                    if c.agent != demo::AgentAccess::None {
+                        icons::show(ui, Icon::Agent, 12.0, t.text_muted);
+                        let a = if c.agent == demo::AgentAccess::ReadOnly {
+                            tr("Agents: read only")
+                        } else {
+                            tr("Agents: read and write")
+                        };
+                        ui.label(widgets::muted(t, a).size(12.0));
+                    }
+                }
+                None => {
+                    ui.label(widgets::muted(t, tr("No connection in use")).size(12.0));
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                widgets::badge(ui, t, tr("Clickdummy: simulated data"), t.warning);
+                if let Some(Tab::Query(q)) = self.active_tab() {
+                    if q.open_tx {
+                        widgets::badge(ui, t, tr("Transaction open"), t.warning);
+                    } else if q.autocommit {
+                        ui.label(widgets::muted(t, tr("Auto-commit")).size(12.0));
+                    }
+                }
+            });
+        });
+    }
+
+    // ---- palette --------------------------------------------------------------------------
+
+    fn palette_overlay(&mut self, ui: &mut Ui, t: &Tokens) {
+        let Some(mut pal) = self.palette.take() else { return };
+        let ctx = ui.ctx().clone();
+        let screen = ctx.content_rect();
+        let bd = egui::Area::new(Id::unique("palette_backdrop"))
+            .order(Order::Middle)
+            .fixed_pos(screen.min)
+            .show(&ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    r,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(if t.dark { 110 } else { 60 }),
+                );
+                resp
+            });
+        let mut close = bd.inner.clicked() || ctx.input(|i| i.key_pressed(Key::Escape));
+
+        enum Target {
+            Command(&'static str),
+            Table(ObjRef),
+            Connect(usize),
+        }
+        let q = pal.query.to_lowercase();
+        let mut items: Vec<(Icon, String, String, Target)> = Vec::new();
+        for (ci, c) in self.conns.iter().enumerate() {
+            if c.online {
+                for db in &c.databases {
+                    for s in &db.schemas {
+                        for tb in &s.tables {
+                            let obj = ObjRef {
+                                conn: ci,
+                                db: db.name.clone(),
+                                schema: s.name.clone(),
+                                table: tb.name.clone(),
+                            };
+                            items.push((Icon::Table, obj.qualified(), c.name.clone(), Target::Table(obj)));
+                        }
+                    }
+                }
+            } else {
+                items.push((
+                    Icon::Plug,
+                    trf("Connect: {name}", &[("name", &c.name)]),
+                    c.host.clone(),
+                    Target::Connect(ci),
+                ));
+            }
+        }
+        for c in UI_COMMANDS {
+            if c.id != "app.palette" && self.enabled(c.id) {
+                items.push((
+                    Icon::ChevronRight,
+                    tr(c.label).to_string(),
+                    c.shortcut.unwrap_or_default().to_string(),
+                    Target::Command(c.id),
+                ));
+            }
+        }
+        let items: Vec<_> = items
+            .into_iter()
+            .filter(|(_, label, hint, _)| {
+                q.split_whitespace()
+                    .all(|w| label.to_lowercase().contains(w) || hint.to_lowercase().contains(w))
+            })
+            .take(10)
+            .collect();
+        let (down, up, enter) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::Enter),
+            )
+        });
+        if down {
+            pal.selected = (pal.selected + 1).min(items.len().saturating_sub(1));
+        }
+        if up {
+            pal.selected = pal.selected.saturating_sub(1);
+        }
+        pal.selected = pal.selected.min(items.len().saturating_sub(1));
+        let mut chosen = None;
+        egui::Area::new(Id::unique("palette"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_TOP, vec2(0.0, 70.0))
+            .show(&ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(t.surface)
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(600.0);
+                        ui.horizontal(|ui| {
+                            icons::show(ui, Icon::Search, 16.0, t.text_muted);
+                            let r = ui
+                                .add(
+                                    TextEdit::singleline(&mut pal.query)
+                                        .hint_text(tr("Table, command or connection …"))
+                                        .frame(egui::Frame::NONE)
+                                        .font(FontId::proportional(15.0))
+                                        .desired_width(f32::INFINITY),
+                                )
+                                .accessible_name(tr("Search"));
+                            r.request_focus();
+                            if r.changed() {
+                                pal.selected = 0;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.separator();
+                        if items.is_empty() {
+                            ui.add_space(8.0);
+                            ui.label(widgets::muted(t, tr("No matches")));
+                            ui.add_space(8.0);
+                        }
+                        for (i, (icon, label, hint, _)) in items.iter().enumerate() {
+                            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+                            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+                            if resp.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+                                pal.selected = i;
+                            }
+                            if i == pal.selected {
+                                ui.painter().rect_filled(r, t.r_small(), t.accent_soft);
+                            }
+                            icons::paint(
+                                ui,
+                                Rect::from_center_size(r.left_center() + vec2(14.0, 0.0), vec2(14.0, 14.0)),
+                                *icon,
+                                t.text_muted,
+                            );
+                            ui.painter().text(
+                                r.left_center() + vec2(32.0, 0.0),
+                                Align2::LEFT_CENTER,
+                                label,
+                                FontId::proportional(13.5),
+                                t.text,
+                            );
+                            ui.painter().text(
+                                r.right_center() - vec2(10.0, 0.0),
+                                Align2::RIGHT_CENTER,
+                                hint,
+                                FontId::proportional(12.0),
+                                t.text_muted,
+                            );
+                            if resp.clicked() {
+                                chosen = Some(i);
+                            }
+                        }
+                    });
+            });
+        if enter && !items.is_empty() {
+            chosen = Some(pal.selected);
+        }
+        if let Some(i) = chosen
+            && let Some((_, _, _, target)) = items.into_iter().nth(i)
+        {
+            close = true;
+            match target {
+                Target::Command(id) => self.run(id),
+                Target::Table(obj) => {
+                    self.tree_sel = Some(App::table_key(&obj));
+                    self.open_data(obj);
+                }
+                Target::Connect(ci) => self.connect(ci),
+            }
+        }
+        if !close {
+            // A command may have opened another palette (it cannot), keep ours.
+            self.palette = Some(pal);
+        }
+    }
+
+    fn notice_toast(&mut self, ui: &mut Ui, t: &Tokens) {
+        let Some((text, _)) = &self.notice else { return };
+        let text = text.clone();
+        egui::Area::new(Id::unique("notice"))
+            .order(Order::Tooltip)
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -40.0))
+            .interactable(false)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(t.surface)
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            icons::show(ui, Icon::Check, 14.0, t.accent);
+                            ui.label(text);
+                        });
+                    });
+            });
+    }
+}
+
+fn history_list(ui: &mut Ui, t: &Tokens) {
+    egui::Grid::new("history")
+        .num_columns(5)
+        .spacing(vec2(16.0, 6.0))
+        .show(ui, |ui| {
+            for h in [
+                tr("Time"),
+                tr("Connection"),
+                tr("Statement"),
+                tr("Duration"),
+                tr("Result"),
+            ] {
+                ui.label(widgets::muted(t, h).size(11.5).strong());
+            }
+            ui.end_row();
+            for (time, conn, sql, ms, result) in demo::history() {
+                ui.label(widgets::muted(t, time).monospace());
+                ui.label(conn);
+                ui.label(RichText::new(sql).monospace().size(12.0));
+                ui.label(widgets::muted(t, format!("{ms} ms")));
+                ui.label(widgets::muted(t, result));
+                ui.end_row();
+            }
+        });
+}
+
+fn log_list(ui: &mut Ui, t: &Tokens) {
+    for (time, conn, text) in demo::log() {
+        ui.horizontal(|ui| {
+            ui.label(widgets::muted(t, time).monospace().size(12.0));
+            ui.label(RichText::new(conn).size(12.0).color(t.accent));
+            ui.label(RichText::new(text).monospace().size(12.0));
+        });
+    }
+}
+
+/// `48 213` (thin groups, locale-neutral).
+pub fn group_digits(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(if dbcraft_i18n::lang() == dbcraft_i18n::Lang::De {
+                '.'
+            } else {
+                ','
+            });
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Kind label for the connection dialog.
+pub fn kind_options() -> [(DbKind, &'static str); 3] {
+    [
+        (DbKind::MySql, DbKind::MySql.label()),
+        (DbKind::MariaDb, DbKind::MariaDb.label()),
+        (DbKind::MsSql, DbKind::MsSql.label()),
+    ]
+}
+
+/// Resize handles along the window edges, needed without the system frame.
+fn window_frame(ui: &mut Ui) {
+    use egui::{CursorIcon as C, ResizeDirection as R};
+    let ctx = ui.ctx().clone();
+    let (maximized, fullscreen) = ctx.input(|i| {
+        (
+            i.viewport().maximized.unwrap_or(false),
+            i.viewport().fullscreen.unwrap_or(false),
+        )
+    });
+    if maximized || fullscreen {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let Some(p) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let m = 5.0;
+    let (l, r, top, b) = (
+        p.x - screen.left() < m,
+        screen.right() - p.x < m,
+        p.y - screen.top() < m,
+        screen.bottom() - p.y < m,
+    );
+    let dir = match (l, r, top, b) {
+        (true, _, true, _) => Some((R::NorthWest, C::ResizeNorthWest)),
+        (_, true, true, _) => Some((R::NorthEast, C::ResizeNorthEast)),
+        (true, _, _, true) => Some((R::SouthWest, C::ResizeSouthWest)),
+        (_, true, _, true) => Some((R::SouthEast, C::ResizeSouthEast)),
+        (true, ..) => Some((R::West, C::ResizeWest)),
+        (_, true, ..) => Some((R::East, C::ResizeEast)),
+        (_, _, true, _) => Some((R::North, C::ResizeNorth)),
+        (.., true) => Some((R::South, C::ResizeSouth)),
+        _ => None,
+    };
+    if let Some((dir, cursor)) = dir {
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+        }
+    }
+}
+
+fn window_controls(ui: &mut Ui, t: &Tokens) {
+    ui.spacing_mut().item_spacing.x = 0.0;
+    let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+    let ctx = ui.ctx().clone();
+    let button = |ui: &mut Ui, icon: Icon, label: &str, close: bool| -> bool {
+        let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 28.0), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        let hovered = resp.hovered();
+        let (bg, fg) = match (close, hovered) {
+            (true, true) => (Color32::from_rgb(0xd9, 0x3b, 0x30), Color32::WHITE),
+            (false, true) => (t.surface_alt, t.text),
+            _ => (Color32::TRANSPARENT, t.text_muted),
+        };
+        ui.painter().rect_filled(rect, t.r_small(), bg);
+        icons::paint(ui, Rect::from_center_size(rect.center(), vec2(14.0, 14.0)), icon, fg);
+        resp.on_hover_text(label).clicked()
+    };
+    if button(ui, Icon::Close, tr("Close"), true) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+    let (icon, label) = if maximized {
+        (Icon::WinRestore, tr("Restore"))
+    } else {
+        (Icon::WinMaximize, tr("Maximize"))
+    };
+    if button(ui, icon, label, false) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    }
+    if button(ui, Icon::WinMinimize, tr("Minimize"), false) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    }
+}
+
+fn logo(ui: &mut Ui, t: &Tokens) {
+    let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+    ui.painter().rect_filled(r, CornerRadius::same(6), t.accent_fill);
+    icons::paint(ui, r.shrink(4.0), Icon::Database, t.on_accent);
+}

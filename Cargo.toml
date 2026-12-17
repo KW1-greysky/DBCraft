@@ -9,10 +9,15 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 # internal (layer in brackets; a crate may only depend on lower layers)
+dbcraft-core = { path = "crates/core" }     # L0
 dbcraft-i18n = { path = "crates/i18n" }     # L0
-dbcraft-sql = { path = "crates/sql" }       # L1
+dbcraft-sql = { path = "crates/sql" }       # L1 (text tools, uses core)
+dbcraft-driver = { path = "crates/driver" } # L1 (uses sql for the demo database)
+dbcraft-engine = { path = "crates/engine" } # L2
 dbcraft-ui-egui = { path = "crates/ui-egui" } # L3
 # external
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # Date and time (chrono is unmaintained). Default features: system time zone, bundled tz database on Windows.
 jiff = { version = "1", features = ["serde"] }
 egui = "0.37"

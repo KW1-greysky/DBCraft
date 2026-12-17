@@ -1,10 +1,8 @@
-//! DBCraft user interface (egui).
-//!
-//! Clickdummy stage: the screens work on fake data (`demo.rs`) and simulate the server. From
-//! M1 on the state moves into the engine and the UI only runs commands, as in FTPCraft.
+//! DBCraft user interface (egui). A client of the engine: database work goes through engine
+//! commands (`bridge.rs`), so the CLI and (from M8) MCP can do the same things.
 
 pub mod app;
-pub mod demo;
+mod bridge;
 mod design;
 mod dialogs;
 mod editor;
@@ -30,6 +28,8 @@ pub use theme::ThemeMode;
 pub struct Options {
     pub theme: Option<ThemeMode>,
     pub lang: Option<Lang>,
+    /// Demo connections served by the in-memory database (implied by `scene`).
+    pub demo: bool,
     /// Named demo state, see [`App::apply_scene`].
     pub scene: Option<String>,
     /// Save a PNG of the window after a few frames and quit.
@@ -54,9 +54,16 @@ impl DbCraftApp {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: Options) -> Self {
         let mode = opts.theme.unwrap_or(ThemeMode::System);
         theme::install(&cc.egui_ctx, mode);
-        let mut app = App::new(mode, opts.lang.unwrap_or_else(Lang::from_env));
+        let session = if opts.demo || opts.scene.is_some() {
+            dbcraft_engine::demo::session()
+        } else {
+            dbcraft_engine::Session::new()
+        };
+        let mut app = App::new(session, mode, opts.lang.unwrap_or_else(Lang::from_env));
         app.custom_frame = !opts.native_frame;
-        app.apply_scene(opts.scene.as_deref().unwrap_or("main"));
+        if let Some(scene) = &opts.scene {
+            app.apply_scene(scene);
+        }
         let shot = opts.screenshot.map(|path| Shot {
             path,
             requested: false,

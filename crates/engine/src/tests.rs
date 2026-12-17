@@ -1,0 +1,328 @@
+//! Engine tests against the demo session (in-memory driver, real worker threads).
+
+use std::time::Duration;
+
+use dbcraft_core::{ObjectPath, Outcome, Value};
+use serde_json::{Value as Json, json};
+
+use crate::{ConnState, LogKind, Reply, ReqState, Session, demo};
+
+type T = Result<(), String>;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+fn exec(s: &mut Session, id: &str, p: Json) -> Result<Json, String> {
+    s.execute(id, &p).map_err(|e| format!("{id}: {e}"))
+}
+
+/// Run a command and wait for its request.
+fn run(s: &mut Session, id: &str, p: Json) -> Result<Reply, String> {
+    let r = exec(s, id, p)?;
+    let req = r
+        .get("request")
+        .and_then(Json::as_u64)
+        .ok_or(format!("{id}: no request in {r}"))?;
+    match s.wait(req, WAIT).map_err(|e| e.0)? {
+        ReqState::Done(reply) => Ok(reply.clone()),
+        other => Err(format!("{id}: {other:?}")),
+    }
+}
+
+fn statements(reply: Reply) -> Result<Vec<crate::StmtResult>, String> {
+    match reply {
+        Reply::Statements(s) => Ok(s),
+        other => Err(format!("expected statements, got {other:?}")),
+    }
+}
+
+#[test]
+fn connect_browse_and_cache() -> T {
+    let mut s = demo::session();
+    exec(&mut s, "conn.connect", json!({"conn": 3}))?;
+    s.settle(WAIT);
+    assert!(matches!(s.conn_state(3), ConnState::Open(info) if info.demo && info.version.starts_with("SQL Server")));
+    run(&mut s, "schema.databases", json!({"conn": 3}))?;
+    assert_eq!(s.cache.databases.get(&3), Some(&vec!["ErpShop".to_string()]));
+    run(
+        &mut s,
+        "schema.objects",
+        json!({"conn": 3, "db": "ErpShop", "schema": "sales"}),
+    )?;
+    let objects = s.cache.objects.get(&(3, "ErpShop".to_string(), "sales".to_string()));
+    assert_eq!(objects.map(|o| o.tables.len()), Some(2));
+    run(
+        &mut s,
+        "table.describe",
+        json!({"conn": 3, "db": "ErpShop", "schema": "dbo", "table": "orders"}),
+    )?;
+    assert!(s.table(3, &ObjectPath::new("ErpShop", "dbo", "orders")).is_some());
+    exec(&mut s, "conn.disconnect", json!({"conn": 3}))?;
+    assert!(s.cache.databases.is_empty() && !s.is_open(3));
+    Ok(())
+}
+
+#[test]
+fn a_request_opens_the_connection_by_itself() -> T {
+    let mut s = demo::session();
+    let reply = run(&mut s, "query.run", json!({"conn": 2, "sql": "SELECT 1"}))?;
+    let list = statements(reply)?;
+    assert!(
+        matches!(&list[..], [st] if matches!(&st.outcome, Ok(Outcome::Rows(r)) if r.rows == vec![vec![Value::Int(1)]]))
+    );
+    assert!(s.is_open(2));
+    Ok(())
+}
+
+#[test]
+fn query_runs_all_or_the_statement_at_the_cursor_and_records_history() -> T {
+    let mut s = demo::session();
+    let sql = "SELECT id FROM orders LIMIT 2;\nSELECT id FROM customers LIMIT 3;";
+    let all = statements(run(&mut s, "query.run", json!({"conn": 2, "sql": sql}))?)?;
+    assert_eq!(all.len(), 2);
+    let one = statements(run(
+        &mut s,
+        "query.run",
+        json!({"conn": 2, "sql": sql, "all": false, "cursor": 40}),
+    )?)?;
+    assert!(matches!(&one[..], [st] if st.sql.contains("customers")));
+    assert_eq!(s.history.len(), 3);
+    assert!(
+        s.log
+            .iter()
+            .any(|l| l.kind == LogKind::Sent && l.text.contains("FROM customers"))
+    );
+    Ok(())
+}
+
+#[test]
+fn errors_stop_the_rest_of_the_script() -> T {
+    let mut s = demo::session();
+    let list = statements(run(
+        &mut s,
+        "query.run",
+        json!({"conn": 2, "sql": "SELECT * FROM nope; SELECT 1;"}),
+    )?)?;
+    assert_eq!(list.len(), 1);
+    assert!(list.first().is_some_and(|st| st.outcome.is_err()));
+    Ok(())
+}
+
+#[test]
+fn data_pages_use_the_key_order_and_the_filter() -> T {
+    let mut s = demo::session();
+    run(
+        &mut s,
+        "table.describe",
+        json!({"conn": 2, "db": "shop", "table": "orders"}),
+    )?;
+    let r = exec(
+        &mut s,
+        "data.page",
+        json!({"conn": 2, "db": "shop", "table": "orders", "page": 1, "pageSize": 50, "where": "status = 'paid'"}),
+    )?;
+    assert_eq!(
+        r.get("sql").and_then(Json::as_str),
+        Some("SELECT * FROM `orders` WHERE status = 'paid' ORDER BY `id` LIMIT 50 OFFSET 50")
+    );
+    let req = r.get("request").and_then(Json::as_u64).unwrap_or(0);
+    let state = s.wait(req, WAIT).map_err(|e| e.0)?.clone();
+    let ReqState::Done(reply) = state else {
+        return Err(format!("{state:?}"));
+    };
+    let list = statements(reply)?;
+    assert!(matches!(&list[..], [st] if matches!(&st.outcome, Ok(Outcome::Rows(r)) if r.rows.len() == 50)));
+    Ok(())
+}
+
+#[test]
+fn changes_are_parameterised_previewed_and_applied_in_a_transaction() -> T {
+    let mut s = demo::session();
+    let p = json!({
+        "conn": 2, "db": "shop", "table": "orders",
+        "changes": {
+            "updates": [{"key": {"id": 7}, "set": {"note": "O'Brien"}}],
+            "deletes": [{"key": {"id": 9}}]
+        }
+    });
+    // Without a description the engine does not know the key.
+    assert!(exec(&mut s, "data.preview", p.clone()).is_err());
+    run(
+        &mut s,
+        "table.describe",
+        json!({"conn": 2, "db": "shop", "table": "orders"}),
+    )?;
+    let prev = exec(&mut s, "data.preview", p.clone())?;
+    assert_eq!(
+        prev.get("statements"),
+        Some(&json!([
+            "UPDATE `orders` SET `note` = 'O''Brien' WHERE `id` = 7",
+            "DELETE FROM `orders` WHERE `id` = 9"
+        ]))
+    );
+    let list = statements(run(&mut s, "data.apply", p)?)?;
+    let sqls: Vec<&str> = list.iter().map(|st| st.sql.as_str()).collect();
+    assert_eq!(
+        sqls,
+        vec![
+            "START TRANSACTION",
+            "UPDATE `orders` SET `note` = ? WHERE `id` = ?",
+            "DELETE FROM `orders` WHERE `id` = ?",
+            "COMMIT"
+        ]
+    );
+    // The log shows placeholders and the number of parameters, never the values.
+    assert!(!s.log.iter().any(|l| l.text.contains("O'Brien")));
+    Ok(())
+}
+
+#[test]
+fn numbers_typed_as_text_are_sent_as_numbers_for_numeric_columns() -> T {
+    let mut s = demo::session();
+    run(
+        &mut s,
+        "table.describe",
+        json!({"conn": 2, "db": "shop", "table": "orders"}),
+    )?;
+    let p = json!({"conn": 2, "db": "shop", "table": "orders", "changes": {
+        "inserts": [{"customer_id": "42", "total": "19.90", "currency": "007"}]
+    }});
+    let prev = exec(&mut s, "data.preview", p)?;
+    assert_eq!(
+        prev.get("statements"),
+        Some(&json!([
+            "INSERT INTO `orders` (`customer_id`, `total`, `currency`) VALUES (42, 19.90, '007')"
+        ]))
+    );
+    Ok(())
+}
+
+#[test]
+fn production_changes_need_confirmation_and_keyless_tables_refuse() -> T {
+    let mut s = demo::session();
+    run(
+        &mut s,
+        "table.describe",
+        json!({"conn": 1, "db": "shop", "table": "orders"}),
+    )?;
+    let p = json!({"conn": 1, "db": "shop", "table": "orders", "changes": {"deletes": [{"key": {"id": 1}}]}});
+    assert!(exec(&mut s, "data.apply", p.clone()).is_err_and(|e| e.contains("Production")));
+    let mut ok = p;
+    ok["confirmed"] = json!(true);
+    run(&mut s, "data.apply", ok)?;
+
+    run(
+        &mut s,
+        "table.describe",
+        json!({"conn": 2, "db": "shop", "table": "audit_log"}),
+    )?;
+    let p = json!({"conn": 2, "db": "shop", "table": "audit_log", "changes": {"deletes": [{"key": {"actor": "x"}}]}});
+    assert!(exec(&mut s, "data.preview", p).is_err_and(|e| e.contains("no primary or unique key")));
+    Ok(())
+}
+
+#[test]
+fn unknown_columns_are_refused_before_anything_is_sent() -> T {
+    let mut s = demo::session();
+    run(
+        &mut s,
+        "table.describe",
+        json!({"conn": 2, "db": "shop", "table": "orders"}),
+    )?;
+    let before = s.log.len();
+    let p = json!({"conn": 2, "db": "shop", "table": "orders", "changes": {"updates": [{"key": {"id": 1}, "set": {"nope": 1}}]}});
+    assert!(exec(&mut s, "data.apply", p).is_err_and(|e| e.contains("Unknown column")));
+    assert_eq!(s.log.len(), before);
+    Ok(())
+}
+
+#[test]
+fn manual_transactions_open_and_close() -> T {
+    let mut s = demo::session();
+    let list = statements(run(
+        &mut s,
+        "query.run",
+        json!({"conn": 3, "sql": "UPDATE dbo.orders SET note = 'x' WHERE id = 1", "autocommit": false}),
+    )?)?;
+    assert_eq!(list.first().map(|st| st.sql.as_str()), Some("BEGIN TRANSACTION"));
+    assert_eq!(s.open_tx.get(&3), Some(&true));
+    run(&mut s, "tx.rollback", json!({"conn": 3}))?;
+    assert_eq!(s.open_tx.get(&3), Some(&false));
+    assert!(exec(&mut s, "tx.commit", json!({"conn": 3})).is_err());
+    Ok(())
+}
+
+#[test]
+fn explain_per_dialect() -> T {
+    let mut s = demo::session();
+    let my = statements(run(
+        &mut s,
+        "query.run",
+        json!({"conn": 2, "sql": "SELECT * FROM orders WHERE customer_id = 42", "explain": true}),
+    )?)?;
+    assert_eq!(my.first().map(|st| st.sql.starts_with("EXPLAIN ")), Some(true));
+    let ms = statements(run(
+        &mut s,
+        "query.run",
+        json!({"conn": 3, "sql": "SELECT * FROM dbo.orders WHERE customer_id = 42", "explain": true}),
+    )?)?;
+    assert_eq!(ms.len(), 3);
+    assert!(matches!(&ms[1].outcome, Ok(Outcome::Rows(r)) if r.columns.first().is_some_and(|c| c == "Operation")));
+    Ok(())
+}
+
+#[test]
+fn connections_can_be_saved_and_deleted() -> T {
+    let mut s = Session::new();
+    let mut cfg = demo::connections().remove(1);
+    cfg.id = 0;
+    let r = exec(&mut s, "conn.save", json!({"config": cfg}))?;
+    assert_eq!(r.get("id"), Some(&json!(1)));
+    let list = exec(&mut s, "conn.list", json!({}))?;
+    assert_eq!(list.as_array().map(Vec::len), Some(1));
+    assert!(!list.to_string().contains("password\""));
+    exec(&mut s, "conn.delete", json!({"conn": 1}))?;
+    assert!(s.conns.is_empty());
+    let mut bad = demo::connections().remove(0);
+    bad.name = " ".into();
+    assert!(exec(&mut s, "conn.save", json!({"config": bad})).is_err());
+    Ok(())
+}
+
+#[test]
+fn real_servers_say_honestly_that_drivers_are_missing() -> T {
+    let mut s = Session::new();
+    let cfg = dbcraft_core::ConnConfig::new(0, "Real", dbcraft_core::DbKind::MySql, "db.example", "u");
+    exec(&mut s, "conn.save", json!({"config": cfg}))?;
+    exec(&mut s, "conn.connect", json!({"conn": 1}))?;
+    s.settle(WAIT);
+    assert!(matches!(s.conn_state(1), ConnState::Failed(e) if e.contains("M2")));
+    Ok(())
+}
+
+#[test]
+fn cancelling_marks_the_request() -> T {
+    let mut s = demo::session();
+    // A scan of the large table gives the cancel a chance; either way the request ends.
+    let r = exec(
+        &mut s,
+        "query.run",
+        json!({"conn": 2, "sql": "SELECT * FROM audit_log WHERE actor = 'nobody'"}),
+    )?;
+    let req = r.get("request").and_then(Json::as_u64).unwrap_or(0);
+    exec(&mut s, "query.cancel", json!({"request": req}))?;
+    let state = s.wait(req, WAIT).map_err(|e| e.0)?.clone();
+    assert!(matches!(state, ReqState::Done(_)));
+    let get = exec(&mut s, "request.get", json!({"request": req}))?;
+    assert_eq!(get.get("state"), Some(&json!("done")));
+    assert_eq!(get.get("demo"), Some(&json!(true)));
+    Ok(())
+}
+
+#[test]
+fn every_command_is_listed_once() {
+    let mut ids: Vec<&str> = crate::COMMANDS.iter().map(|c| c.id).collect();
+    ids.sort_unstable();
+    let n = ids.len();
+    ids.dedup();
+    assert_eq!(ids.len(), n);
+}

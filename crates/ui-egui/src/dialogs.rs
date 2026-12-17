@@ -4,8 +4,10 @@
 use dbcraft_i18n::{tr, trf};
 use egui::{Align, Color32, Id, Key, Layout, Margin, RichText, TextEdit, Ui, vec2};
 
-use crate::app::{App, ConnForm, ConnSection, Dialog, ExportFormat, Job, JobState, SshAuth, Tab, TlsMode};
-use crate::demo::{AgentAccess, Connection, Database, DbKind, Mark, Schema};
+use dbcraft_core::{AgentAccess, Mark, SshAuth, TlsMode};
+use serde_json::{Value as Json, json};
+
+use crate::app::{App, ConnForm, ConnSection, Dialog, ExportFormat, Follow, Job, JobState, Tab};
 use crate::editor::sql_view;
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
@@ -354,16 +356,16 @@ impl App {
         let mut out = Outcome::Keep;
         ui.horizontal(|ui| {
             if widgets::secondary(ui, t, tr("Test connection")).clicked() {
-                f.test_result = Some(tr("Clickdummy: no real connection is made yet (drivers come in M2).").into());
+                f.test_result = Some(tr("Testing a connection comes with the real drivers (M2).").into());
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let can_save = !f.name.trim().is_empty() && !f.host.trim().is_empty();
+                let can_save = !f.name.trim().is_empty() && (!f.host.trim().is_empty() || f.demo.is_some());
                 if ui
                     .add_enabled_ui(can_save, |ui| widgets::primary(ui, t, tr("Save")))
                     .inner
                     .clicked()
+                    && self.save_connection(f)
                 {
-                    self.save_connection(f);
                     out = Outcome::Close;
                 }
                 if widgets::secondary(ui, t, tr("Cancel")).clicked() {
@@ -374,80 +376,20 @@ impl App {
         out
     }
 
-    fn save_connection(&mut self, f: &ConnForm) {
-        let port = f.port.trim().parse().unwrap_or(f.kind.default_port());
-        let folder = Some(f.folder.trim().to_string()).filter(|s| !s.is_empty());
-        let ssh = if f.ssh {
-            Some(f.ssh_host.clone()).filter(|s| !s.is_empty())
-        } else {
-            None
+    /// Save through the engine. Returns whether it worked (errors stay visible as a notice).
+    fn save_connection(&mut self, f: &ConnForm) -> bool {
+        let cfg = f.to_config();
+        let Some(r) = self.exec("conn.save", json!({ "config": cfg })) else {
+            return false;
         };
-        let agent = if f.production && f.agent == AgentAccess::ReadWrite {
-            AgentAccess::ReadOnly
-        } else {
-            f.agent
-        };
-        match f.editing.and_then(|i| self.conns.get_mut(i)) {
-            Some(c) => {
-                c.name = f.name.clone();
-                c.kind = f.kind;
-                c.host = f.host.clone();
-                c.port = port;
-                c.user = f.user.clone();
-                c.production = f.production;
-                c.mark = f.mark;
-                c.tls = f.tls != TlsMode::Off;
-                c.ssh = ssh;
-                c.folder = folder;
-                c.agent = agent;
-            }
-            None => {
-                let db = if f.database.trim().is_empty() {
-                    "default".to_string()
-                } else {
-                    f.database.trim().to_string()
-                };
-                self.conns.push(Connection {
-                    name: f.name.clone(),
-                    kind: f.kind,
-                    host: f.host.clone(),
-                    port,
-                    user: f.user.clone(),
-                    version: match f.kind {
-                        DbKind::MySql => "MySQL",
-                        DbKind::MariaDb => "MariaDB",
-                        DbKind::MsSql => "SQL Server",
-                    }
-                    .into(),
-                    production: f.production,
-                    mark: f.mark,
-                    tls: f.tls != TlsMode::Off,
-                    ssh,
-                    online: false,
-                    folder,
-                    agent,
-                    databases: vec![Database {
-                        name: db,
-                        schemas: vec![Schema {
-                            name: if f.kind.has_schemas() {
-                                "dbo".into()
-                            } else {
-                                String::new()
-                            },
-                            tables: vec![],
-                            views: vec![],
-                            procedures: vec![],
-                            functions: vec![],
-                            triggers: vec![],
-                        }],
-                    }],
-                });
-            }
+        if let Some(id) = r.get("id").and_then(Json::as_u64).and_then(|v| u32::try_from(v).ok()) {
+            self.tree_sel = Some(format!("c/{id}"));
         }
         self.notify(trf(
-            "Connection {name} saved (not stored on disk in the clickdummy)",
-            &[("name", &f.name)],
+            "Connection {name} saved (kept until the app closes; saving to disk comes in M2)",
+            &[("name", &cfg.name)],
         ));
+        true
     }
 
     fn apply_dialog(&mut self, ui: &mut Ui, t: &Tokens, d: &mut Dialog) -> Outcome {
@@ -459,9 +401,10 @@ impl App {
         let Some(conn_i) = self.tabs.get(tab).map(Tab::conn) else {
             return Outcome::Close;
         };
-        let Some(conn) = self.conns.get(conn_i).cloned() else {
+        let Some(conn) = self.conn(conn_i).cloned() else {
             return Outcome::Close;
         };
+        let dialect = self.dialect(conn_i);
         ui.set_width(W_WIDE);
         let title = if design {
             tr("Save table design")
@@ -482,7 +425,7 @@ impl App {
         };
         ui.label(text);
         ui.add_space(6.0);
-        sql_box(ui, t, &sql, conn.kind.dialect());
+        sql_box(ui, t, &sql, dialect);
         ui.add_space(6.0);
         ui.label(
             widgets::muted(
@@ -533,20 +476,30 @@ impl App {
             apply = true;
         }
         if apply {
-            match self.tabs.get_mut(tab) {
-                Some(Tab::Data(dt)) => {
-                    dt.edits.clear();
-                    dt.new_rows.clear();
-                    dt.deleted.clear();
-                    dt.editing = None;
+            let confirmed = *confirmed;
+            let req = match self.tabs.get(tab) {
+                Some(Tab::Data(_)) => self.pending_changes().and_then(|changes| {
+                    let Some(Tab::Data(dt)) = self.tabs.get(tab) else {
+                        return None;
+                    };
+                    let mut p = dt.obj.params();
+                    p["changes"] = changes;
+                    p["confirmed"] = json!(confirmed);
+                    self.exec("data.apply", p)
+                }),
+                Some(Tab::Design(dt)) => {
+                    let script: String = sql.iter().map(|s| format!("{s};\n")).collect();
+                    let p = json!({"conn": dt.obj.conn, "db": dt.obj.db, "sql": script});
+                    self.exec("query.run", p)
                 }
-                Some(Tab::Design(dt)) => dt.original.columns = dt.columns.clone(),
+                _ => None,
+            };
+            let req = req.and_then(|r| r.get("request").and_then(Json::as_u64));
+            match self.tabs.get_mut(tab) {
+                Some(Tab::Data(dt)) => dt.apply_req = req,
+                Some(Tab::Design(dt)) => dt.apply_req = req,
                 _ => {}
             }
-            self.notify(trf(
-                "Simulated: {n} statements, nothing was written",
-                &[("n", &sql.len().to_string())],
-            ));
             out = Outcome::Close;
         }
         out
@@ -556,10 +509,10 @@ impl App {
         let Dialog::Drop { obj, typed } = d else {
             return Outcome::Close;
         };
-        let Some(conn) = self.conns.get(obj.conn).cloned() else {
+        let Some(conn) = self.conn(obj.conn).cloned() else {
             return Outcome::Close;
         };
-        let dialect = conn.kind.dialect();
+        let dialect = self.dialect(obj.conn);
         ui.set_width(W_MEDIUM);
         header(
             ui,
@@ -579,7 +532,8 @@ impl App {
         } else {
             format!("{}.{}.{}", q(&obj.db), q(&obj.schema), q(&obj.table))
         };
-        sql_box(ui, t, &[format!("DROP TABLE {name}")], dialect);
+        let drop = format!("DROP TABLE {name}");
+        sql_box(ui, t, std::slice::from_ref(&drop), dialect);
         let mut ok = true;
         let mut confirm_label = None;
         if conn.production {
@@ -607,7 +561,13 @@ impl App {
                     .inner
                     .clicked()
                 {
-                    self.notify(tr("Simulated: the table was not dropped (clickdummy)"));
+                    let p = json!({"conn": obj.conn, "db": obj.db, "sql": drop});
+                    if let Some(req) = self
+                        .exec("query.run", p)
+                        .and_then(|r| r.get("request").and_then(Json::as_u64))
+                    {
+                        self.follow.insert(req, Follow::Drop(obj.clone()));
+                    }
                     out = Outcome::Close;
                 }
                 if widgets::secondary(ui, t, tr("Cancel")).clicked() {

@@ -1,7 +1,6 @@
 //! German translations. Key = English text in the code.
 
 pub const TABLE: &[(&str, &str)] = &[
-    ("System", "System"),
     // Menus and commands
     ("File", "Datei"),
     ("Data", "Daten"),
@@ -92,7 +91,6 @@ pub const TABLE: &[(&str, &str)] = &[
     ("PRODUCTION", "PRODUKTION"),
     ("Copy name", "Namen kopieren"),
     ("Connect: {name}", "Verbinden: {name}"),
-    ("Connected to {name} (simulated)", "Mit {name} verbunden (simuliert)"),
     ("Disconnected from {name}", "Von {name} getrennt"),
     ("Connecting to {host} …", "Verbinde mit {host} …"),
     ("Table, command or connection …", "Tabelle, Befehl oder Verbindung …"),
@@ -105,20 +103,14 @@ pub const TABLE: &[(&str, &str)] = &[
         "Double-click a table in the tree, or open a query with Ctrl+T.",
         "Doppelklick auf eine Tabelle im Baum oder eine Abfrage mit Strg+T öffnen.",
     ),
-    (
-        "Closed a tab with unsaved changes (the real app will ask first)",
-        "Reiter mit ungespeicherten Änderungen geschlossen (die echte App fragt vorher)",
-    ),
     // Status bar and bottom panel
     ("connected", "verbunden"),
     ("offline", "getrennt"),
-    ("TLS 1.3", "TLS 1.3"),
     ("unencrypted", "unverschlüsselt"),
     ("SSH tunnel", "SSH-Tunnel"),
     ("Agents: read only", "Agenten: nur lesen"),
     ("Agents: read and write", "Agenten: lesen und schreiben"),
     ("No connection in use", "Keine Verbindung in Benutzung"),
-    ("Clickdummy: simulated data", "Clickdummy: simulierte Daten"),
     ("Transaction open", "Transaktion offen"),
     ("Auto-commit", "Auto-Commit"),
     ("Jobs ({n})", "Jobs ({n})"),
@@ -166,16 +158,6 @@ pub const TABLE: &[(&str, &str)] = &[
         "Rows {from}–{to} of about {total}",
         "Zeilen {from}–{to} von etwa {total}",
     ),
-    (
-        "{n} matching rows on this page (demo filter)",
-        "{n} passende Zeilen auf dieser Seite (Demo-Filter)",
-    ),
-    (
-        "The clickdummy understands only: column = value, <>, <, >, LIKE '%x%', IS NULL, IS NOT NULL",
-        "Der Clickdummy versteht nur: Spalte = Wert, <>, <, >, LIKE '%x%', IS NULL, IS NOT NULL",
-    ),
-    ("Table not found", "Tabelle nicht gefunden"),
-    ("Reloaded (demo data)", "Neu geladen (Demodaten)"),
     ("This column does not allow NULL", "Diese Spalte erlaubt kein NULL"),
     // SQL editor
     ("Run", "Ausführen"),
@@ -196,42 +178,14 @@ pub const TABLE: &[(&str, &str)] = &[
     ("column", "Spalte"),
     ("keyword", "Schlüsselwort"),
     ("Resize editor", "Editorgröße ändern"),
-    ("Running … (simulated)", "Läuft … (simuliert)"),
     (
         "Results appear here. Several statements give several result tabs.",
         "Ergebnisse erscheinen hier. Mehrere Anweisungen ergeben mehrere Ergebnisreiter.",
     ),
     ("Messages ({n})", "Meldungen ({n})"),
-    (
-        "{rows} rows · {ms} ms · simulated",
-        "{rows} Zeilen · {ms} ms · simuliert",
-    ),
-    ("limited to 1,000 rows", "auf 1.000 Zeilen begrenzt"),
     ("Result {n}", "Ergebnis {n}"),
     ("Nothing to run", "Nichts auszuführen"),
-    ("Query cancelled (simulated)", "Abfrage abgebrochen (simuliert)"),
-    ("Transaction committed (simulated)", "Transaktion bestätigt (simuliert)"),
-    (
-        "Transaction rolled back (simulated)",
-        "Transaktion zurückgerollt (simuliert)",
-    ),
-    (
-        "Statement {n}: {rows} rows in {ms} ms (simulated)",
-        "Anweisung {n}: {rows} Zeilen in {ms} ms (simuliert)",
-    ),
-    (
-        "Statement {n}: {rows} rows affected (simulated, nothing was written)",
-        "Anweisung {n}: {rows} Zeilen betroffen (simuliert, nichts geschrieben)",
-    ),
-    (
-        "Statement {n}: OK (simulated, nothing was changed)",
-        "Anweisung {n}: OK (simuliert, nichts geändert)",
-    ),
     ("Statement {n}: {error}", "Anweisung {n}: {error}"),
-    (
-        "Table '{name}' does not exist (demo tables: {list})",
-        "Tabelle '{name}' gibt es nicht (Demo-Tabellen: {list})",
-    ),
     // Designer
     ("Column", "Spalte"),
     ("Save…", "Speichern …"),
@@ -355,15 +309,7 @@ pub const TABLE: &[(&str, &str)] = &[
         "Immer: nie DROP oder TRUNCATE, höchstens 500 Zeilen pro Antwort, 30 s pro Abfrage, Passwörter werden nie gezeigt. Geschwärzte Spalten erscheinen als [redacted].",
     ),
     ("Test connection", "Verbindung testen"),
-    (
-        "Clickdummy: no real connection is made yet (drivers come in M2).",
-        "Clickdummy: Es wird noch keine echte Verbindung aufgebaut (Treiber kommen in M2).",
-    ),
     ("Save", "Speichern"),
-    (
-        "Connection {name} saved (not stored on disk in the clickdummy)",
-        "Verbindung {name} gespeichert (im Clickdummy nicht auf der Platte)",
-    ),
     // Apply, drop, export, about
     ("Save table design", "Tabellenentwurf speichern"),
     ("Apply changes", "Änderungen übernehmen"),
@@ -384,10 +330,6 @@ pub const TABLE: &[(&str, &str)] = &[
         "Das ist eine Produktions-Verbindung.",
     ),
     ("I have checked the statements", "Ich habe die Anweisungen geprüft"),
-    (
-        "Simulated: {n} statements, nothing was written",
-        "Simuliert: {n} Anweisungen, nichts wurde geschrieben",
-    ),
     ("Drop table {table}?", "Tabelle {table} löschen?"),
     (
         "The table and all its rows are deleted on {conn}. This cannot be undone.",
@@ -395,10 +337,6 @@ pub const TABLE: &[(&str, &str)] = &[
     ),
     ("Type {table} to confirm:", "Zur Bestätigung {table} eintippen:"),
     ("Drop table", "Tabelle löschen"),
-    (
-        "Simulated: the table was not dropped (clickdummy)",
-        "Simuliert: Die Tabelle wurde nicht gelöscht (Clickdummy)",
-    ),
     ("Export {table}", "{table} exportieren"),
     ("Format", "Format"),
     ("Column names in the first row", "Spaltennamen in der ersten Zeile"),
@@ -415,8 +353,154 @@ pub const TABLE: &[(&str, &str)] = &[
         "Native database client for MySQL, MariaDB and SQL Server. Pure Rust, every action also via CLI and MCP.",
         "Nativer Datenbank-Client für MySQL, MariaDB und SQL Server. Reines Rust, jede Aktion auch über CLI und MCP.",
     ),
+    // M1: engine commands (labels in `dbcraft-cli commands`) and messages
+    ("List connections", "Verbindungen auflisten"),
+    ("Show connection", "Verbindung anzeigen"),
+    ("Save connection", "Verbindung speichern"),
+    ("Delete connection", "Verbindung löschen"),
+    ("List databases", "Datenbanken auflisten"),
+    ("List schemas", "Schemas auflisten"),
+    ("List tables and other objects", "Tabellen und andere Objekte auflisten"),
+    ("Describe table", "Tabelle beschreiben"),
+    ("Show CREATE statement", "CREATE-Anweisung anzeigen"),
+    ("Load a page of table data", "Eine Seite Tabellendaten laden"),
+    ("Preview changes as SQL", "Änderungen als SQL-Vorschau"),
     (
-        "Not part of the clickdummy yet (planned for M7)",
-        "Noch nicht im Clickdummy (geplant für M7)",
+        "Apply changes in one transaction",
+        "Änderungen in einer Transaktion übernehmen",
+    ),
+    ("Run SQL", "SQL ausführen"),
+    ("Cancel a running request", "Laufende Anfrage abbrechen"),
+    ("Commit the open transaction", "Offene Transaktion bestätigen"),
+    ("Roll back the open transaction", "Offene Transaktion zurückrollen"),
+    ("Result of a request", "Ergebnis einer Anfrage"),
+    ("Protocol log", "Protokoll"),
+    ("Missing parameter: {name}", "Parameter fehlt: {name}"),
+    ("Unknown command: {id}", "Unbekannter Befehl: {id}"),
+    ("Unknown connection", "Unbekannte Verbindung"),
+    ("Unknown connection {id}", "Unbekannte Verbindung {id}"),
+    ("Unknown request", "Unbekannte Anfrage"),
+    ("Unknown column {name}", "Unbekannte Spalte {name}"),
+    ("Timed out", "Zeitüberschreitung"),
+    ("Unexpected answer", "Unerwartete Antwort"),
+    ("Connection lost", "Verbindung verloren"),
+    ("Disconnected", "Getrennt"),
+    ("The connection is not available", "Die Verbindung ist nicht verfügbar"),
+    ("The connection needs a name", "Die Verbindung braucht einen Namen"),
+    ("The connection needs a host", "Die Verbindung braucht einen Host"),
+    ("Name, host or user is too long", "Name, Host oder Benutzer ist zu lang"),
+    ("No open transaction", "Keine offene Transaktion"),
+    (
+        "The SQL text is too large (at most 10 MB)",
+        "Der SQL-Text ist zu groß (höchstens 10 MB)",
+    ),
+    (
+        "Too many changes at once (at most 10,000)",
+        "Zu viele Änderungen auf einmal (höchstens 10.000)",
+    ),
+    (
+        "Describe the table first (table.describe)",
+        "Zuerst die Tabelle beschreiben (table.describe)",
+    ),
+    (
+        "This table has no primary or unique key, so rows cannot be changed safely",
+        "Diese Tabelle hat keinen Primär- oder Unique-Schlüssel, Zeilen lassen sich also nicht sicher ändern",
+    ),
+    (
+        "The key must name exactly: {cols}",
+        "Der Schlüssel muss genau diese Spalten nennen: {cols}",
+    ),
+    (
+        "Production connection: confirm the statements first (confirmed: true)",
+        "Produktions-Verbindung: die Anweisungen zuerst bestätigen (confirmed: true)",
+    ),
+    // M1: UI on the engine
+    ("Loading …", "Lädt …"),
+    ("Connecting …", "Verbinde …"),
+    ("connecting", "verbindet"),
+    ("Running …", "Läuft …"),
+    ("Applying …", "Wird übernommen …"),
+    ("Saving …", "Wird gespeichert …"),
+    ("{name}: {error}", "{name}: {error}"),
+    ("Page {page}", "Seite {page}"),
+    ("{n} rows", "{n} Zeilen"),
+    ("{n} matching rows on this page", "{n} passende Zeilen auf dieser Seite"),
+    ("more rows on the next page", "weitere Zeilen auf der nächsten Seite"),
+    ("{rows} rows · {ms} ms", "{rows} Zeilen · {ms} ms"),
+    ("limited: more rows exist", "begrenzt: es gibt weitere Zeilen"),
+    ("long values cut", "lange Werte gekürzt"),
+    ("demo database", "Demo-Datenbank"),
+    (
+        "Demo database: nothing reaches a real server",
+        "Demo-Datenbank: nichts erreicht einen echten Server",
+    ),
+    (
+        "Demo database: nothing was stored.",
+        "Demo-Datenbank: Es wurde nichts gespeichert.",
+    ),
+    ("Statement {n}: OK", "Anweisung {n}: OK"),
+    (
+        "Statement {n}: {rows} rows in {ms} ms",
+        "Anweisung {n}: {rows} Zeilen in {ms} ms",
+    ),
+    (
+        "Statement {n}: {rows} rows affected in {ms} ms",
+        "Anweisung {n}: {rows} Zeilen betroffen in {ms} ms",
+    ),
+    ("{n} changes applied", "{n} Änderungen übernommen"),
+    (
+        "{n} changes applied (demo database: nothing was stored)",
+        "{n} Änderungen übernommen (Demo-Datenbank: es wurde nichts gespeichert)",
+    ),
+    ("Not applied: {error}", "Nicht übernommen: {error}"),
+    (
+        "Not applied, rolled back: {error}",
+        "Nicht übernommen, zurückgerollt: {error}",
+    ),
+    ("Design saved", "Entwurf gespeichert"),
+    (
+        "Design saved (demo database: nothing was changed)",
+        "Entwurf gespeichert (Demo-Datenbank: es wurde nichts geändert)",
+    ),
+    ("Not saved: {error}", "Nicht gespeichert: {error}"),
+    ("Table {table} dropped", "Tabelle {table} gelöscht"),
+    (
+        "Table {table} dropped (demo database: nothing was changed)",
+        "Tabelle {table} gelöscht (Demo-Datenbank: es wurde nichts geändert)",
+    ),
+    ("Not dropped: {error}", "Nicht gelöscht: {error}"),
+    (
+        "Connection {name} saved (kept until the app closes; saving to disk comes in M2)",
+        "Verbindung {name} gespeichert (bis zum Beenden; Speichern auf der Platte kommt in M2)",
+    ),
+    (
+        "Testing a connection comes with the real drivers (M2).",
+        "Verbindungstest kommt mit den echten Treibern (M2).",
+    ),
+    (
+        "Not built in yet (planned for M7)",
+        "Noch nicht eingebaut (geplant für M7)",
+    ),
+    (
+        "Closed a tab with unsaved changes (asking first comes in M4)",
+        "Reiter mit ungespeicherten Änderungen geschlossen (Nachfragen kommt in M4)",
+    ),
+    (
+        "No queries yet. Every statement you run appears here.",
+        "Noch keine Abfragen. Jede ausgeführte Anweisung erscheint hier.",
+    ),
+    ("Nothing logged yet.", "Noch nichts protokolliert."),
+    ("No connections yet", "Noch keine Verbindungen"),
+    (
+        "Real databases come with M2. Start with --demo to try the demo connections.",
+        "Echte Datenbanken kommen mit M2. Mit --demo lassen sich die Demo-Verbindungen ausprobieren.",
+    ),
+    (
+        "~/Exports/orders.csv (simulated until M7)",
+        "~/Exports/orders.csv (bis M7 simuliert)",
+    ),
+    (
+        "~/Backups/shop-2026-12-15.sql (simulated until M7)",
+        "~/Backups/shop-2026-12-15.sql (bis M7 simuliert)",
     ),
 ];

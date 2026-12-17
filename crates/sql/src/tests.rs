@@ -1,4 +1,94 @@
 use super::*;
+use dbcraft_core::{ColumnInfo, ObjectPath, Value};
+
+mod generators {
+    use super::*;
+    use crate::generate::*;
+
+    fn col(name: &str, ty: &str, nullable: bool) -> ColumnInfo {
+        ColumnInfo {
+            name: name.into(),
+            ty: ty.into(),
+            nullable,
+            default: String::new(),
+            pk: false,
+            auto: false,
+            comment: String::new(),
+        }
+    }
+
+    #[test]
+    fn row_changes_send_parameters_and_preview_literals() {
+        let p = ObjectPath::new("shop", "", "orders");
+        let v = Value::Text("it's".into());
+        let id = Value::Int(7);
+        let s = update(&p, Dialect::MySql, &[("note", &v)], &[("id", &id)]);
+        assert_eq!(s.sql, "UPDATE `orders` SET `note` = ? WHERE `id` = ?");
+        assert_eq!(s.params, vec![v.clone(), id.clone()]);
+        assert_eq!(s.display, "UPDATE `orders` SET `note` = 'it''s' WHERE `id` = 7");
+
+        let p = ObjectPath::new("Erp", "dbo", "orders");
+        let s = delete(&p, Dialect::MsSql, &[("id", &id)]);
+        assert_eq!(s.sql, "DELETE FROM [dbo].[orders] WHERE [id] = @P1");
+        let s = insert(&p, Dialect::MsSql, &[("a", &Value::Null), ("b", &v)]);
+        assert_eq!(s.sql, "INSERT INTO [dbo].[orders] ([a], [b]) VALUES (@P1, @P2)");
+        assert_eq!(
+            s.display,
+            "INSERT INTO [dbo].[orders] ([a], [b]) VALUES (NULL, 'it''s')"
+        );
+    }
+
+    #[test]
+    fn a_null_key_matches_with_is_null() {
+        let p = ObjectPath::new("d", "", "t");
+        let s = delete(&p, Dialect::MySql, &[("k", &Value::Null)]);
+        assert_eq!(s.sql, "DELETE FROM `t` WHERE `k` IS NULL");
+        assert!(s.params.is_empty());
+    }
+
+    #[test]
+    fn pages_per_dialect() {
+        let p = ObjectPath::new("shop", "", "orders");
+        assert_eq!(
+            select_page(&p, Dialect::MySql, "status = 'paid';", None, &["id"], 1000, 2000),
+            "SELECT * FROM `orders` WHERE status = 'paid' ORDER BY `id` LIMIT 1000 OFFSET 2000"
+        );
+        let p = ObjectPath::new("Erp", "dbo", "log");
+        assert_eq!(
+            select_page(&p, Dialect::MsSql, "", None, &[], 100, 0),
+            "SELECT * FROM [dbo].[log] ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 100 ROWS ONLY"
+        );
+        assert!(select_page(&p, Dialect::MsSql, "", Some(("t", true)), &[], 5, 0).contains("ORDER BY [t] DESC"));
+    }
+
+    #[test]
+    fn alter_statements_per_dialect() {
+        let p = ObjectPath::new("shop", "", "orders");
+        let old = vec![col("id", "int", false), col("note", "text", true)];
+        assert!(alter_columns(&p, Dialect::MySql, &old, &old).is_empty());
+        let mut new = old.clone();
+        new[1].ty = "varchar(500)".into();
+        new.push(col("tracking", "varchar(64)", true));
+        assert_eq!(
+            alter_columns(&p, Dialect::MySql, &old, &new),
+            vec![
+                "ALTER TABLE `orders` MODIFY COLUMN `note` varchar(500) NULL".to_string(),
+                "ALTER TABLE `orders` ADD COLUMN `tracking` varchar(64) NULL".to_string(),
+            ]
+        );
+        let p = ObjectPath::new("Erp", "dbo", "orders");
+        let mut renamed = old.clone();
+        renamed.truncate(1);
+        renamed[0].name = "order_id".into();
+        assert_eq!(
+            alter_columns(&p, Dialect::MsSql, &old, &renamed),
+            vec![
+                "EXEC sp_rename 'dbo.orders.id', 'order_id', 'COLUMN'".to_string(),
+                "ALTER TABLE [dbo].[orders] DROP COLUMN [note]".to_string(),
+            ]
+        );
+    }
+}
 
 fn kinds(src: &str, d: Dialect) -> Vec<(TokenKind, &str)> {
     tokenize(src, d)

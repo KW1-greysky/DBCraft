@@ -7,8 +7,9 @@ use egui::{
     vec2,
 };
 
-use crate::app::{App, DataTab, Filter, FilterOp, Tab};
-use crate::demo::{self, Cell, Table};
+use dbcraft_core::{ResultSet, TableInfo, Value};
+
+use crate::app::{App, DataTab, Tab};
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
 use crate::view::group_digits;
@@ -69,9 +70,9 @@ pub fn width_for(name: &str, ty: &str) -> f32 {
     base.max(name.chars().count() as f32 * 8.0 + 36.0)
 }
 
-pub fn cell_text(c: &Cell) -> (String, CellStyle) {
+pub fn cell_text(c: &Value) -> (String, CellStyle) {
     match c {
-        Cell::Null => ("NULL".into(), CellStyle::Null),
+        Value::Null => ("NULL".into(), CellStyle::Null),
         c if c.is_numeric() => (c.display(), CellStyle::Numeric),
         c => (c.display(), CellStyle::Normal),
     }
@@ -318,160 +319,28 @@ pub fn grid(ui: &mut Ui, t: &Tokens, spec: &GridSpec<'_>, mut editing: Option<(u
 
 // ---- data tab ---------------------------------------------------------------------------
 
-/// Parse the WHERE field of the data tab into the subset the clickdummy understands.
+/// Apply the typed WHERE text: the server evaluates it (the demo database understands a
+/// subset and says so).
 pub fn apply_filter(app: &mut App) {
-    let i = app.active;
-    let table = match app.tabs.get(i) {
-        Some(Tab::Data(d)) => app.table(&d.obj).cloned(),
-        _ => None,
-    };
-    let Some(table) = table else { return };
-    let Some(Tab::Data(d)) = app.tabs.get_mut(i) else {
-        return;
-    };
-    d.rows_dirty = true;
-    d.cursor = None;
-    let f = d.filter.trim();
-    if f.is_empty() {
-        d.applied = None;
-        d.filter_error = None;
-        return;
+    if let Some(Tab::Data(d)) = app.tabs.get_mut(app.active) {
+        d.applied_filter = d.filter.trim().to_string();
+        d.page = 0;
+        d.clear_changes();
+        d.reload();
     }
-    match parse_filter(f, &table) {
-        Some(filter) => {
-            d.applied = Some(filter);
-            d.filter_error = None;
-        }
-        None => {
-            d.applied = None;
-            d.filter_error = Some(
-                tr("The clickdummy understands only: column = value, <>, <, >, LIKE '%x%', IS NULL, IS NOT NULL")
-                    .into(),
-            );
-        }
-    }
-}
-
-fn parse_filter(f: &str, table: &Table) -> Option<Filter> {
-    let f = f.trim().trim_end_matches(';');
-    let name_end = f.find(|c: char| c.is_whitespace() || "=<>!".contains(c))?;
-    let name = f
-        .get(..name_end)?
-        .trim_matches(|c| c == '`' || c == '[' || c == ']' || c == '"');
-    let column = table.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name))?;
-    let rest = f.get(name_end..)?.trim();
-    let up = rest.to_ascii_uppercase();
-    let (op, value) = if up == "IS NULL" {
-        (FilterOp::IsNull, "")
-    } else if up == "IS NOT NULL" {
-        (FilterOp::NotNull, "")
-    } else if up.starts_with("LIKE ") {
-        (FilterOp::Like, rest.get(5..)?)
-    } else if let Some(v) = rest.strip_prefix("<>").or(rest.strip_prefix("!=")) {
-        (FilterOp::Ne, v)
-    } else if let Some(v) = rest.strip_prefix('=') {
-        (FilterOp::Eq, v)
-    } else if let Some(v) = rest.strip_prefix('<') {
-        (FilterOp::Lt, v)
-    } else {
-        (FilterOp::Gt, rest.strip_prefix('>')?)
-    };
-    let value = value.trim();
-    let value = value
-        .strip_prefix(['\'', 'N'])
-        .map(|v| v.trim_start_matches('\''))
-        .unwrap_or(value)
-        .trim_end_matches('\'')
-        .to_string();
-    if matches!(op, FilterOp::IsNull | FilterOp::NotNull) || !value.is_empty() {
-        Some(Filter { column, op, value })
-    } else {
-        None
-    }
-}
-
-fn matches(f: &Filter, c: &Cell) -> bool {
-    let text = c.display();
-    let num = |s: &str| s.parse::<f64>().ok();
-    match f.op {
-        FilterOp::IsNull => *c == Cell::Null,
-        FilterOp::NotNull => *c != Cell::Null,
-        _ if *c == Cell::Null => false,
-        FilterOp::Eq => text.eq_ignore_ascii_case(&f.value),
-        FilterOp::Ne => !text.eq_ignore_ascii_case(&f.value),
-        FilterOp::Lt | FilterOp::Gt => {
-            let ord = match (num(&text), num(&f.value)) {
-                (Some(a), Some(b)) => a.partial_cmp(&b),
-                _ => Some(text.as_str().cmp(f.value.as_str())),
-            };
-            ord == Some(if f.op == FilterOp::Lt {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Greater
-            })
-        }
-        FilterOp::Like => {
-            let hay = text.to_lowercase();
-            let pat = f.value.to_lowercase();
-            let parts: Vec<&str> = pat.split('%').collect();
-            let mut at = 0usize;
-            for (k, part) in parts.iter().enumerate() {
-                if part.is_empty() {
-                    continue;
-                }
-                match hay.get(at..).and_then(|h| h.find(part)) {
-                    Some(p) if k == 0 && p != 0 => return false,
-                    Some(p) => at += p + part.len(),
-                    None => return false,
-                }
-            }
-            parts.last().is_none_or(|l| l.is_empty()) || at == hay.len()
-        }
-    }
-}
-
-fn compute_rows(d: &mut DataTab, table: &Table) {
-    let start = d.page * d.page_size;
-    let end = (start + d.page_size).min(table.rows);
-    let col_name = |i: usize| table.columns.get(i).map(|c| c.name.as_str()).unwrap_or("");
-    let mut rows: Vec<u64> = (start..end)
-        .filter(|r| {
-            d.applied
-                .as_ref()
-                .is_none_or(|f| matches(f, &demo::cell(&table.name, col_name(f.column), *r)))
-        })
-        .collect();
-    if let Some((c, asc)) = d.sort {
-        let name = col_name(c);
-        rows.sort_by(|a, b| {
-            let (x, y) = (demo::cell(&table.name, name, *a), demo::cell(&table.name, name, *b));
-            let o = match (&x, &y) {
-                (Cell::Int(p), Cell::Int(q)) => p.cmp(q),
-                _ => match (x.display().parse::<f64>(), y.display().parse::<f64>()) {
-                    (Ok(p), Ok(q)) => p.total_cmp(&q),
-                    _ => x.display().cmp(&y.display()),
-                },
-            };
-            if asc { o } else { o.reverse() }
-        });
-    }
-    d.rows = rows;
-    d.rows_dirty = false;
 }
 
 pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
     let i = app.active;
     let Some(Tab::Data(d)) = app.tabs.get(i) else { return };
     let obj = d.obj.clone();
-    let Some(table) = app.table(&obj).cloned() else {
-        ui.label(tr("Table not found"));
+    let Some(conn) = app.conn(obj.conn).cloned() else {
         return;
     };
-    let Some(conn) = app.conns.get(obj.conn).cloned() else {
-        return;
-    };
-    let dialect = conn.kind.dialect();
-    let editable = table.columns.iter().any(|c| c.pk);
+    let table = app.table(&obj).cloned();
+    let total = app.estimated_rows(&obj);
+    let keys: Vec<usize> = table.as_ref().map(TableInfo::key_columns).unwrap_or_default();
+    let editable = !keys.is_empty();
     // Grid keys only when no dialog or palette has the keyboard.
     let overlay = app.dialog.is_some() || app.palette.is_some();
 
@@ -507,11 +376,14 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                 app.run("data.setNull");
             }
             widgets::vsep(ui, t);
-            let pending = match app.tabs.get(i) {
-                Some(Tab::Data(d)) => d.pending(),
-                _ => 0,
+            let (pending, applying) = match app.tabs.get(i) {
+                Some(Tab::Data(d)) => (d.pending(), d.apply_req.is_some()),
+                _ => (0, false),
             };
-            if pending > 0 {
+            if applying {
+                ui.spinner();
+                ui.label(widgets::muted(t, tr("Applying …")).size(12.0));
+            } else if pending > 0 {
                 ui.add_space(4.0);
                 if widgets::primary(ui, t, &trf("Apply {n} changes…", &[("n", &pending.to_string())])).clicked() {
                     app.run("data.apply");
@@ -528,20 +400,19 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                     Some(Tab::Data(d)) => d.page,
                     _ => 0,
                 };
-                let pages = table.rows.div_ceil(1000).max(1);
-                if icons::button_ex(ui, t, Icon::ChevronRight, tr("Next page"), false, page + 1 < pages).clicked() {
+                let pages = total.map(|n| n.div_ceil(1000).max(1));
+                let has_next = pages.is_none_or(|p| page + 1 < p);
+                if icons::button_ex(ui, t, Icon::ChevronRight, tr("Next page"), false, has_next).clicked() {
                     app.run("data.nextPage");
                 }
-                ui.label(
-                    widgets::muted(
-                        t,
-                        trf(
-                            "Page {page} of {pages}",
-                            &[("page", &(page + 1).to_string()), ("pages", &group_digits(pages))],
-                        ),
-                    )
-                    .size(12.0),
-                );
+                let label = match pages {
+                    Some(p) => trf(
+                        "Page {page} of {pages}",
+                        &[("page", &group_digits(page + 1)), ("pages", &group_digits(p))],
+                    ),
+                    None => trf("Page {page}", &[("page", &group_digits(page + 1))]),
+                };
+                ui.label(widgets::muted(t, label).size(12.0));
                 if icons::button_ex(ui, t, Icon::ChevronLeft, tr("Previous page"), false, page > 0).clicked() {
                     app.run("data.prevPage");
                 }
@@ -584,39 +455,43 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                         apply = true;
                     }
                 });
-                if let Some(e) = &d.filter_error {
-                    ui.label(RichText::new(e).color(t.danger).size(12.0));
-                }
             });
     }
     if apply {
         apply_filter(app);
     }
 
-    if !editable {
-        egui::Frame::new()
-            .fill(t.warning.gamma_multiply(0.12))
-            .inner_margin(Margin::symmetric(12, 6))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    icons::show(ui, Icon::Lock, 14.0, t.warning);
-                    ui.label(
-                        RichText::new(tr(
-                            "Read only: this table has no primary or unique key, so changed rows could not be found again safely.",
-                        ))
-                        .size(12.5),
-                    );
-                });
-            });
+    let error = match app.tabs.get(i) {
+        Some(Tab::Data(d)) => d.error.clone(),
+        _ => None,
+    };
+    if let Some(e) = &error {
+        banner(ui, Icon::Warning, t.danger, e);
+    }
+    if table.is_some() && !editable {
+        banner(
+            ui,
+            Icon::Lock,
+            t.warning,
+            tr("Read only: this table has no primary or unique key, so changed rows could not be found again safely."),
+        );
     }
 
     let Some(Tab::Data(d)) = app.tabs.get_mut(i) else {
         return;
     };
-    if d.rows_dirty {
-        compute_rows(d, &table);
-    }
+    let loading = d.req.is_some() || (d.rows.is_none() && error.is_none());
+    let (Some(table), Some(rs)) = (table, d.rows.clone()) else {
+        if loading {
+            ui.add_space(20.0);
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                ui.spinner();
+                ui.label(tr("Loading …"));
+            });
+        }
+        return;
+    };
     let cols: Vec<ColSpec> = table
         .columns
         .iter()
@@ -627,95 +502,102 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
             width: width_for(&c.name, &c.ty),
         })
         .collect();
-    let n_existing = d.rows.len();
+    let n_existing = rs.rows.len();
     let nrows = n_existing + d.new_rows.len();
-    let rows = d.rows.clone();
-    let row_of = |r: usize| rows.get(r).copied();
-    let cursor = d.cursor.and_then(|(id, c)| {
-        if id >= u64::MAX / 2 {
-            Some(((id - u64::MAX / 2) as usize + n_existing, c))
-        } else {
-            rows.iter().position(|x| *x == id).map(|p| (p, c))
-        }
-    });
-    let editing_pos = d.editing.as_ref().and_then(|(id, c, _)| {
-        if *id >= u64::MAX / 2 {
-            Some(((*id - u64::MAX / 2) as usize + n_existing, *c))
-        } else {
-            rows.iter().position(|x| x == id).map(|p| (p, *c))
-        }
-    });
     let mut edit_buf = d.editing.as_ref().map(|(_, _, s)| s.clone()).unwrap_or_default();
-    let edits = d.edits.clone();
-    let new_rows = d.new_rows.clone();
-    let deleted = d.deleted.clone();
-    let sort = d.sort;
-    let tname = table.name.clone();
-    let colnames: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
-
+    let editing_pos = d.editing.as_ref().map(|(r, c, _)| (*r, *c));
+    let start = d.page * d.page_size;
     let footer_h = 28.0;
     let grid_h = (ui.available_height() - footer_h).max(60.0);
     let mut out = GridOut::default();
-    ui.allocate_ui(vec2(ui.available_width(), grid_h), |ui| {
-        let id = format!("data{i}");
-        let spec = GridSpec {
-            id: &id,
-            cols: &cols,
-            nrows,
-            row_label: &|r| match row_of(r) {
-                Some(id) => group_digits(id + 1),
-                None => "*".into(),
-            },
-            cell: &|r, c| match row_of(r) {
-                Some(id) => match edits.get(&(id, c)) {
-                    Some(Some(v)) => (v.clone(), CellStyle::Edited),
-                    Some(None) => ("NULL".into(), CellStyle::Edited),
-                    None => cell_text(&demo::cell(&tname, colnames.get(c).map_or("", String::as_str), id)),
+    {
+        let (edits, new_rows, deleted) = (&d.edits, &d.new_rows, &d.deleted);
+        ui.allocate_ui(vec2(ui.available_width(), grid_h), |ui| {
+            let id = format!("data{i}");
+            let spec = GridSpec {
+                id: &id,
+                cols: &cols,
+                nrows,
+                row_label: &|r| {
+                    if r < n_existing {
+                        group_digits(start + r as u64 + 1)
+                    } else {
+                        "*".into()
+                    }
                 },
-                None => match new_rows.get(r - n_existing).and_then(|row| row.get(c)) {
-                    Some(Some(v)) => (v.clone(), CellStyle::Normal),
-                    _ => ("NULL".into(), CellStyle::Null),
+                cell: &|r, c| {
+                    if r < n_existing {
+                        match edits.get(&(r, c)) {
+                            Some(Some(v)) => (v.clone(), CellStyle::Edited),
+                            Some(None) => ("NULL".into(), CellStyle::Edited),
+                            None => rs
+                                .rows
+                                .get(r)
+                                .and_then(|row| row.get(c))
+                                .map_or((String::new(), CellStyle::Normal), cell_text),
+                        }
+                    } else {
+                        match new_rows.get(r - n_existing).and_then(|row| row.get(c)) {
+                            Some(Some(v)) => (v.clone(), CellStyle::Normal),
+                            _ => ("NULL".into(), CellStyle::Null),
+                        }
+                    }
                 },
-            },
-            mark: &|r| match row_of(r) {
-                Some(id) if deleted.contains(&id) => RowMark::Deleted,
-                Some(id) if edits.keys().any(|(er, _)| *er == id) => RowMark::Edited,
-                Some(_) => RowMark::None,
-                None => RowMark::New,
-            },
-            cursor,
-            sort,
-        };
-        out = grid(ui, t, &spec, editing_pos.map(|(r, c)| (r, c, &mut edit_buf)));
-    });
+                mark: &|r| {
+                    if r >= n_existing {
+                        RowMark::New
+                    } else if deleted.contains(&r) {
+                        RowMark::Deleted
+                    } else if edits.keys().any(|(er, _)| *er == r) {
+                        RowMark::Edited
+                    } else {
+                        RowMark::None
+                    }
+                },
+                cursor: d.cursor,
+                sort: d.sort,
+            };
+            out = grid(ui, t, &spec, editing_pos.map(|(r, c)| (r, c, &mut edit_buf)));
+        });
+    }
 
     // Apply grid interaction.
-    let Some(Tab::Data(d)) = app.tabs.get_mut(i) else {
-        return;
-    };
-    let id_of = |r: usize| -> u64 {
-        match rows.get(r) {
-            Some(id) => *id,
-            None => u64::MAX / 2 + (r - n_existing) as u64,
+    let current = |d: &DataTab, r: usize, c: usize| -> String {
+        if r < n_existing {
+            match d.edits.get(&(r, c)) {
+                Some(v) => v.clone().unwrap_or_default(),
+                None => rs
+                    .rows
+                    .get(r)
+                    .and_then(|row| row.get(c))
+                    .map(|v| if v.is_null() { String::new() } else { v.display() })
+                    .unwrap_or_default(),
+            }
+        } else {
+            d.new_rows
+                .get(r - n_existing)
+                .and_then(|row| row.get(c))
+                .cloned()
+                .flatten()
+                .unwrap_or_default()
         }
     };
     if let Some((_, _, buf)) = d.editing.as_mut() {
         *buf = edit_buf;
     }
     if out.commit
-        && let Some((id, c, buf)) = d.editing.take()
+        && let Some((r, c, buf)) = d.editing.take()
     {
-        if id >= u64::MAX / 2 {
-            let k = (id - u64::MAX / 2) as usize;
-            if let Some(cell) = d.new_rows.get_mut(k).and_then(|row| row.get_mut(c)) {
+        if r >= n_existing {
+            if let Some(cell) = d.new_rows.get_mut(r - n_existing).and_then(|row| row.get_mut(c)) {
                 *cell = Some(buf);
             }
         } else {
-            let orig = demo::cell(&table.name, colnames.get(c).map_or("", String::as_str), id).display();
-            if orig == buf {
-                d.edits.remove(&(id, c));
+            let orig = rs.rows.get(r).and_then(|row| row.get(c));
+            if orig.is_some_and(|v| !v.is_null() && v.display() == buf) {
+                d.edits.remove(&(r, c));
             } else {
-                d.edits.insert((id, c), Some(buf));
+                d.edits.insert((r, c), Some(buf));
             }
         }
     }
@@ -723,32 +605,16 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
         d.editing = None;
     }
     if let Some((r, c)) = out.clicked {
-        d.cursor = Some((id_of(r), c));
-        if d.editing
-            .as_ref()
-            .is_some_and(|(id, ec, _)| (*id, *ec) != (id_of(r), c))
-        {
+        d.cursor = Some((r, c));
+        if d.editing.as_ref().is_some_and(|(er, ec, _)| (*er, *ec) != (r, c)) {
             d.editing = None;
         }
     }
     if let Some((r, c)) = out.double {
-        let id = id_of(r);
-        d.cursor = Some((id, c));
-        if editable && !d.deleted.contains(&id) {
-            let current = if id >= u64::MAX / 2 {
-                new_rows
-                    .get(r - n_existing)
-                    .and_then(|row| row.get(c))
-                    .cloned()
-                    .flatten()
-                    .unwrap_or_default()
-            } else {
-                match d.edits.get(&(id, c)) {
-                    Some(v) => v.clone().unwrap_or_default(),
-                    None => demo::cell(&table.name, colnames.get(c).map_or("", String::as_str), id).display(),
-                }
-            };
-            d.editing = Some((id, c, current));
+        d.cursor = Some((r, c));
+        if editable && !d.deleted.contains(&r) {
+            let v = current(d, r, c);
+            d.editing = Some((r, c, v));
         }
     }
     if let Some(c) = out.header {
@@ -757,7 +623,8 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
             Some((sc, false)) if sc == c => None,
             _ => Some((c, true)),
         };
-        d.rows_dirty = true;
+        d.clear_changes();
+        d.reload();
     }
     // Keyboard: arrows move the cell cursor, Enter/F2 edits, Ctrl+C copies.
     let typing = ui.ctx().text_edit_focused();
@@ -782,78 +649,39 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
             (dx, dy, edit, copy)
         });
         if (dx != 0 || dy != 0) && nrows > 0 {
-            let (r, c) = cursor.unwrap_or((0, 0));
+            let (r, c) = d.cursor.unwrap_or((0, 0));
             let nr = (r as i64 + dy).clamp(0, nrows as i64 - 1) as usize;
             let nc = (c as i64 + dx).clamp(0, cols.len() as i64 - 1) as usize;
-            d.cursor = Some((id_of(nr), nc));
+            d.cursor = Some((nr, nc));
         }
         if edit
             && editable
-            && let Some((id, c)) = d.cursor
-            && id < u64::MAX / 2
+            && let Some((r, c)) = d.cursor
+            && !d.deleted.contains(&r)
         {
-            let current = match d.edits.get(&(id, c)) {
-                Some(v) => v.clone().unwrap_or_default(),
-                None => demo::cell(&table.name, colnames.get(c).map_or("", String::as_str), id).display(),
-            };
-            d.editing = Some((id, c, current));
+            let v = current(d, r, c);
+            d.editing = Some((r, c, v));
         }
-        if copy
-            && let Some((id, c)) = d.cursor
-            && id < u64::MAX / 2
-        {
-            let v = demo::cell(&table.name, colnames.get(c).map_or("", String::as_str), id).display();
-            ui.ctx().copy_text(v);
+        if copy && let Some((r, c)) = d.cursor {
+            ui.ctx().copy_text(current(d, r, c));
         }
     }
 
-    // Footer: position, total and the statement the real app would send.
-    let start = d.page * d.page_size;
-    let shown = d.rows.len();
-    let q = |s: &str| dbcraft_sql::quote_ident(s, dialect);
-    let mut sql = match dialect {
-        dbcraft_sql::Dialect::MySql => format!("SELECT * FROM {}", q(&table.name)),
-        dbcraft_sql::Dialect::MsSql => format!("SELECT * FROM {}.{}", q(&obj.schema), q(&table.name)),
-    };
-    if let Some(f) = d.applied.as_ref().filter(|_| !d.filter.trim().is_empty()) {
-        let _ = f;
-        sql.push_str(&format!(" WHERE {}", d.filter.trim()));
-    }
-    let order = match d.sort {
-        Some((c, asc)) => format!(
-            "{} {}",
-            q(colnames.get(c).map_or("", String::as_str)),
-            if asc { "ASC" } else { "DESC" }
-        ),
-        None => table
-            .columns
-            .iter()
-            .find(|c| c.pk)
-            .map(|c| q(&c.name))
-            .unwrap_or_else(|| "1".into()),
-    };
-    match dialect {
-        dbcraft_sql::Dialect::MySql => sql.push_str(&format!(" ORDER BY {order} LIMIT {} OFFSET {start}", d.page_size)),
-        dbcraft_sql::Dialect::MsSql => sql.push_str(&format!(
-            " ORDER BY {order} OFFSET {start} ROWS FETCH NEXT {} ROWS ONLY",
-            d.page_size
-        )),
-    }
-    let summary = if d.applied.is_some() {
-        trf(
-            "{n} matching rows on this page (demo filter)",
-            &[("n", &group_digits(shown as u64))],
-        )
-    } else {
-        trf(
+    // Footer: position, total and the statement that loaded the page.
+    let shown = n_existing as u64;
+    let summary = match total {
+        _ if !d.applied_filter.is_empty() => trf("{n} matching rows on this page", &[("n", &group_digits(shown))]),
+        Some(total) => trf(
             "Rows {from}–{to} of about {total}",
             &[
-                ("from", &group_digits(start + 1)),
-                ("to", &group_digits(start + shown as u64)),
-                ("total", &group_digits(table.rows)),
+                ("from", &group_digits(if shown == 0 { 0 } else { start + 1 })),
+                ("to", &group_digits(start + shown)),
+                ("total", &group_digits(total)),
             ],
-        )
+        ),
+        None => trf("{n} rows", &[("n", &group_digits(shown))]),
     };
+    let sql = d.sql.clone();
     egui::Frame::new()
         .fill(t.surface_alt)
         .inner_margin(Margin::symmetric(10, 0))
@@ -861,6 +689,9 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
             ui.set_min_size(vec2(ui.available_width(), footer_h));
             ui.horizontal_centered(|ui| {
                 ui.label(widgets::muted(t, summary).size(12.0));
+                if rs.truncated && d.applied_filter.is_empty() {
+                    widgets::badge(ui, t, tr("more rows on the next page"), t.text_muted);
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let clip = ui.available_width() - 20.0;
                     ui.add_sized(
@@ -872,36 +703,47 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
         });
 }
 
+fn banner(ui: &mut Ui, icon: Icon, color: egui::Color32, text: &str) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.12))
+        .inner_margin(Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                icons::show(ui, icon, 14.0, color);
+                ui.add(egui::Label::new(RichText::new(text).size(12.5)).wrap());
+            });
+        });
+}
+
 /// Read-only grid for query results.
-pub fn result_grid(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: &str,
-    columns: &[String],
-    rows: &[Vec<Cell>],
-    cursor: &mut Option<(u64, usize)>,
-) {
-    let cols: Vec<ColSpec> = columns
+pub fn result_grid(ui: &mut Ui, t: &Tokens, id: &str, rs: &ResultSet, cursor: &mut Option<(u64, usize)>) {
+    let cols: Vec<ColSpec> = rs
+        .columns
         .iter()
         .enumerate()
         .map(|(i, name)| {
-            let ty = rows
-                .first()
-                .and_then(|r| r.get(i))
-                .map(|c| match c {
-                    Cell::Int(_) => "int",
-                    Cell::Dec(_) => "decimal",
-                    Cell::DateTime(_) => "datetime",
-                    Cell::Bool(_) => "bit",
-                    Cell::Bytes(_) => "blob",
-                    _ => "varchar",
-                })
-                .unwrap_or("varchar");
+            let reported = rs.types.get(i).filter(|t| !t.is_empty()).cloned();
+            let ty = reported.unwrap_or_else(|| {
+                rs.rows
+                    .first()
+                    .and_then(|r| r.get(i))
+                    .map(|c| match c {
+                        Value::Int(_) | Value::UInt(_) => "int",
+                        Value::Dec(_) | Value::Float(_) => "decimal",
+                        Value::DateTime(_) => "datetime",
+                        Value::Bool(_) => "bit",
+                        Value::Bytes { .. } => "blob",
+                        _ => "varchar",
+                    })
+                    .unwrap_or("varchar")
+                    .to_string()
+            });
             ColSpec {
                 name: name.clone(),
-                ty: ty.to_string(),
+                width: width_for(name, &ty),
+                ty,
                 pk: false,
-                width: width_for(name, ty),
             }
         })
         .collect();
@@ -909,12 +751,13 @@ pub fn result_grid(
     let spec = GridSpec {
         id,
         cols: &cols,
-        nrows: rows.len(),
+        nrows: rs.rows.len(),
         row_label: &|r| group_digits(r as u64 + 1),
         cell: &|r, c| {
-            rows.get(r)
+            rs.rows
+                .get(r)
                 .and_then(|row| row.get(c))
-                .map_or(("".into(), CellStyle::Normal), cell_text)
+                .map_or((String::new(), CellStyle::Normal), cell_text)
         },
         mark: &|_| RowMark::None,
         cursor: cur,

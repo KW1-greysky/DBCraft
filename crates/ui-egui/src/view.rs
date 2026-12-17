@@ -8,10 +8,11 @@ use egui::{
 };
 
 use crate::app::{App, BottomTab, JobState, MENUS, ObjRef, Tab, UI_COMMANDS, command_meta};
-use crate::demo::{self, DbKind, Mark};
 use crate::icons::{self, Icon};
 use crate::theme::{ThemeMode, Tokens};
 use crate::widgets;
+use dbcraft_core::{AgentAccess, ConnId, DbKind, Mark};
+use dbcraft_engine::{ConnState, LogKind};
 
 const TAB_H: f32 = 34.0;
 const TREE_ROW_H: f32 = 24.0;
@@ -46,14 +47,16 @@ struct TreeRow {
 #[derive(Clone)]
 enum RowKind {
     Folder,
-    Conn(usize),
+    Conn(ConnId),
+    /// Loading, connecting or an error line.
+    Status,
     Container,
     Table(ObjRef),
     Object,
 }
 
 enum TreeAction {
-    Toggle(String, Option<usize>),
+    Toggle(String, Option<ConnId>),
     Select(String),
     Open(ObjRef),
     Run(&'static str, String),
@@ -63,7 +66,8 @@ impl App {
     pub fn show(&mut self, ui: &mut Ui) {
         let t = Tokens::for_theme(ui.ctx().theme());
         let dt = f64::from(ui.input(|i| i.stable_dt).min(0.1));
-        if self.tick(dt) {
+        let busy = self.update();
+        if self.tick_jobs(dt) || busy {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
         }
         if let Some((_, until)) = &self.notice {
@@ -360,24 +364,48 @@ impl App {
 
     // ---- connection tree ------------------------------------------------------------------
 
+    /// A muted status line in the tree: loading, connecting or an error.
+    fn status_row(&self, t: &Tokens, key: &str, depth: usize) -> Option<TreeRow> {
+        let (label, error) = match self.load_errors.get(key) {
+            Some(e) => (e.clone(), true),
+            None if self.loading.values().any(|k| k == key) => (tr("Loading …").to_string(), false),
+            None => return None,
+        };
+        Some(TreeRow {
+            key: format!("s/{key}"),
+            depth,
+            label,
+            hint: String::new(),
+            icon: if error { Icon::Warning } else { Icon::Refresh },
+            icon_color: if error { t.danger } else { t.text_muted },
+            expandable: false,
+            expanded: false,
+            muted: true,
+            kind: RowKind::Status,
+        })
+    }
+
     fn tree_rows(&self, t: &Tokens) -> Vec<TreeRow> {
         let filter = self.tree_filter.trim().to_lowercase();
         let filtering = !filter.is_empty();
+        let cache = &self.s.cache;
         let mut rows = Vec::new();
-        let mut folders: Vec<Option<String>> = Vec::new();
-        for c in &self.conns {
+        let mut folders: Vec<String> = Vec::new();
+        for c in &self.s.conns {
             if !folders.contains(&c.folder) {
                 folders.push(c.folder.clone());
             }
         }
         // Connections without a folder come last.
-        folders.sort_by_key(Option::is_none);
+        folders.sort_by_key(String::is_empty);
         for folder in folders {
-            let base = if let Some(f) = &folder {
+            let base = if folder.is_empty() {
+                0
+            } else {
                 rows.push(TreeRow {
-                    key: format!("f/{f}"),
+                    key: format!("f/{folder}"),
                     depth: 0,
-                    label: f.clone(),
+                    label: folder.clone(),
                     hint: String::new(),
                     icon: Icon::Schema,
                     icon_color: t.text_muted,
@@ -387,12 +415,12 @@ impl App {
                     kind: RowKind::Folder,
                 });
                 1
-            } else {
-                0
             };
-            for (ci, c) in self.conns.iter().enumerate().filter(|(_, c)| c.folder == folder) {
-                let ckey = format!("c/{ci}");
-                let open = c.online && (filtering || self.expanded.contains(&ckey));
+            for c in self.s.conns.iter().filter(|c| c.folder == folder) {
+                let ckey = format!("c/{}", c.id);
+                let state = self.s.conn_state(c.id);
+                let online = matches!(state, ConnState::Open(_));
+                let expanded = filtering || self.expanded.contains(&ckey);
                 rows.push(TreeRow {
                     key: ckey.clone(),
                     depth: base,
@@ -401,20 +429,58 @@ impl App {
                     icon: Icon::Database,
                     icon_color: mark_color(t, c.mark).unwrap_or(t.object),
                     expandable: true,
-                    expanded: open,
-                    muted: !c.online,
-                    kind: RowKind::Conn(ci),
+                    expanded: expanded && online,
+                    muted: !online,
+                    kind: RowKind::Conn(c.id),
                 });
-                if !open {
+                if !self.expanded.contains(&ckey) {
                     continue;
                 }
-                for db in &c.databases {
-                    let dkey = format!("{ckey}/{}", db.name);
+                match state {
+                    ConnState::Connecting => {
+                        rows.push(TreeRow {
+                            key: format!("s/{ckey}"),
+                            depth: base + 1,
+                            label: tr("Connecting …").into(),
+                            hint: String::new(),
+                            icon: Icon::Plug,
+                            icon_color: t.text_muted,
+                            expandable: false,
+                            expanded: false,
+                            muted: true,
+                            kind: RowKind::Status,
+                        });
+                        continue;
+                    }
+                    ConnState::Failed(e) => {
+                        rows.push(TreeRow {
+                            key: format!("s/{ckey}"),
+                            depth: base + 1,
+                            label: e.clone(),
+                            hint: String::new(),
+                            icon: Icon::Warning,
+                            icon_color: t.danger,
+                            expandable: false,
+                            expanded: false,
+                            muted: true,
+                            kind: RowKind::Status,
+                        });
+                        continue;
+                    }
+                    ConnState::Closed => continue,
+                    ConnState::Open(_) => {}
+                }
+                let Some(dbs) = cache.databases.get(&c.id) else {
+                    rows.extend(self.status_row(t, &ckey, base + 1));
+                    continue;
+                };
+                for db in dbs {
+                    let dkey = format!("{ckey}/{db}");
                     let dopen = filtering || self.expanded.contains(&dkey);
                     rows.push(TreeRow {
                         key: dkey.clone(),
                         depth: base + 1,
-                        label: db.name.clone(),
+                        label: db.clone(),
                         hint: String::new(),
                         icon: Icon::Database,
                         icon_color: t.text_muted,
@@ -426,15 +492,27 @@ impl App {
                     if !dopen {
                         continue;
                     }
-                    for s in &db.schemas {
-                        let skey = format!("{dkey}/{}", s.name);
+                    // T-SQL: schemas below the database; MySQL: the database is the schema.
+                    let schemas: Vec<String> = if c.kind.has_schemas() {
+                        match cache.schemas.get(&(c.id, db.clone())) {
+                            Some(s) => s.clone(),
+                            None => {
+                                rows.extend(self.status_row(t, &dkey, base + 2));
+                                continue;
+                            }
+                        }
+                    } else {
+                        vec![String::new()]
+                    };
+                    for schema in schemas {
+                        let skey = format!("{dkey}/{schema}");
                         let mut depth = base + 2;
                         if c.kind.has_schemas() {
                             let sopen = filtering || self.expanded.contains(&skey);
                             rows.push(TreeRow {
                                 key: skey.clone(),
                                 depth,
-                                label: s.name.clone(),
+                                label: schema.clone(),
                                 hint: tr("schema").into(),
                                 icon: Icon::Schema,
                                 icon_color: t.text_muted,
@@ -448,40 +526,31 @@ impl App {
                             }
                             depth += 1;
                         }
+                        // Loads are filed under the node that asked: the database (MySQL) or
+                        // the schema (T-SQL).
+                        let load_key = if c.kind.has_schemas() {
+                            skey.clone()
+                        } else {
+                            dkey.clone()
+                        };
+                        let Some(objs) = cache.objects.get(&(c.id, db.clone(), schema.clone())) else {
+                            rows.extend(self.status_row(t, &load_key, depth));
+                            continue;
+                        };
+                        let named = |v: &Vec<String>| -> Vec<(String, String)> {
+                            v.iter().map(|n| (n.clone(), String::new())).collect()
+                        };
                         let groups: [ObjectGroup; 5] = [
                             (
                                 "tables",
                                 tr("Tables"),
                                 Icon::Table,
-                                s.tables
-                                    .iter()
-                                    .map(|tb| (tb.name.clone(), group_digits(tb.rows)))
-                                    .collect(),
+                                objs.tables.iter().map(|(n, r)| (n.clone(), group_digits(*r))).collect(),
                             ),
-                            (
-                                "views",
-                                tr("Views"),
-                                Icon::View,
-                                s.views.iter().map(|v| (v.clone(), String::new())).collect(),
-                            ),
-                            (
-                                "procedures",
-                                tr("Procedures"),
-                                Icon::Procedure,
-                                s.procedures.iter().map(|v| (v.clone(), String::new())).collect(),
-                            ),
-                            (
-                                "functions",
-                                tr("Functions"),
-                                Icon::Function,
-                                s.functions.iter().map(|v| (v.clone(), String::new())).collect(),
-                            ),
-                            (
-                                "triggers",
-                                tr("Triggers"),
-                                Icon::Trigger,
-                                s.triggers.iter().map(|v| (v.clone(), String::new())).collect(),
-                            ),
+                            ("views", tr("Views"), Icon::View, named(&objs.views)),
+                            ("procedures", tr("Procedures"), Icon::Procedure, named(&objs.procedures)),
+                            ("functions", tr("Functions"), Icon::Function, named(&objs.functions)),
+                            ("triggers", tr("Triggers"), Icon::Trigger, named(&objs.triggers)),
                         ];
                         for (gid, glabel, icon, items) in groups {
                             let items: Vec<_> = items
@@ -510,12 +579,7 @@ impl App {
                             }
                             for (name, hint) in items {
                                 let kind = if gid == "tables" {
-                                    RowKind::Table(ObjRef {
-                                        conn: ci,
-                                        db: db.name.clone(),
-                                        schema: s.name.clone(),
-                                        table: name.clone(),
-                                    })
+                                    RowKind::Table(ObjRef::new(c.id, db, &schema, &name))
                                 } else {
                                     RowKind::Object
                                 };
@@ -581,8 +645,9 @@ impl App {
                 match a {
                     TreeAction::Toggle(key, conn) => {
                         if let Some(ci) = conn
-                            && self.conns.get(ci).is_some_and(|c| !c.online)
+                            && !self.s.is_open(ci)
                         {
+                            self.retry_loads(ci);
                             self.connect(ci);
                         } else if !self.expanded.remove(&key) {
                             self.expanded.insert(key);
@@ -646,7 +711,7 @@ impl App {
         );
         let mut right = rect.right() - 12.0;
         let conn = match &row.kind {
-            RowKind::Conn(ci) => self.conns.get(*ci),
+            RowKind::Conn(ci) => self.conn(*ci),
             _ => None,
         };
         if let Some(c) = conn
@@ -739,7 +804,7 @@ impl App {
                 });
             }
             RowKind::Conn(ci) => {
-                let online = self.conns.get(*ci).is_some_and(|c| c.online);
+                let online = self.s.is_open(*ci);
                 resp.context_menu(|ui| {
                     ui.set_min_width(220.0);
                     let ids: &[&'static str] = if online {
@@ -775,7 +840,7 @@ impl App {
             self.tab_bar(ui, t);
             let prod = self
                 .active_conn()
-                .and_then(|c| self.conns.get(c))
+                .and_then(|c| self.conn(c))
                 .is_some_and(|c| c.production);
             if prod {
                 // Production: a red line under the tab bar plus a text badge in the tab toolbar.
@@ -805,7 +870,7 @@ impl App {
         let mut close = None;
         for (i, tab) in self.tabs.iter().enumerate() {
             let title = tab.title();
-            let conn = self.conns.get(tab.conn());
+            let conn = self.conn(tab.conn());
             let icon = match tab {
                 Tab::Data(_) => Icon::Table,
                 Tab::Query(_) => Icon::Query,
@@ -915,11 +980,19 @@ impl App {
             ui.painter().rect_filled(r, CornerRadius::same(14), t.accent_soft);
             icons::paint(ui, r.shrink(14.0), Icon::Database, t.accent);
             ui.add_space(12.0);
-            ui.label(RichText::new(tr("No table open")).size(18.0).strong());
-            ui.label(widgets::muted(
-                t,
-                tr("Double-click a table in the tree, or open a query with Ctrl+T."),
-            ));
+            if self.s.conns.is_empty() {
+                ui.label(RichText::new(tr("No connections yet")).size(18.0).strong());
+                ui.label(widgets::muted(
+                    t,
+                    tr("Real databases come with M2. Start with --demo to try the demo connections."),
+                ));
+            } else {
+                ui.label(RichText::new(tr("No table open")).size(18.0).strong());
+                ui.label(widgets::muted(
+                    t,
+                    tr("Double-click a table in the tree, or open a query with Ctrl+T."),
+                ));
+            }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 let w = 300.0;
@@ -973,8 +1046,8 @@ impl App {
                         .inner_margin(Margin::symmetric(12, 4))
                         .show(ui, |ui| match self.bottom_tab {
                             BottomTab::Jobs => self.jobs_list(ui, t),
-                            BottomTab::History => history_list(ui, t),
-                            BottomTab::Log => log_list(ui, t),
+                            BottomTab::History => history_list(ui, t, self),
+                            BottomTab::Log => log_list(ui, t, self),
                         });
                 });
         });
@@ -1030,26 +1103,33 @@ impl App {
     fn status_bar(&mut self, ui: &mut Ui, t: &Tokens) {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let conn = self.active_conn().and_then(|c| self.conns.get(c));
+            let conn = self.active_conn().and_then(|c| self.conn(c));
             match conn {
                 Some(c) => {
-                    let (dot, state) = if c.online {
-                        (t.success, tr("connected"))
-                    } else {
-                        (t.text_muted, tr("offline"))
+                    let server = self.s.server(c.id);
+                    let (dot, state) = match self.s.conn_state(c.id) {
+                        ConnState::Open(_) => (t.success, tr("connected")),
+                        ConnState::Connecting => (t.warning, tr("connecting")),
+                        ConnState::Failed(_) => (t.danger, tr("failed")),
+                        ConnState::Closed => (t.text_muted, tr("offline")),
                     };
                     let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                     ui.painter().circle_filled(r.center(), 4.0, dot);
                     ui.label(RichText::new(&c.name).strong().size(12.0));
-                    ui.label(widgets::muted(t, format!("{state} · {}", c.version)).size(12.0));
-                    ui.add_space(4.0);
-                    let (icon, text, col) = if c.tls {
-                        (Icon::Lock, tr("TLS 1.3"), t.success)
-                    } else {
-                        (Icon::Unlock, tr("unencrypted"), t.warning)
+                    let detail = match server {
+                        Some(info) => format!("{state} · {}", info.version),
+                        None => state.to_string(),
                     };
-                    icons::show(ui, icon, 12.0, col);
-                    ui.label(RichText::new(text).size(12.0).color(col));
+                    ui.label(widgets::muted(t, detail).size(12.0));
+                    if let Some(info) = server {
+                        ui.add_space(4.0);
+                        let (icon, text, col) = match &info.tls {
+                            Some(v) => (Icon::Lock, v.clone(), t.success),
+                            None => (Icon::Unlock, tr("unencrypted").to_string(), t.warning),
+                        };
+                        icons::show(ui, icon, 12.0, col);
+                        ui.label(RichText::new(text).size(12.0).color(col));
+                    }
                     if c.ssh.is_some() {
                         icons::show(ui, Icon::Tunnel, 12.0, t.text_muted);
                         ui.label(widgets::muted(t, tr("SSH tunnel")).size(12.0));
@@ -1057,9 +1137,9 @@ impl App {
                     if c.production {
                         widgets::badge(ui, t, tr("PRODUCTION"), t.danger);
                     }
-                    if c.agent != demo::AgentAccess::None {
+                    if c.agent_access() != AgentAccess::None {
                         icons::show(ui, Icon::Agent, 12.0, t.text_muted);
-                        let a = if c.agent == demo::AgentAccess::ReadOnly {
+                        let a = if c.agent_access() == AgentAccess::ReadOnly {
                             tr("Agents: read only")
                         } else {
                             tr("Agents: read and write")
@@ -1072,9 +1152,15 @@ impl App {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                widgets::badge(ui, t, tr("Clickdummy: simulated data"), t.warning);
+                let demo = self
+                    .active_conn()
+                    .and_then(|c| self.s.server(c))
+                    .is_some_and(|i| i.demo);
+                if demo {
+                    widgets::badge(ui, t, tr("Demo database: nothing reaches a real server"), t.warning);
+                }
                 if let Some(Tab::Query(q)) = self.active_tab() {
-                    if q.open_tx {
+                    if self.s.open_tx.get(&q.conn).copied().unwrap_or(false) {
                         widgets::badge(ui, t, tr("Transaction open"), t.warning);
                     } else if q.autocommit {
                         ui.label(widgets::muted(t, tr("Auto-commit")).size(12.0));
@@ -1107,31 +1193,34 @@ impl App {
         enum Target {
             Command(&'static str),
             Table(ObjRef),
-            Connect(usize),
+            Connect(ConnId),
         }
         let q = pal.query.to_lowercase();
         let mut items: Vec<(Icon, String, String, Target)> = Vec::new();
-        for (ci, c) in self.conns.iter().enumerate() {
-            if c.online {
-                for db in &c.databases {
-                    for s in &db.schemas {
-                        for tb in &s.tables {
-                            let obj = ObjRef {
-                                conn: ci,
-                                db: db.name.clone(),
-                                schema: s.name.clone(),
-                                table: tb.name.clone(),
-                            };
-                            items.push((Icon::Table, obj.qualified(), c.name.clone(), Target::Table(obj)));
-                        }
-                    }
-                }
-            } else {
+        // Tables already known (loaded in the tree); the full search over all objects comes later.
+        let mut known: Vec<(ObjRef, String)> = self
+            .s
+            .cache
+            .objects
+            .iter()
+            .flat_map(|((conn, db, schema), objs)| {
+                let name = self.conn(*conn).map(|c| c.name.clone()).unwrap_or_default();
+                objs.tables
+                    .iter()
+                    .map(move |(t, _)| (ObjRef::new(*conn, db, schema, t), name.clone()))
+            })
+            .collect();
+        known.sort_by_key(|(o, _)| (o.conn, o.qualified()));
+        for (obj, conn_name) in known {
+            items.push((Icon::Table, obj.qualified(), conn_name, Target::Table(obj)));
+        }
+        for c in &self.s.conns {
+            if !self.s.is_open(c.id) {
                 items.push((
                     Icon::Plug,
                     trf("Connect: {name}", &[("name", &c.name)]),
                     c.host.clone(),
-                    Target::Connect(ci),
+                    Target::Connect(c.id),
                 ));
             }
         }
@@ -1280,7 +1369,14 @@ impl App {
     }
 }
 
-fn history_list(ui: &mut Ui, t: &Tokens) {
+fn history_list(ui: &mut Ui, t: &Tokens, app: &App) {
+    if app.s.history.is_empty() {
+        ui.label(widgets::muted(
+            t,
+            tr("No queries yet. Every statement you run appears here."),
+        ));
+        return;
+    }
     egui::Grid::new("history")
         .num_columns(5)
         .spacing(vec2(16.0, 6.0))
@@ -1295,23 +1391,40 @@ fn history_list(ui: &mut Ui, t: &Tokens) {
                 ui.label(widgets::muted(t, h).size(11.5).strong());
             }
             ui.end_row();
-            for (time, conn, sql, ms, result) in demo::history() {
-                ui.label(widgets::muted(t, time).monospace());
+            for h in app.s.history.iter().rev().take(200) {
+                let conn = app.conn(h.conn).map(|c| c.name.clone()).unwrap_or_default();
+                let sql: String = h.sql.split_whitespace().collect::<Vec<_>>().join(" ");
+                let sql = if sql.chars().count() > 90 {
+                    format!("{}…", sql.chars().take(89).collect::<String>())
+                } else {
+                    sql
+                };
+                ui.label(widgets::muted(t, dbcraft_i18n::fmt_time(&h.at)).monospace());
                 ui.label(conn);
                 ui.label(RichText::new(sql).monospace().size(12.0));
-                ui.label(widgets::muted(t, format!("{ms} ms")));
-                ui.label(widgets::muted(t, result));
+                ui.label(widgets::muted(t, format!("{} ms", h.ms)));
+                ui.label(widgets::muted(t, &h.result));
                 ui.end_row();
             }
         });
 }
 
-fn log_list(ui: &mut Ui, t: &Tokens) {
-    for (time, conn, text) in demo::log() {
+fn log_list(ui: &mut Ui, t: &Tokens, app: &App) {
+    if app.s.log.is_empty() {
+        ui.label(widgets::muted(t, tr("Nothing logged yet.")));
+        return;
+    }
+    for l in app.s.log.iter().rev().take(500) {
+        let conn = app.conn(l.conn).map(|c| c.name.clone()).unwrap_or_default();
+        let col = match l.kind {
+            LogKind::Error => t.danger,
+            LogKind::Sent => t.text,
+            LogKind::Info => t.text_muted,
+        };
         ui.horizontal(|ui| {
-            ui.label(widgets::muted(t, time).monospace().size(12.0));
+            ui.label(widgets::muted(t, dbcraft_i18n::fmt_time(&l.at)).monospace().size(12.0));
             ui.label(RichText::new(conn).size(12.0).color(t.accent));
-            ui.label(RichText::new(text).monospace().size(12.0));
+            ui.label(RichText::new(&l.text).monospace().size(12.0).color(col));
         });
     }
 }

@@ -1,0 +1,326 @@
+//! DBCraft command line. Everything goes through the engine's commands, like the GUI.
+//!
+//! ```text
+//! dbcraft-cli [--demo] <command>
+//!   commands                         all engine commands (JSON)
+//!   exec ID [JSON]                   run a command; waits for its request, prints JSON
+//!   conns                            list connections
+//!   tables CONN [--db DB] [--schema S]
+//!   query CONN SQL [--db DB] [--format table|csv|json] [--max-rows N]
+//! ```
+//! CONN is a connection id or name. Exit codes: 0 ok, 1 error, 2 wrong usage.
+
+use std::process::ExitCode;
+use std::time::Duration;
+
+use dbcraft_core::{Outcome, ResultSet};
+use dbcraft_engine::{Reply, ReqState, Session};
+use serde_json::{Value as Json, json};
+
+const USAGE: &str = "dbcraft-cli [--demo] <command>
+  commands                          all engine commands (JSON)
+  exec ID [JSON]                    run a command; waits for its request, prints JSON
+  conns                             list connections
+  tables CONN [--db DB] [--schema S]
+  query CONN SQL [--db DB] [--format table|csv|json] [--max-rows N]
+CONN is a connection id or name. --demo uses the built-in demo connections
+(saved connections come in M2).";
+
+const WAIT: Duration = Duration::from_secs(300);
+
+struct Fail(String, u8);
+
+fn usage(msg: &str) -> Fail {
+    Fail(format!("{msg}\n\n{USAGE}"), 2)
+}
+
+fn main() -> ExitCode {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let demo = take_flag(&mut args, "--demo");
+    if args.is_empty() || take_flag(&mut args, "--help") || take_flag(&mut args, "-h") {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let mut s = if demo {
+        dbcraft_engine::demo::session()
+    } else {
+        Session::new()
+    };
+    match run(&mut s, args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Fail(msg, code)) => {
+            eprintln!("{msg}");
+            ExitCode::from(code)
+        }
+    }
+}
+
+fn take_flag(args: &mut Vec<String>, flag: &str) -> bool {
+    let before = args.len();
+    args.retain(|a| a != flag);
+    args.len() != before
+}
+
+fn take_opt(args: &mut Vec<String>, name: &str) -> Result<Option<String>, Fail> {
+    let Some(i) = args.iter().position(|a| a == name) else {
+        return Ok(None);
+    };
+    if i + 1 >= args.len() {
+        return Err(usage(&format!("{name} needs a value")));
+    }
+    let v = args.remove(i + 1);
+    args.remove(i);
+    Ok(Some(v))
+}
+
+fn exec(s: &mut Session, id: &str, p: &Json) -> Result<Json, Fail> {
+    s.execute(id, p).map_err(|e| Fail(e.0, 1))
+}
+
+/// Run a command; if it started a request, wait for it.
+fn exec_wait(s: &mut Session, id: &str, p: &Json) -> Result<(Json, Option<Reply>), Fail> {
+    let r = exec(s, id, p)?;
+    let Some(req) = r.get("request").and_then(Json::as_u64) else {
+        return Ok((r, None));
+    };
+    match s.wait(req, WAIT).map_err(|e| Fail(e.0, 1))? {
+        ReqState::Done(reply) => Ok((r, Some(reply.clone()))),
+        ReqState::Failed(e) => Err(Fail(e.clone(), 1)),
+        ReqState::Pending => Err(Fail("timed out".into(), 1)),
+    }
+}
+
+fn find_conn(s: &Session, arg: &str) -> Result<u32, Fail> {
+    if s.conns.is_empty() {
+        return Err(Fail(
+            "No connections. Saving connections comes in M2; use --demo for the demo connections.".into(),
+            1,
+        ));
+    }
+    let found = arg
+        .parse::<u32>()
+        .ok()
+        .filter(|id| s.conn(*id).is_some())
+        .or_else(|| s.conns.iter().find(|c| c.name.eq_ignore_ascii_case(arg)).map(|c| c.id));
+    found.ok_or_else(|| Fail(format!("Unknown connection: {arg}"), 1))
+}
+
+fn demo_note(s: &Session, conn: u32) {
+    if s.server(conn).is_some_and(|i| i.demo) {
+        eprintln!("(demo database: nothing reaches a real server, nothing is stored)");
+    }
+}
+
+fn print_json(v: &Json) -> Result<(), Fail> {
+    let text = serde_json::to_string_pretty(v).map_err(|e| Fail(e.to_string(), 1))?;
+    println!("{text}");
+    Ok(())
+}
+
+fn run(s: &mut Session, mut args: Vec<String>) -> Result<(), Fail> {
+    let cmd = args.remove(0);
+    match cmd.as_str() {
+        "commands" => {
+            let list: Vec<_> = dbcraft_engine::COMMANDS.iter().map(|c| c.info()).collect();
+            print_json(&serde_json::to_value(list).map_err(|e| Fail(e.to_string(), 1))?)
+        }
+        "exec" => {
+            let id = args.first().cloned().ok_or_else(|| usage("exec needs a command id"))?;
+            let p: Json = match args.get(1) {
+                Some(text) => serde_json::from_str(text).map_err(|e| usage(&format!("invalid JSON: {e}")))?,
+                None => json!({}),
+            };
+            let (r, reply) = exec_wait(s, &id, &p)?;
+            match reply {
+                Some(reply) => print_json(&dbcraft_engine::cmd::reply_json(&reply).map_err(|e| Fail(e.0, 1))?),
+                None => print_json(&r),
+            }
+        }
+        "conns" => {
+            for c in &s.conns {
+                let mut flags = Vec::new();
+                if c.production {
+                    flags.push("production");
+                }
+                if c.demo.is_some() {
+                    flags.push("demo");
+                }
+                println!(
+                    "{:>3}  {:<16} {:<10} {}@{}:{}  {}",
+                    c.id,
+                    c.name,
+                    c.kind.label(),
+                    c.user,
+                    c.host,
+                    c.port,
+                    flags.join(", ")
+                );
+            }
+            if s.conns.is_empty() {
+                eprintln!("No connections. Saving connections comes in M2; use --demo for the demo connections.");
+            }
+            Ok(())
+        }
+        "tables" => {
+            let db = take_opt(&mut args, "--db")?;
+            let schema = take_opt(&mut args, "--schema")?;
+            let conn = find_conn(s, args.first().ok_or_else(|| usage("tables needs a connection"))?)?;
+            let db = db
+                .or_else(|| s.conn(conn).map(|c| c.database.clone()))
+                .unwrap_or_default();
+            let schema = schema.unwrap_or_else(|| {
+                if s.conn(conn).is_some_and(|c| c.kind.has_schemas()) {
+                    "dbo".into()
+                } else {
+                    String::new()
+                }
+            });
+            let (_, reply) = exec_wait(s, "schema.objects", &json!({"conn": conn, "db": db, "schema": schema}))?;
+            if let Some(Reply::Objects(o)) = reply {
+                for (t, rows) in o.tables {
+                    println!("{t:<32} ~{rows} rows");
+                }
+                for v in o.views {
+                    println!("{v:<32} view");
+                }
+            }
+            demo_note(s, conn);
+            Ok(())
+        }
+        "query" => {
+            let db = take_opt(&mut args, "--db")?;
+            let format = take_opt(&mut args, "--format")?.unwrap_or_else(|| "table".into());
+            let max_rows = take_opt(&mut args, "--max-rows")?;
+            if args.len() != 2 {
+                return Err(usage("query needs a connection and SQL"));
+            }
+            let conn = find_conn(s, &args[0])?;
+            let mut p = json!({"conn": conn, "sql": args[1]});
+            if let Some(db) = db {
+                p["db"] = json!(db);
+            }
+            if let Some(n) = max_rows {
+                let n: u64 = n.parse().map_err(|_| usage("--max-rows needs a number"))?;
+                p["maxRows"] = json!(n);
+            }
+            let (_, reply) = exec_wait(s, "query.run", &p)?;
+            let Some(Reply::Statements(list)) = reply else {
+                return Err(Fail("no result".into(), 1));
+            };
+            let mut failed = None;
+            for st in &list {
+                match &st.outcome {
+                    Ok(Outcome::Rows(r)) => print_rows(r, &format)?,
+                    Ok(Outcome::Affected { rows }) => eprintln!("{rows} rows affected"),
+                    Ok(Outcome::Ok) => eprintln!("OK"),
+                    Err(e) => failed = Some(e.message.clone()),
+                }
+            }
+            demo_note(s, conn);
+            match failed {
+                Some(e) => Err(Fail(e, 1)),
+                None => Ok(()),
+            }
+        }
+        other => Err(usage(&format!("unknown command: {other}"))),
+    }
+}
+
+fn print_rows(r: &ResultSet, format: &str) -> Result<(), Fail> {
+    match format {
+        "json" => {
+            let rows: Vec<Json> = r
+                .rows
+                .iter()
+                .map(|row| {
+                    let obj: serde_json::Map<String, Json> = r
+                        .columns
+                        .iter()
+                        .zip(row)
+                        .map(|(c, v)| {
+                            let j = match v {
+                                dbcraft_core::Value::Null => Json::Null,
+                                dbcraft_core::Value::Int(i) => json!(i),
+                                dbcraft_core::Value::UInt(u) => json!(u),
+                                dbcraft_core::Value::Float(f) => json!(f),
+                                dbcraft_core::Value::Bool(b) => json!(b),
+                                other => json!(other.display()),
+                            };
+                            (c.clone(), j)
+                        })
+                        .collect();
+                    Json::Object(obj)
+                })
+                .collect();
+            print_json(&Json::Array(rows))?;
+        }
+        "csv" => {
+            let esc = |s: &str| {
+                if s.contains([',', '"', '\n', '\r']) {
+                    format!("\"{}\"", s.replace('"', "\"\""))
+                } else {
+                    s.to_string()
+                }
+            };
+            println!("{}", r.columns.iter().map(|c| esc(c)).collect::<Vec<_>>().join(","));
+            for row in &r.rows {
+                let cells: Vec<String> = row
+                    .iter()
+                    .map(|v| if v.is_null() { String::new() } else { esc(&v.display()) })
+                    .collect();
+                println!("{}", cells.join(","));
+            }
+        }
+        "table" => {
+            const MAX_W: usize = 40;
+            let cut = |s: String| -> String {
+                let s = s.replace(['\n', '\r', '\t'], " ");
+                if s.chars().count() > MAX_W {
+                    let t: String = s.chars().take(MAX_W - 1).collect();
+                    format!("{t}…")
+                } else {
+                    s
+                }
+            };
+            let cells: Vec<Vec<String>> = r
+                .rows
+                .iter()
+                .map(|row| row.iter().map(|v| cut(v.display())).collect())
+                .collect();
+            let widths: Vec<usize> = r
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    cells
+                        .iter()
+                        .filter_map(|row| row.get(i).map(|v| v.chars().count()))
+                        .chain([c.chars().count().min(MAX_W)])
+                        .max()
+                        .unwrap_or(0)
+                })
+                .collect();
+            let line = |vals: Vec<String>| -> String {
+                vals.iter()
+                    .zip(&widths)
+                    .map(|(v, w)| format!("{v:<w$}"))
+                    .collect::<Vec<_>>()
+                    .join("  ")
+                    .trim_end()
+                    .to_string()
+            };
+            println!("{}", line(r.columns.iter().map(|c| cut(c.clone())).collect()));
+            println!(
+                "{}",
+                widths.iter().map(|w| "-".repeat(*w)).collect::<Vec<_>>().join("  ")
+            );
+            for row in cells {
+                println!("{}", line(row));
+            }
+            let more = if r.truncated { " (limited; more rows exist)" } else { "" };
+            eprintln!("{} rows{more}", r.rows.len());
+        }
+        other => return Err(usage(&format!("unknown format: {other}"))),
+    }
+    Ok(())
+}

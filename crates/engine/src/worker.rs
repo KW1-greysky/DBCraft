@@ -197,6 +197,7 @@ mod tests {
         let mut c = Failing(ServerInfo {
             version: "test".into(),
             tls: None,
+            tls_verified: false,
             demo: true,
         });
         let job = Job::Execute {

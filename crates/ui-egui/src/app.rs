@@ -302,7 +302,10 @@ pub struct ConnForm {
     pub agent_login: String,
     pub redact: String,
     pub demo: Option<String>,
-    pub test_result: Option<String>,
+    pub ca_file: String,
+    /// Result of "Test connection": Ok(server) or Err(message).
+    pub test_result: Option<Result<String, String>>,
+    pub test_req: Option<u64>,
 }
 
 impl ConnForm {
@@ -332,7 +335,9 @@ impl ConnForm {
             agent_login: String::new(),
             redact: dbcraft_core::default_redact().join(", "),
             demo: None,
+            ca_file: String::new(),
             test_result: None,
+            test_req: None,
         }
     }
 
@@ -349,6 +354,7 @@ impl ConnForm {
             production: c.production,
             mark: c.mark,
             tls: c.tls,
+            ca_file: c.ca_file.clone(),
             ssh: c.ssh.is_some(),
             ssh_host: ssh.host,
             ssh_port: if ssh.port == 0 {
@@ -402,6 +408,7 @@ impl ConnForm {
             .filter(|s| !s.is_empty())
             .map(String::from)
             .collect();
+        c.ca_file = self.ca_file.trim().into();
         c.demo = self.demo.clone();
         c
     }
@@ -437,6 +444,27 @@ pub enum Dialog {
         header: bool,
     },
     About,
+    /// The engine needs a password for this connection.
+    Password {
+        conn: ConnId,
+        password: String,
+        save: bool,
+    },
+    /// The password is in the locked vault.
+    VaultUnlock {
+        conn: Option<ConnId>,
+        master: String,
+        error: Option<String>,
+    },
+    Settings(Box<SettingsForm>),
+}
+
+/// The settings dialog's fields.
+pub struct SettingsForm {
+    pub store: dbcraft_engine::store::PasswordStore,
+    pub new_master: String,
+    pub repeat: String,
+    pub error: Option<String>,
 }
 
 /// What to do when a request outside the tabs finishes.
@@ -530,12 +558,25 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     u("app.palette", "Command palette", Some("Ctrl+K")),
     u("app.theme", "Switch theme", None),
     u("app.lang", "Switch language (Deutsch/English)", None),
+    u("app.settings", "Settings…", Some("Ctrl+,")),
     u("app.about", "About DBCraft", None),
     u("app.quit", "Quit", Some("Ctrl+Q")),
 ];
 
 pub const MENUS: &[(&str, &[&str])] = &[
-    ("File", &["conn.new", "conn.edit", "-", "query.new", "-", "app.quit"]),
+    (
+        "File",
+        &[
+            "conn.new",
+            "conn.edit",
+            "-",
+            "query.new",
+            "-",
+            "app.settings",
+            "-",
+            "app.quit",
+        ],
+    ),
     (
         "Data",
         &[
@@ -1010,6 +1051,14 @@ impl App {
                 dbcraft_i18n::set_lang(self.lang);
             }
             "app.about" => self.dialog = Some(Dialog::About),
+            "app.settings" => {
+                self.dialog = Some(Dialog::Settings(Box::new(SettingsForm {
+                    store: self.s.settings.password_store,
+                    new_master: String::new(),
+                    repeat: String::new(),
+                    error: None,
+                })))
+            }
             "app.quit" => self.quit_requested = true,
             _ => {}
         }

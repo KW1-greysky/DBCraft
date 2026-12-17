@@ -288,14 +288,178 @@ fn connections_can_be_saved_and_deleted() -> T {
     Ok(())
 }
 
+fn closed_port_config(kind: dbcraft_core::DbKind) -> dbcraft_core::ConnConfig {
+    let mut cfg = dbcraft_core::ConnConfig::new(0, "Real", kind, "127.0.0.1", "u");
+    // Port 1 is closed on any normal machine: connecting fails at once.
+    cfg.port = 1;
+    cfg
+}
+
 #[test]
-fn real_servers_say_honestly_that_drivers_are_missing() -> T {
+fn without_a_saved_password_the_engine_asks_instead_of_guessing() -> T {
     let mut s = Session::new();
-    let cfg = dbcraft_core::ConnConfig::new(0, "Real", dbcraft_core::DbKind::MySql, "db.example", "u");
-    exec(&mut s, "conn.save", json!({"config": cfg}))?;
+    exec(
+        &mut s,
+        "conn.save",
+        json!({"config": closed_port_config(dbcraft_core::DbKind::MySql)}),
+    )?;
+    let r = exec(&mut s, "conn.connect", json!({"conn": 1}))?;
+    assert_eq!(r.get("state"), Some(&json!("waiting")));
+    assert!(s.events.contains(&crate::Event::NeedPassword(1)));
+    assert_eq!(s.conn_state(1), &ConnState::Closed);
+    // With a password it really tries – and reports the refused connection.
+    exec(&mut s, "conn.connect", json!({"conn": 1, "password": "pw"}))?;
+    s.settle(WAIT);
+    assert!(
+        matches!(s.conn_state(1), ConnState::Failed(e) if !e.contains("pw")),
+        "{:?}",
+        s.conn_state(1)
+    );
+    Ok(())
+}
+
+#[test]
+fn sql_server_and_ssh_say_honestly_that_they_come_later() -> T {
+    let mut s = Session::new();
+    exec(
+        &mut s,
+        "conn.save",
+        json!({"config": closed_port_config(dbcraft_core::DbKind::MsSql)}),
+    )?;
+    exec(&mut s, "conn.connect", json!({"conn": 1, "password": "x"}))?;
+    s.settle(WAIT);
+    assert!(matches!(s.conn_state(1), ConnState::Failed(e) if e.contains("M5")));
+    let mut ssh = closed_port_config(dbcraft_core::DbKind::MySql);
+    ssh.ssh = Some(dbcraft_core::SshConfig::default());
+    exec(&mut s, "conn.save", json!({"config": ssh}))?;
+    exec(&mut s, "conn.connect", json!({"conn": 2, "password": "x"}))?;
+    s.settle(WAIT);
+    assert!(matches!(s.conn_state(2), ConnState::Failed(e) if e.contains("M6")));
+    Ok(())
+}
+
+#[test]
+fn testing_unsaved_settings_answers_as_a_request() -> T {
+    let mut s = Session::new();
+    let mut cfg = demo::connections().remove(2);
+    cfg.id = 0;
+    let reply = run(&mut s, "conn.test", json!({"config": cfg}))?;
+    assert!(matches!(reply, Reply::Tested(info) if info.version.starts_with("SQL Server")));
+    assert!(s.conns.is_empty(), "testing saves nothing");
+    let r = exec(
+        &mut s,
+        "conn.test",
+        json!({"config": closed_port_config(dbcraft_core::DbKind::MySql), "password": "x"}),
+    )?;
+    let req = r.get("request").and_then(Json::as_u64).unwrap_or(0);
+    assert!(matches!(s.wait(req, WAIT).map_err(|e| e.0)?, ReqState::Failed(_)));
+    Ok(())
+}
+
+#[test]
+fn connections_and_vault_passwords_survive_a_restart() -> T {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let store = || crate::store::Store::new(dir.path().to_path_buf());
+    let mut s = Session::load_from(store());
+    exec(&mut s, "vault.create", json!({"master": "correct horse"}))?;
+    exec(&mut s, "settings.set", json!({"passwordStore": "vault"}))?;
+    exec(
+        &mut s,
+        "conn.save",
+        json!({"config": closed_port_config(dbcraft_core::DbKind::MariaDb), "password": "s3cret"}),
+    )?;
+    assert!(s.log.iter().any(|l| l.text.contains("vault")), "saved in the vault");
+    for f in ["connections.json", "settings.json", "vault.json"] {
+        let text = std::fs::read_to_string(dir.path().join(f)).map_err(|e| e.to_string())?;
+        assert!(!text.contains("s3cret"), "{f} must not contain the password");
+    }
+
+    // Restart: the connection is there, the vault is locked.
+    let mut again = Session::load_from(store());
+    assert_eq!(again.conns.len(), 1);
+    exec(&mut again, "conn.connect", json!({"conn": 1}))?;
+    assert!(again.events.contains(&crate::Event::VaultLocked(1)));
+    assert!(exec(&mut again, "vault.unlock", json!({"master": "wrong horse"})).is_err());
+    exec(&mut again, "vault.unlock", json!({"master": "correct horse"}))?;
+    let r = exec(&mut again, "conn.connect", json!({"conn": 1}))?;
+    assert_eq!(r.get("state"), Some(&json!("connecting")), "the saved password is used");
+
+    // Deleting the connection deletes its saved password too.
+    exec(&mut again, "conn.delete", json!({"conn": 1}))?;
+    let text = std::fs::read_to_string(dir.path().join("vault.json")).map_err(|e| e.to_string())?;
+    assert!(!text.contains("mariadb://"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn a_damaged_connection_file_is_never_overwritten() -> T {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    std::fs::write(dir.path().join("connections.json"), "{broken").map_err(|e| e.to_string())?;
+    let mut s = Session::load_from(crate::store::Store::new(dir.path().to_path_buf()));
+    assert!(s.load_error.is_some());
+    let r = exec(
+        &mut s,
+        "conn.save",
+        json!({"config": closed_port_config(dbcraft_core::DbKind::MySql)}),
+    );
+    assert!(r.is_err_and(|e| e.contains("could not be read")));
+    assert!(s.conns.is_empty());
+    let text = std::fs::read_to_string(dir.path().join("connections.json")).map_err(|e| e.to_string())?;
+    assert_eq!(text, "{broken");
+    Ok(())
+}
+
+/// End to end against a real MariaDB (runs only with `DBCRAFT_TEST_MYSQL`, see
+/// `script/test-mariadb.sh test`).
+#[test]
+fn mysql_engine_end_to_end() -> T {
+    let Some(url) = std::env::var("DBCRAFT_TEST_MYSQL").ok() else {
+        eprintln!("skipped: DBCRAFT_TEST_MYSQL is not set (script/test-mariadb.sh test)");
+        return Ok(());
+    };
+    let rest = url.strip_prefix("mysql://").ok_or("bad url")?;
+    let (auth, hostpart) = rest.split_once('@').ok_or("bad url")?;
+    let (user, pass) = auth.split_once(':').ok_or("bad url")?;
+    let (hostport, db) = hostpart.split_once('/').ok_or("bad url")?;
+    let (host, port) = hostport.split_once(':').ok_or("bad url")?;
+    let mut cfg = dbcraft_core::ConnConfig::new(0, "Test", dbcraft_core::DbKind::MariaDb, host, user);
+    cfg.port = port.parse().map_err(|_| "bad port")?;
+    cfg.database = db.into();
+    cfg.tls = dbcraft_core::TlsMode::Required;
+    let mut s = Session::new();
+    exec(&mut s, "conn.save", json!({"config": cfg, "password": pass}))?;
     exec(&mut s, "conn.connect", json!({"conn": 1}))?;
     s.settle(WAIT);
-    assert!(matches!(s.conn_state(1), ConnState::Failed(e) if e.contains("M2")));
+    assert!(matches!(s.conn_state(1), ConnState::Open(i) if i.tls.is_some() && !i.tls_verified && !i.demo));
+    run(&mut s, "schema.databases", json!({"conn": 1}))?;
+    assert!(s.cache.databases.get(&1).is_some_and(|d| d.iter().any(|x| x == db)));
+    run(
+        &mut s,
+        "table.describe",
+        json!({"conn": 1, "db": db, "table": "customers"}),
+    )?;
+    let page = run(
+        &mut s,
+        "data.page",
+        json!({"conn": 1, "db": db, "table": "customers", "pageSize": 2}),
+    )?;
+    assert!(matches!(&statements(page)?[..], [st] if matches!(&st.outcome, Ok(Outcome::Rows(r)) if r.rows.len() == 2)));
+    // Apply a change in one transaction, check it, put it back.
+    let change = |balance: &str| {
+        json!({"conn": 1, "db": db, "table": "customers",
+               "changes": {"updates": [{"key": {"id": 2}, "set": {"balance": balance}}]}})
+    };
+    let list = statements(run(&mut s, "data.apply", change("7.77"))?)?;
+    assert!(list.iter().all(|st| st.outcome.is_ok()), "{list:?}");
+    let check = statements(run(
+        &mut s,
+        "query.run",
+        json!({"conn": 1, "db": db, "sql": "SELECT balance FROM customers WHERE id = 2"}),
+    )?)?;
+    assert!(
+        matches!(&check[..], [st] if matches!(&st.outcome, Ok(Outcome::Rows(r)) if r.rows == vec![vec![Value::Dec("7.77".into())]]))
+    );
+    run(&mut s, "data.apply", change("0.00"))?;
     Ok(())
 }
 

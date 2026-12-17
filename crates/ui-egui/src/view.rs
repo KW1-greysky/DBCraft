@@ -189,7 +189,7 @@ impl App {
             (cmd, Key::D, "table.design"),
             (cmd, Key::Q, "app.quit"),
             (Modifiers::NONE, Key::F5, "data.refresh"),
-            (cmd, Key::Comma, "app.about"),
+            (cmd, Key::Comma, "app.settings"),
         ];
         let mut fire = Vec::new();
         ui.input_mut(|i| {
@@ -984,7 +984,7 @@ impl App {
                 ui.label(RichText::new(tr("No connections yet")).size(18.0).strong());
                 ui.label(widgets::muted(
                     t,
-                    tr("Real databases come with M2. Start with --demo to try the demo connections."),
+                    tr("Add a MySQL or MariaDB connection with Ctrl+N, or start with --demo to try the demo connections."),
                 ));
             } else {
                 ui.label(RichText::new(tr("No table open")).size(18.0).strong());
@@ -1123,9 +1123,11 @@ impl App {
                     ui.label(widgets::muted(t, detail).size(12.0));
                     if let Some(info) = server {
                         ui.add_space(4.0);
-                        let (icon, text, col) = match &info.tls {
-                            Some(v) => (Icon::Lock, v.clone(), t.success),
-                            None => (Icon::Unlock, tr("unencrypted").to_string(), t.warning),
+                        // Colour and text: checked, encrypted but unchecked, or plain.
+                        let (icon, text, col) = match (&info.tls, info.tls_verified) {
+                            (Some(v), true) => (Icon::Lock, v.clone(), t.success),
+                            (Some(v), false) => (Icon::Lock, trf("{tls}, not checked", &[("tls", v)]), t.warning),
+                            (None, _) => (Icon::Unlock, tr("unencrypted").to_string(), t.warning),
                         };
                         icons::show(ui, icon, 12.0, col);
                         ui.label(RichText::new(text).size(12.0).color(col));

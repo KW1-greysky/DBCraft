@@ -81,6 +81,12 @@ impl App {
                 self.export_dialog(ui, t, &mut d)
             } else if matches!(d, Dialog::About) {
                 about(ui, t)
+            } else if matches!(d, Dialog::Password { .. }) {
+                self.password_dialog(ui, t, &mut d)
+            } else if matches!(d, Dialog::VaultUnlock { .. }) {
+                self.vault_unlock_dialog(ui, t, &mut d)
+            } else if let Dialog::Settings(f) = &mut d {
+                self.settings_dialog(ui, t, f)
             } else {
                 self.apply_dialog(ui, t, &mut d)
             };
@@ -162,14 +168,16 @@ impl App {
                             ui.add(TextEdit::singleline(&mut f.user).desired_width(380.0))
                                 .labelled_by(l);
                         });
+                        let editing = f.editing.is_some();
                         form_row(ui, tr("Password"), |ui, l| {
                             ui.add(
                                 TextEdit::singleline(&mut f.password)
                                     .password(true)
+                                    .hint_text(if editing { tr("unchanged") } else { "" })
                                     .desired_width(240.0),
                             )
                             .labelled_by(l);
-                            ui.checkbox(&mut f.save_password, tr("Save in keychain"));
+                            ui.checkbox(&mut f.save_password, tr("Save password"));
                         });
                         form_row(ui, tr("Database"), |ui, l| {
                             ui.add(
@@ -220,34 +228,56 @@ impl App {
                     });
             }
             ConnSection::Tls => {
-                egui::Grid::new("conn_tls")
-                    .num_columns(2)
-                    .spacing(vec2(14.0, 10.0))
-                    .show(ui, |ui| {
-                        form_row(ui, tr("Encryption"), |ui, _| {
-                            ui.vertical(|ui| {
-                                for (m, label) in [
-                                    (TlsMode::Off, tr("Off (only for local servers)")),
-                                    (TlsMode::Preferred, tr("Preferred: use TLS when the server offers it")),
-                                    (TlsMode::Required, tr("Required: connect only with TLS")),
-                                    (TlsMode::Verify, tr("Required and verify the certificate (recommended)")),
-                                ] {
-                                    ui.radio_value(&mut f.tls, m, label);
-                                }
+                // Radios under a heading: a multi-line cell inside a Grid row left a gap above.
+                widgets::section_label(ui, t, tr("Encryption"));
+                for (m, label) in [
+                    (
+                        TlsMode::Verify,
+                        tr("Verify: certificate of a public authority or own CA (recommended)"),
+                    ),
+                    (TlsMode::Required, tr("Required: encrypted, certificate not checked")),
+                    (
+                        TlsMode::Preferred,
+                        tr("Preferred: encrypted if the server can, not checked"),
+                    ),
+                    (TlsMode::Off, tr("Off (only for local servers)")),
+                ] {
+                    ui.radio_value(&mut f.tls, m, label);
+                }
+                if f.tls == TlsMode::Verify {
+                    ui.add_space(6.0);
+                    egui::Grid::new("conn_tls")
+                        .num_columns(2)
+                        .spacing(vec2(14.0, 10.0))
+                        .show(ui, |ui| {
+                            form_row(ui, tr("CA file"), |ui, l| {
+                                ui.add(
+                                    TextEdit::singleline(&mut f.ca_file)
+                                        .hint_text(tr("optional, PEM; empty = public authorities"))
+                                        .desired_width(380.0),
+                                )
+                                .labelled_by(l);
                             });
                         });
-                    });
+                }
                 ui.add_space(10.0);
-                ui.label(widgets::muted(
-                    t,
-                    tr("Unknown or self-signed certificates are shown with their fingerprint on first contact and pinned, like host keys."),
-                ));
-                if f.tls == TlsMode::Off {
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                let warning = match f.tls {
+                    TlsMode::Verify => None,
+                    TlsMode::Required | TlsMode::Preferred => Some(tr(
+                        "Encrypted, but the server is not checked: not protected against interception. Self-signed certificates (e.g. MariaDB's own) can only be used this way until pinning comes.",
+                    )),
+                    TlsMode::Off => Some(tr("Passwords and data travel unencrypted.")),
+                };
+                if let Some(w) = warning {
+                    ui.horizontal_wrapped(|ui| {
                         icons::show(ui, Icon::Warning, 14.0, t.warning);
-                        ui.label(RichText::new(tr("Passwords and data travel unencrypted.")).color(t.warning));
+                        ui.label(RichText::new(w).color(t.warning));
                     });
+                } else {
+                    ui.label(widgets::muted(
+                        t,
+                        tr("The host name must match the certificate. For an own authority give its CA file."),
+                    ));
                 }
             }
             ConnSection::Ssh => {
@@ -346,17 +376,63 @@ impl App {
             }
         }
         ui.add_space(14.0);
-        if let Some(r) = &f.test_result {
+        // Result of a running test.
+        if let Some(req) = f.test_req
+            && let Some(r) = self.s.request(req)
+        {
+            match &r.state {
+                dbcraft_engine::ReqState::Pending => {}
+                dbcraft_engine::ReqState::Done(dbcraft_engine::Reply::Tested(info)) => {
+                    let tls = match (&info.tls, info.tls_verified) {
+                        (Some(v), true) => trf("{tls}, certificate checked", &[("tls", v)]),
+                        (Some(v), false) => trf("{tls}, certificate not checked", &[("tls", v)]),
+                        (None, _) => tr("unencrypted").to_string(),
+                    };
+                    f.test_result = Some(Ok(format!("{} · {tls}", info.version)));
+                    f.test_req = None;
+                }
+                dbcraft_engine::ReqState::Failed(e) => {
+                    f.test_result = Some(Err(e.clone()));
+                    f.test_req = None;
+                }
+                dbcraft_engine::ReqState::Done(_) => f.test_req = None,
+            }
+        }
+        if f.test_req.is_some() {
             ui.horizontal(|ui| {
-                icons::show(ui, Icon::Warning, 14.0, t.warning);
-                ui.label(RichText::new(r).color(t.warning));
+                ui.spinner();
+                ui.label(tr("Testing …"));
+            });
+            ui.add_space(6.0);
+        } else if let Some(r) = &f.test_result {
+            ui.horizontal_wrapped(|ui| {
+                let (icon, col, text) = match r {
+                    Ok(v) => (Icon::Check, t.success, trf("Connected: {server}", &[("server", v)])),
+                    Err(e) => (Icon::Warning, t.danger, e.clone()),
+                };
+                icons::show(ui, icon, 14.0, col);
+                ui.label(RichText::new(text).color(col));
             });
             ui.add_space(6.0);
         }
         let mut out = Outcome::Keep;
         ui.horizontal(|ui| {
-            if widgets::secondary(ui, t, tr("Test connection")).clicked() {
-                f.test_result = Some(tr("Testing a connection comes with the real drivers (M2).").into());
+            if ui
+                .add_enabled_ui(f.test_req.is_none(), |ui| {
+                    widgets::secondary(ui, t, tr("Test connection"))
+                })
+                .inner
+                .clicked()
+            {
+                let mut p = json!({ "config": f.to_config() });
+                if !f.password.is_empty() {
+                    p["password"] = json!(f.password);
+                }
+                f.test_result = None;
+                match self.s.execute("conn.test", &p) {
+                    Ok(r) => f.test_req = r.get("request").and_then(Json::as_u64),
+                    Err(e) => f.test_result = Some(Err(e.0)),
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let can_save = !f.name.trim().is_empty() && (!f.host.trim().is_empty() || f.demo.is_some());
@@ -379,17 +455,235 @@ impl App {
     /// Save through the engine. Returns whether it worked (errors stay visible as a notice).
     fn save_connection(&mut self, f: &ConnForm) -> bool {
         let cfg = f.to_config();
-        let Some(r) = self.exec("conn.save", json!({ "config": cfg })) else {
+        let mut p = json!({ "config": cfg });
+        // An empty password field when editing keeps the saved password.
+        if !f.password.is_empty() || f.editing.is_none() {
+            p["password"] = json!(f.password);
+            p["savePassword"] = json!(f.save_password);
+        }
+        let Some(r) = self.exec("conn.save", p) else {
             return false;
         };
         if let Some(id) = r.get("id").and_then(Json::as_u64).and_then(|v| u32::try_from(v).ok()) {
             self.tree_sel = Some(format!("c/{id}"));
         }
-        self.notify(trf(
-            "Connection {name} saved (kept until the app closes; saving to disk comes in M2)",
-            &[("name", &cfg.name)],
-        ));
+        let msg = if self.s.store.is_some() {
+            trf("Connection {name} saved", &[("name", &cfg.name)])
+        } else {
+            trf(
+                "Connection {name} kept for this session (demo: nothing is saved)",
+                &[("name", &cfg.name)],
+            )
+        };
+        self.notify(msg);
         true
+    }
+
+    fn password_dialog(&mut self, ui: &mut Ui, t: &Tokens, d: &mut Dialog) -> Outcome {
+        let Dialog::Password { conn, password, save } = d else {
+            return Outcome::Close;
+        };
+        let conn = *conn;
+        let Some(c) = self.conn(conn).cloned() else {
+            return Outcome::Close;
+        };
+        ui.set_width(W_MEDIUM);
+        header(
+            ui,
+            t,
+            Icon::Key,
+            t.accent,
+            &trf("Password for {name}", &[("name", &c.name)]),
+        );
+        ui.label(widgets::muted(t, format!("{}@{}:{}", c.user, c.host, c.port)));
+        ui.add_space(8.0);
+        let l = ui.label(tr("Password")).id;
+        let r = ui
+            .add(
+                TextEdit::singleline(password)
+                    .password(true)
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(l);
+        r.request_focus();
+        let store = match self.s.settings.password_store {
+            dbcraft_engine::store::PasswordStore::Keychain => tr("Save in the system keychain"),
+            dbcraft_engine::store::PasswordStore::Vault => tr("Save in the DBCraft vault"),
+        };
+        if self.s.store.is_some() {
+            ui.checkbox(save, store);
+        }
+        ui.add_space(14.0);
+        let mut out = Outcome::Keep;
+        let mut go = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::primary(ui, t, tr("Connect")).clicked() {
+                    go = true;
+                }
+                if widgets::secondary(ui, t, tr("Cancel")).clicked() {
+                    out = Outcome::Close;
+                }
+            });
+        });
+        if go {
+            let p = json!({"conn": conn, "password": password.as_str(), "savePassword": *save});
+            self.retry_loads(conn);
+            self.exec("conn.connect", p);
+            self.expanded.insert(format!("c/{conn}"));
+            out = Outcome::Close;
+        }
+        out
+    }
+
+    fn vault_unlock_dialog(&mut self, ui: &mut Ui, t: &Tokens, d: &mut Dialog) -> Outcome {
+        let Dialog::VaultUnlock { conn, master, error } = d else {
+            return Outcome::Close;
+        };
+        ui.set_width(W_MEDIUM);
+        header(ui, t, Icon::Lock, t.accent, tr("Unlock the password vault"));
+        ui.label(tr(
+            "The saved password is in the DBCraft vault. Enter the master password.",
+        ));
+        ui.add_space(8.0);
+        let l = ui.label(tr("Master password")).id;
+        let r = ui
+            .add(TextEdit::singleline(master).password(true).desired_width(f32::INFINITY))
+            .labelled_by(l);
+        r.request_focus();
+        if let Some(e) = error {
+            ui.label(RichText::new(e.as_str()).color(t.danger));
+        }
+        ui.add_space(14.0);
+        let mut out = Outcome::Keep;
+        let mut go = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::primary(ui, t, tr("Unlock")).clicked() {
+                    go = true;
+                }
+                if widgets::secondary(ui, t, tr("Cancel")).clicked() {
+                    out = Outcome::Close;
+                }
+            });
+        });
+        if go {
+            match self.s.execute("vault.unlock", &json!({"master": master.as_str()})) {
+                Ok(_) => {
+                    master.clear();
+                    if let Some(c) = *conn {
+                        self.retry_loads(c);
+                        self.exec("conn.connect", json!({"conn": c}));
+                        self.expanded.insert(format!("c/{c}"));
+                    }
+                    out = Outcome::Close;
+                }
+                Err(e) => {
+                    master.clear();
+                    *error = Some(e.0);
+                }
+            }
+        }
+        out
+    }
+
+    fn settings_dialog(&mut self, ui: &mut Ui, t: &Tokens, f: &mut crate::app::SettingsForm) -> Outcome {
+        use dbcraft_engine::store::PasswordStore;
+        ui.set_width(W_MEDIUM);
+        header(ui, t, Icon::Gear, t.accent, tr("Settings"));
+        widgets::section_label(ui, t, tr("Passwords"));
+        ui.radio_value(
+            &mut f.store,
+            PasswordStore::Keychain,
+            tr("System keychain (recommended)"),
+        );
+        ui.radio_value(
+            &mut f.store,
+            PasswordStore::Vault,
+            tr("DBCraft vault with a master password"),
+        );
+        let (exists, unlocked) = self
+            .s
+            .vault
+            .as_ref()
+            .map_or((false, false), |v| (v.exists(), v.unlocked()));
+        if f.store == PasswordStore::Vault && !exists {
+            ui.add_space(6.0);
+            ui.label(tr(
+                "Create the vault: choose a master password (at least 8 characters).",
+            ));
+            egui::Grid::new("vault_new")
+                .num_columns(2)
+                .spacing(vec2(14.0, 8.0))
+                .show(ui, |ui| {
+                    form_row(ui, tr("Master password"), |ui, l| {
+                        ui.add(
+                            TextEdit::singleline(&mut f.new_master)
+                                .password(true)
+                                .desired_width(260.0),
+                        )
+                        .labelled_by(l);
+                    });
+                    form_row(ui, tr("Repeat"), |ui, l| {
+                        ui.add(TextEdit::singleline(&mut f.repeat).password(true).desired_width(260.0))
+                            .labelled_by(l);
+                    });
+                });
+        } else if f.store == PasswordStore::Vault {
+            ui.label(widgets::muted(
+                t,
+                if unlocked {
+                    tr("The vault is unlocked.")
+                } else {
+                    tr("The vault is locked; it asks when a password is needed.")
+                },
+            ));
+        }
+        ui.label(widgets::muted(
+            t,
+            tr("Saved passwords are not moved when you switch; DBCraft asks again where one is missing."),
+        ));
+        if self.s.store.is_none() {
+            ui.label(RichText::new(tr("Demo: settings are not saved.")).color(t.warning));
+        }
+        if let Some(e) = &f.error {
+            ui.label(RichText::new(e.as_str()).color(t.danger));
+        }
+        ui.add_space(14.0);
+        let mut out = Outcome::Keep;
+        let mut save = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::primary(ui, t, tr("Save")).clicked() {
+                    save = true;
+                }
+                if widgets::secondary(ui, t, tr("Cancel")).clicked() {
+                    out = Outcome::Close;
+                }
+            });
+        });
+        if save {
+            if f.store == PasswordStore::Vault && !exists {
+                if f.new_master != f.repeat {
+                    f.error = Some(tr("The two master passwords differ").into());
+                    return Outcome::Keep;
+                }
+                if let Err(e) = self.s.execute("vault.create", &json!({"master": f.new_master})) {
+                    f.error = Some(e.0);
+                    return Outcome::Keep;
+                }
+            }
+            f.new_master.clear();
+            f.repeat.clear();
+            match self.s.execute("settings.set", &json!({"passwordStore": f.store})) {
+                Ok(_) => {
+                    self.notify(tr("Settings saved"));
+                    out = Outcome::Close;
+                }
+                Err(e) => f.error = Some(e.0),
+            }
+        }
+        out
     }
 
     fn apply_dialog(&mut self, ui: &mut Ui, t: &Tokens, d: &mut Dialog) -> Outcome {

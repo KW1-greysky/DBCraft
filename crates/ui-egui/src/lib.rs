@@ -57,12 +57,19 @@ impl DbCraftApp {
         let session = if opts.demo || opts.scene.is_some() {
             dbcraft_engine::demo::session()
         } else {
-            dbcraft_engine::Session::new()
+            dbcraft_engine::Session::load()
         };
+        let load_error = session.load_error.clone();
         let mut app = App::new(session, mode, opts.lang.unwrap_or_else(Lang::from_env));
         app.custom_frame = !opts.native_frame;
         if let Some(scene) = &opts.scene {
             app.apply_scene(scene);
+        }
+        if let Some(e) = load_error {
+            app.notify(dbcraft_i18n::trf(
+                "Saved connections could not be read: {error}",
+                &[("error", &e)],
+            ));
         }
         let shot = opts.screenshot.map(|path| Shot {
             path,

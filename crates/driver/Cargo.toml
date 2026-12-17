@@ -1,6 +1,6 @@
 [package]
 name = "dbcraft-driver"
-description = "Database drivers behind one blocking interface: in-memory demo now, MySQL/MariaDB (M2) and SQL Server (M5) later."
+description = "Database drivers behind one blocking interface: in-memory demo, MySQL/MariaDB; SQL Server in M5."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,3 +11,5 @@ workspace = true
 [dependencies]
 dbcraft-core.workspace = true
 dbcraft-sql.workspace = true
+mysql_async.workspace = true
+tokio.workspace = true

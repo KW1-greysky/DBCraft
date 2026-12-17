@@ -22,6 +22,17 @@ serde_json = "1"
 jiff = { version = "1", features = ["serde"] }
 egui = "0.37"
 eframe = { version = "0.37", default-features = false }
+# MySQL/MariaDB driver. TLS through rustls with aws-lc-rs (KONZEPT 9.7: one crypto library,
+# tiberius needs aws-lc-rs anyway); pure-Rust zlib.
+mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
+# Passwords: system keychain or DBCraft's vault (code from FTPCraft).
+keyring = "4"
+argon2 = "0.6"
+chacha20poly1305 = "0.11"
+zeroize = "1"
+getrandom = "0.3"
+tempfile = "3"
 # PNG for screenshots.
 image = { version = "0.25", default-features = false, features = ["png"] }
 
@@ -40,6 +51,12 @@ unreachable = "deny"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Key derivation is deliberately slow; keep it fast enough in debug builds and tests.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
 
 # Keep target/ small: no debug info for dependencies, only line tables for our own crates
 # (enough for backtraces), no incremental cache in tests.

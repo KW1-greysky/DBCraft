@@ -1,0 +1,752 @@
+//! Command registry. Ids are `area.action`; params and results are JSON so the GUI, the CLI
+//! and the MCP server share one interface. `dbcraft-cli commands` prints this table.
+//!
+//! Commands that need the server answer `{"request": id}` at once; the result arrives through
+//! `Session::tick` (GUI) or `Session::wait` (CLI) and is read with `request.get`.
+
+use dbcraft_core::{ConnConfig, ConnId, DbKind, Limits, ObjectPath, Outcome, TableInfo, Value};
+use dbcraft_driver::CancelToken;
+use dbcraft_i18n::{tr, trf};
+use dbcraft_sql::Dialect;
+use dbcraft_sql::generate::{self, Stmt};
+use serde::Serialize;
+use serde_json::{Value as Json, json};
+
+use crate::worker::Job;
+use crate::{EngineError, LogKind, Purpose, Reply, ReqKind, ReqState, Result, Session, err};
+
+pub type Run = fn(&mut Session, &Json) -> Result<Json>;
+pub type Enabled = fn(&Session, &Json) -> std::result::Result<(), String>;
+
+pub struct CommandSpec {
+    pub id: &'static str,
+    /// English label; translate with `tr` for display.
+    pub label: &'static str,
+    /// Parameters, for humans and agents.
+    pub params: &'static str,
+    pub enabled: Enabled,
+    pub run: Run,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CommandInfo {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub params: &'static str,
+}
+
+impl CommandSpec {
+    pub fn info(&self) -> CommandInfo {
+        CommandInfo {
+            id: self.id,
+            label: self.label,
+            params: self.params,
+        }
+    }
+}
+
+pub fn find(id: &str) -> Option<&'static CommandSpec> {
+    COMMANDS.iter().find(|c| c.id == id)
+}
+
+fn always(_: &Session, _: &Json) -> std::result::Result<(), String> {
+    Ok(())
+}
+
+// ---- parameter helpers ---------------------------------------------------------------------
+
+fn missing(key: &str) -> EngineError {
+    EngineError(trf("Missing parameter: {name}", &[("name", key)]))
+}
+
+fn req_str<'a>(p: &'a Json, key: &str) -> Result<&'a str> {
+    p.get(key).and_then(Json::as_str).ok_or_else(|| missing(key))
+}
+
+fn opt_str<'a>(p: &'a Json, key: &str) -> &'a str {
+    p.get(key).and_then(Json::as_str).unwrap_or("")
+}
+
+fn opt_bool(p: &Json, key: &str, default: bool) -> bool {
+    p.get(key).and_then(Json::as_bool).unwrap_or(default)
+}
+
+fn req_conn(s: &Session, p: &Json) -> Result<ConnId> {
+    let id = p
+        .get("conn")
+        .and_then(Json::as_u64)
+        .and_then(|v| ConnId::try_from(v).ok())
+        .ok_or_else(|| missing("conn"))?;
+    if s.conn(id).is_none() {
+        return err(trf("Unknown connection {id}", &[("id", &id.to_string())]));
+    }
+    Ok(id)
+}
+
+fn path(p: &Json) -> Result<ObjectPath> {
+    Ok(ObjectPath::new(
+        req_str(p, "db")?,
+        opt_str(p, "schema"),
+        req_str(p, "table")?,
+    ))
+}
+
+fn dialect(s: &Session, conn: ConnId) -> Dialect {
+    match s.conn(conn).map(|c| c.kind) {
+        Some(DbKind::MsSql) => Dialect::MsSql,
+        _ => Dialect::MySql,
+    }
+}
+
+/// JSON cell value: plain JSON (`null`, number, string, bool) or the tagged form of [`Value`].
+pub fn json_to_value(v: &Json) -> Value {
+    match v {
+        Json::Null => Value::Null,
+        Json::Bool(b) => Value::Bool(*b),
+        Json::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
+            (Some(i), ..) => Value::Int(i),
+            (_, Some(u), _) => Value::UInt(u),
+            (.., Some(f)) => Value::Float(f),
+            _ => Value::Text(n.to_string()),
+        },
+        Json::String(s) => Value::Text(s.clone()),
+        Json::Object(o) if o.contains_key("t") => {
+            serde_json::from_value(v.clone()).unwrap_or_else(|_| Value::Text(v.to_string()))
+        }
+        other => Value::Text(other.to_string()),
+    }
+}
+
+/// Text typed into the grid becomes a number for numeric columns (exact: integers as Int,
+/// everything else with a decimal point as Dec, never through f64). Other text stays text.
+fn typed(v: Value, column_type: &str) -> Value {
+    let Value::Text(s) = &v else { return v };
+    let ty = column_type.to_ascii_lowercase();
+    let t = s.trim();
+    let integer = ["int", "bit", "tinyint", "smallint", "mediumint", "bigint", "year"]
+        .iter()
+        .any(|k| ty.starts_with(k) || ty.contains(&format!(" {k}")));
+    let exact = ["decimal", "numeric", "money", "smallmoney", "float", "double", "real"]
+        .iter()
+        .any(|k| ty.starts_with(k));
+    if integer && let Ok(i) = t.parse::<i64>() {
+        return Value::Int(i);
+    }
+    if integer && let Ok(u) = t.parse::<u64>() {
+        return Value::UInt(u);
+    }
+    let looks_numeric = !t.is_empty()
+        && t.chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
+        && t.parse::<f64>().is_ok();
+    if (exact || integer) && looks_numeric {
+        return Value::Dec(t.to_string());
+    }
+    v
+}
+
+fn to_json<T: Serialize>(v: &T) -> Result<Json> {
+    serde_json::to_value(v).map_err(|e| EngineError(e.to_string()))
+}
+
+fn request(id: u64) -> Json {
+    json!({ "request": id })
+}
+
+fn shorten(sql: &str) -> String {
+    let one_line: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    match one_line.char_indices().nth(500) {
+        Some((i, _)) => format!("{} …", one_line.get(..i).unwrap_or("")),
+        None => one_line,
+    }
+}
+
+// ---- connections ---------------------------------------------------------------------------
+
+fn conn_json(s: &Session, c: &ConnConfig) -> Result<Json> {
+    let mut v = to_json(c)?;
+    let (state, error) = match s.conn_state(c.id) {
+        crate::ConnState::Closed => ("closed", None),
+        crate::ConnState::Connecting => ("connecting", None),
+        crate::ConnState::Open(_) => ("open", None),
+        crate::ConnState::Failed(e) => ("failed", Some(e.clone())),
+    };
+    if let Some(o) = v.as_object_mut() {
+        o.insert("state".into(), json!(state));
+        if let Some(e) = error {
+            o.insert("error".into(), json!(e));
+        }
+        if let Some(info) = s.server(c.id) {
+            o.insert("server".into(), to_json(info)?);
+        }
+    }
+    Ok(v)
+}
+
+fn conn_list(s: &mut Session, _: &Json) -> Result<Json> {
+    let list = s.conns.iter().map(|c| conn_json(s, c)).collect::<Result<Vec<_>>>()?;
+    Ok(Json::Array(list))
+}
+
+fn conn_get(s: &mut Session, p: &Json) -> Result<Json> {
+    let id = req_conn(s, p)?;
+    match s.conn(id) {
+        Some(c) => conn_json(s, c),
+        None => err(tr("Unknown connection")),
+    }
+}
+
+fn conn_save(s: &mut Session, p: &Json) -> Result<Json> {
+    let cfg = p.get("config").ok_or_else(|| missing("config"))?;
+    let mut c: ConnConfig = serde_json::from_value(cfg.clone()).map_err(|e| EngineError(e.to_string()))?;
+    if c.name.trim().is_empty() {
+        return err(tr("The connection needs a name"));
+    }
+    if c.host.trim().is_empty() && c.demo.is_none() {
+        return err(tr("The connection needs a host"));
+    }
+    if c.name.len() > 200 || c.host.len() > 255 || c.user.len() > 255 {
+        return err(tr("Name, host or user is too long"));
+    }
+    match s.conns.iter_mut().find(|x| x.id == c.id && c.id != 0) {
+        Some(existing) => {
+            let changed_target = (
+                existing.kind,
+                &existing.host,
+                existing.port,
+                &existing.user,
+                &existing.demo,
+            ) != (c.kind, &c.host, c.port, &c.user, &c.demo);
+            *existing = c.clone();
+            if changed_target {
+                s.close(c.id);
+            }
+        }
+        None => {
+            c.id = s.conns.iter().map(|x| x.id).max().unwrap_or(0) + 1;
+            s.conns.push(c.clone());
+        }
+    }
+    Ok(json!({ "id": c.id }))
+}
+
+fn conn_delete(s: &mut Session, p: &Json) -> Result<Json> {
+    let id = req_conn(s, p)?;
+    s.close(id);
+    s.conns.retain(|c| c.id != id);
+    s.state.remove(&id);
+    Ok(json!({}))
+}
+
+fn conn_connect(s: &mut Session, p: &Json) -> Result<Json> {
+    let id = req_conn(s, p)?;
+    s.open(id)?;
+    Ok(json!({ "state": "connecting" }))
+}
+
+fn conn_disconnect(s: &mut Session, p: &Json) -> Result<Json> {
+    let id = req_conn(s, p)?;
+    s.close(id);
+    Ok(json!({}))
+}
+
+// ---- schema --------------------------------------------------------------------------------
+
+fn schema_databases(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    s.submit(conn, ReqKind::Databases, Job::Databases).map(request)
+}
+
+fn schema_schemas(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let db = req_str(p, "db")?.to_string();
+    s.submit(conn, ReqKind::Schemas(db.clone()), Job::Schemas(db))
+        .map(request)
+}
+
+fn schema_objects(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let db = req_str(p, "db")?.to_string();
+    let schema = opt_str(p, "schema").to_string();
+    s.submit(
+        conn,
+        ReqKind::Objects(db.clone(), schema.clone()),
+        Job::Objects(db, schema),
+    )
+    .map(request)
+}
+
+fn table_describe(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let path = path(p)?;
+    s.submit(conn, ReqKind::Describe(path.clone()), Job::Describe(path))
+        .map(request)
+}
+
+fn table_ddl(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let path = path(p)?;
+    s.submit(conn, ReqKind::Ddl(path.clone()), Job::Ddl(path)).map(request)
+}
+
+// ---- data ----------------------------------------------------------------------------------
+
+/// Statements against `db`: log them (placeholders only) and queue them.
+fn run_statements(
+    s: &mut Session,
+    conn: ConnId,
+    db: &str,
+    purpose: Purpose,
+    statements: Vec<(String, Vec<Value>)>,
+    limits: Limits,
+    on_error: Option<String>,
+) -> Result<u64> {
+    for (sql, params) in &statements {
+        let extra = if params.is_empty() {
+            String::new()
+        } else {
+            format!("  -- {} parameters", params.len())
+        };
+        s.log(conn, LogKind::Sent, format!("{}{extra}", shorten(sql)));
+    }
+    s.submit(
+        conn,
+        ReqKind::Execute {
+            db: db.to_string(),
+            purpose,
+        },
+        Job::Execute {
+            db: db.to_string(),
+            statements,
+            limits,
+            cancel: CancelToken::new(),
+            on_error,
+        },
+    )
+}
+
+fn data_page(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let path = path(p)?;
+    let page = p.get("page").and_then(Json::as_u64).unwrap_or(0);
+    let size = p
+        .get("pageSize")
+        .and_then(Json::as_u64)
+        .unwrap_or(1000)
+        .clamp(1, 10_000);
+    let order = p
+        .get("orderBy")
+        .and_then(Json::as_str)
+        .map(|c| (c, opt_bool(p, "desc", false)));
+    let key: Vec<String> = s
+        .table(conn, &path)
+        .map(|t| {
+            t.key_columns()
+                .into_iter()
+                .filter_map(|i| t.columns.get(i).map(|c| c.name.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let key: Vec<&str> = key.iter().map(String::as_str).collect();
+    let d = dialect(s, conn);
+    let sql = generate::select_page(
+        &path,
+        d,
+        opt_str(p, "where"),
+        order,
+        &key,
+        size,
+        page.saturating_mul(size),
+    );
+    let limits = Limits {
+        max_rows: size as usize,
+        ..Limits::default()
+    };
+    let id = run_statements(
+        s,
+        conn,
+        &path.db,
+        Purpose::Page,
+        vec![(sql.clone(), Vec::new())],
+        limits,
+        None,
+    )?;
+    Ok(json!({ "request": id, "sql": sql }))
+}
+
+/// Statements for grid changes. Rows are found by their key columns only.
+fn change_statements(s: &Session, conn: ConnId, t: &TableInfo, p: &Json) -> Result<Vec<Stmt>> {
+    let d = dialect(s, conn);
+    let changes = p.get("changes").ok_or_else(|| missing("changes"))?;
+    let key_names: Vec<&str> = t
+        .key_columns()
+        .into_iter()
+        .filter_map(|i| t.columns.get(i).map(|c| c.name.as_str()))
+        .collect();
+    let pairs = |v: Option<&Json>, what: &str| -> Result<Vec<(String, Value)>> {
+        let Some(obj) = v.and_then(Json::as_object) else {
+            return err(trf("Missing parameter: {name}", &[("name", what)]));
+        };
+        let mut out = Vec::new();
+        for (k, v) in obj {
+            let Some(col) = t.columns.iter().find(|c| &c.name == k) else {
+                return err(trf("Unknown column {name}", &[("name", k)]));
+            };
+            out.push((k.clone(), typed(json_to_value(v), &col.ty)));
+        }
+        // Table order, not the alphabetical order of JSON objects: easier to read and check.
+        out.sort_by_key(|(k, _)| t.columns.iter().position(|c| &c.name == k));
+        Ok(out)
+    };
+    let key_of = |v: Option<&Json>| -> Result<Vec<(String, Value)>> {
+        if key_names.is_empty() {
+            return err(tr(
+                "This table has no primary or unique key, so rows cannot be changed safely",
+            ));
+        }
+        let k = pairs(v, "key")?;
+        if key_names.iter().any(|n| !k.iter().any(|(c, _)| c == n)) || k.len() != key_names.len() {
+            return err(trf(
+                "The key must name exactly: {cols}",
+                &[("cols", &key_names.join(", "))],
+            ));
+        }
+        Ok(k)
+    };
+    let refs = |v: &[(String, Value)]| -> Vec<(String, Value)> { v.to_vec() };
+    let mut out = Vec::new();
+    for u in changes.get("updates").and_then(Json::as_array).into_iter().flatten() {
+        let key = key_of(u.get("key"))?;
+        let set = refs(&pairs(u.get("set"), "set")?);
+        if set.is_empty() {
+            continue;
+        }
+        let set_r: Vec<(&str, &Value)> = set.iter().map(|(c, v)| (c.as_str(), v)).collect();
+        let key_r: Vec<(&str, &Value)> = key.iter().map(|(c, v)| (c.as_str(), v)).collect();
+        out.push(generate::update(&t.path, d, &set_r, &key_r));
+    }
+    for i in changes.get("inserts").and_then(Json::as_array).into_iter().flatten() {
+        let vals = pairs(Some(i), "inserts")?;
+        let vals_r: Vec<(&str, &Value)> = vals.iter().map(|(c, v)| (c.as_str(), v)).collect();
+        out.push(generate::insert(&t.path, d, &vals_r));
+    }
+    for del in changes.get("deletes").and_then(Json::as_array).into_iter().flatten() {
+        let key = key_of(del.get("key"))?;
+        let key_r: Vec<(&str, &Value)> = key.iter().map(|(c, v)| (c.as_str(), v)).collect();
+        out.push(generate::delete(&t.path, d, &key_r));
+    }
+    if out.len() > 10_000 {
+        return err(tr("Too many changes at once (at most 10,000)"));
+    }
+    Ok(out)
+}
+
+fn described(s: &Session, conn: ConnId, path: &ObjectPath) -> Result<TableInfo> {
+    s.table(conn, path)
+        .cloned()
+        .ok_or_else(|| EngineError(tr("Describe the table first (table.describe)").into()))
+}
+
+fn data_preview(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let t = described(s, conn, &path(p)?)?;
+    let stmts = change_statements(s, conn, &t, p)?;
+    Ok(json!({ "statements": stmts.iter().map(|s| s.display.clone()).collect::<Vec<_>>() }))
+}
+
+fn tx_words(d: Dialect) -> (&'static str, &'static str, &'static str) {
+    match d {
+        Dialect::MySql => ("START TRANSACTION", "COMMIT", "ROLLBACK"),
+        Dialect::MsSql => ("BEGIN TRANSACTION", "COMMIT TRANSACTION", "ROLLBACK TRANSACTION"),
+    }
+}
+
+fn data_apply(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let production = s.conn(conn).is_some_and(|c| c.production);
+    if production && !opt_bool(p, "confirmed", false) {
+        return err(tr(
+            "Production connection: confirm the statements first (confirmed: true)",
+        ));
+    }
+    let path = path(p)?;
+    let t = described(s, conn, &path)?;
+    let stmts = change_statements(s, conn, &t, p)?;
+    if stmts.is_empty() {
+        return err(tr("No changes"));
+    }
+    // One transaction: the worker stops at the first error and rolls back (Job::Execute);
+    // with all statements fine, COMMIT ends it.
+    let (begin, commit, rollback) = tx_words(dialect(s, conn));
+    let mut list = vec![(begin.to_string(), Vec::new())];
+    list.extend(stmts.into_iter().map(|st| (st.sql, st.params)));
+    list.push((commit.to_string(), Vec::new()));
+    let id = run_statements(
+        s,
+        conn,
+        &path.db,
+        Purpose::Apply,
+        list,
+        Limits::default(),
+        Some(rollback.to_string()),
+    )?;
+    Ok(request(id))
+}
+
+// ---- queries -------------------------------------------------------------------------------
+
+fn query_run(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let sql = req_str(p, "sql")?;
+    if sql.len() > 10 * 1024 * 1024 {
+        return err(tr("The SQL text is too large (at most 10 MB)"));
+    }
+    let db = match opt_str(p, "db") {
+        "" => s.conn(conn).map(|c| c.database.clone()).unwrap_or_default(),
+        db => db.to_string(),
+    };
+    let d = dialect(s, conn);
+    let parts = dbcraft_sql::split_statements(sql, d);
+    let picked: Vec<String> = if opt_bool(p, "all", true) {
+        parts
+            .iter()
+            .filter_map(|st| sql.get(st.range.clone()).map(str::to_string))
+            .collect()
+    } else {
+        let cursor = p.get("cursor").and_then(Json::as_u64).unwrap_or(0) as usize;
+        dbcraft_sql::statement_at(sql, d, cursor)
+            .and_then(|st| sql.get(st.range).map(str::to_string))
+            .into_iter()
+            .collect()
+    };
+    if picked.is_empty() {
+        return err(tr("Nothing to run"));
+    }
+    let mut list: Vec<(String, Vec<Value>)> = Vec::new();
+    if !opt_bool(p, "autocommit", true) && !s.open_tx.get(&conn).copied().unwrap_or(false) {
+        list.push((tx_words(d).0.to_string(), Vec::new()));
+        s.open_tx.insert(conn, true);
+    }
+    for st in picked {
+        if opt_bool(p, "explain", false) {
+            match d {
+                Dialect::MySql => list.push((format!("EXPLAIN {st}"), Vec::new())),
+                Dialect::MsSql => {
+                    list.push(("SET SHOWPLAN_ALL ON".into(), Vec::new()));
+                    list.push((st, Vec::new()));
+                    list.push(("SET SHOWPLAN_ALL OFF".into(), Vec::new()));
+                }
+            }
+        } else {
+            list.push((st, Vec::new()));
+        }
+    }
+    let max_rows = p
+        .get("maxRows")
+        .and_then(Json::as_u64)
+        .map_or(1000, |n| n.clamp(1, 100_000) as usize);
+    let limits = Limits {
+        max_rows,
+        ..Limits::default()
+    };
+    let statements: Vec<String> = list.iter().map(|(s, _)| s.clone()).collect();
+    let id = run_statements(s, conn, &db, Purpose::Query, list, limits, None)?;
+    Ok(json!({ "request": id, "statements": statements }))
+}
+
+fn query_cancel(s: &mut Session, p: &Json) -> Result<Json> {
+    let req = p
+        .get("request")
+        .and_then(Json::as_u64)
+        .ok_or_else(|| missing("request"))?;
+    Ok(json!({ "cancelled": s.cancel(req) }))
+}
+
+fn tx_end(s: &mut Session, p: &Json, commit: bool) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    if !s.open_tx.get(&conn).copied().unwrap_or(false) {
+        return err(tr("No open transaction"));
+    }
+    let (_, c, r) = tx_words(dialect(s, conn));
+    let db = s.conn(conn).map(|c| c.database.clone()).unwrap_or_default();
+    let db = match opt_str(p, "db") {
+        "" => db,
+        x => x.to_string(),
+    };
+    s.open_tx.insert(conn, false);
+    let sql = if commit { c } else { r };
+    run_statements(
+        s,
+        conn,
+        &db,
+        Purpose::Query,
+        vec![(sql.to_string(), Vec::new())],
+        Limits::default(),
+        None,
+    )
+    .map(request)
+}
+
+fn tx_commit(s: &mut Session, p: &Json) -> Result<Json> {
+    tx_end(s, p, true)
+}
+
+fn tx_rollback(s: &mut Session, p: &Json) -> Result<Json> {
+    tx_end(s, p, false)
+}
+
+// ---- requests, history, log ----------------------------------------------------------------
+
+pub fn reply_json(r: &Reply) -> Result<Json> {
+    Ok(match r {
+        Reply::Databases(v) => json!({ "databases": v }),
+        Reply::Schemas(v) => json!({ "schemas": v }),
+        Reply::Objects(o) => to_json(o)?,
+        Reply::Table(t) => to_json(t)?,
+        Reply::Ddl(d) => json!({ "ddl": d }),
+        Reply::Statements(list) => {
+            let items = list
+                .iter()
+                .map(|st| {
+                    Ok(match &st.outcome {
+                        Ok(o) => json!({ "sql": st.sql, "ms": st.ms, "outcome": to_json::<Outcome>(o)? }),
+                        Err(e) => json!({ "sql": st.sql, "ms": st.ms, "error": e.message }),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            json!({ "statements": items })
+        }
+    })
+}
+
+fn request_get(s: &mut Session, p: &Json) -> Result<Json> {
+    let req = p
+        .get("request")
+        .and_then(Json::as_u64)
+        .ok_or_else(|| missing("request"))?;
+    let Some(r) = s.request(req) else {
+        return err(tr("Unknown request"));
+    };
+    let demo = s.server(r.conn).is_some_and(|i| i.demo);
+    Ok(match &r.state {
+        ReqState::Pending => json!({ "state": "pending" }),
+        ReqState::Failed(e) => json!({ "state": "failed", "error": e }),
+        ReqState::Done(reply) => json!({ "state": "done", "demo": demo, "result": reply_json(reply)? }),
+    })
+}
+
+fn limit(p: &Json) -> usize {
+    p.get("limit")
+        .and_then(Json::as_u64)
+        .map_or(100, |n| n.min(2000) as usize)
+}
+
+fn history_list(s: &mut Session, p: &Json) -> Result<Json> {
+    let items: Vec<Json> = s
+        .history
+        .iter()
+        .rev()
+        .take(limit(p))
+        .map(|h| json!({ "at": h.at.to_string(), "conn": h.conn, "db": h.db, "sql": h.sql, "ms": h.ms, "result": h.result }))
+        .collect();
+    Ok(Json::Array(items))
+}
+
+fn log_list(s: &mut Session, p: &Json) -> Result<Json> {
+    let items: Vec<Json> = s
+        .log
+        .iter()
+        .rev()
+        .take(limit(p))
+        .map(|l| {
+            let kind = match l.kind {
+                LogKind::Sent => "sent",
+                LogKind::Info => "info",
+                LogKind::Error => "error",
+            };
+            json!({ "at": l.at.to_string(), "conn": l.conn, "kind": kind, "text": l.text })
+        })
+        .collect();
+    Ok(Json::Array(items))
+}
+
+macro_rules! spec {
+    ($id:literal, $label:literal, $params:literal, $run:path) => {
+        CommandSpec {
+            id: $id,
+            label: $label,
+            params: $params,
+            enabled: always,
+            run: $run,
+        }
+    };
+}
+
+pub static COMMANDS: &[CommandSpec] = &[
+    spec!("conn.list", "List connections", "{}", conn_list),
+    spec!("conn.get", "Show connection", "{conn}", conn_get),
+    spec!(
+        "conn.save",
+        "Save connection",
+        "{config: ConnConfig (id 0 = new)}",
+        conn_save
+    ),
+    spec!("conn.delete", "Delete connection", "{conn}", conn_delete),
+    spec!("conn.connect", "Connect", "{conn}", conn_connect),
+    spec!("conn.disconnect", "Disconnect", "{conn}", conn_disconnect),
+    spec!("schema.databases", "List databases", "{conn}", schema_databases),
+    spec!("schema.schemas", "List schemas", "{conn, db}", schema_schemas),
+    spec!(
+        "schema.objects",
+        "List tables and other objects",
+        "{conn, db, schema?}",
+        schema_objects
+    ),
+    spec!(
+        "table.describe",
+        "Describe table",
+        "{conn, db, schema?, table}",
+        table_describe
+    ),
+    spec!(
+        "table.ddl",
+        "Show CREATE statement",
+        "{conn, db, schema?, table}",
+        table_ddl
+    ),
+    spec!(
+        "data.page",
+        "Load a page of table data",
+        "{conn, db, schema?, table, page?, pageSize?, where?, orderBy?, desc?}",
+        data_page
+    ),
+    spec!(
+        "data.preview",
+        "Preview changes as SQL",
+        "{conn, db, schema?, table, changes: {updates: [{key, set}], inserts: [{col: value}], deletes: [{key}]}}",
+        data_preview
+    ),
+    spec!(
+        "data.apply",
+        "Apply changes in one transaction",
+        "{conn, db, schema?, table, changes, confirmed? (required on production)}",
+        data_apply
+    ),
+    spec!(
+        "query.run",
+        "Run SQL",
+        "{conn, sql, db?, all? (default true), cursor?, explain?, autocommit? (default true), maxRows?}",
+        query_run
+    ),
+    spec!("query.cancel", "Cancel a running request", "{request}", query_cancel),
+    spec!("tx.commit", "Commit the open transaction", "{conn, db?}", tx_commit),
+    spec!(
+        "tx.rollback",
+        "Roll back the open transaction",
+        "{conn, db?}",
+        tx_rollback
+    ),
+    spec!("request.get", "Result of a request", "{request}", request_get),
+    spec!("history.list", "Query history", "{limit?}", history_list),
+    spec!("log.list", "Protocol log", "{limit?}", log_list),
+];

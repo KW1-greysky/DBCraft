@@ -1,21 +1,26 @@
-//! UI state of the clickdummy and its command table.
+//! UI state and the UI command table.
 //!
 //! Like in FTPCraft, every menu entry, shortcut and palette entry is a command with an id and
-//! runs through [`App::run`]. In the clickdummy the commands change fake state directly; from
-//! M1 on they move into the engine (`Session::execute`), so CLI and MCP get the same ids.
+//! runs through [`App::run`]. Anything that touches a database goes to the engine
+//! (`Session::execute`); results come back through `bridge.rs`.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use dbcraft_core::{
+    AgentAccess, ColumnInfo, ConnConfig, ConnId, DbKind, Mark, ObjectPath, ResultSet, SshAuth, SshConfig, TableInfo,
+    TlsMode,
+};
+use dbcraft_engine::Session;
 use dbcraft_i18n::{Lang, tr, trf};
 use dbcraft_sql::Dialect;
+use serde_json::{Value as Json, json};
 
-use crate::demo::{self, AgentAccess, Cell, Column, Connection, DbKind, Mark, Table};
 use crate::theme::ThemeMode;
 
 /// A table (or view) inside a connection.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ObjRef {
-    pub conn: usize,
+    pub conn: ConnId,
     pub db: String,
     /// Empty for MySQL.
     pub schema: String,
@@ -23,13 +28,27 @@ pub struct ObjRef {
 }
 
 impl ObjRef {
+    pub fn new(conn: ConnId, db: &str, schema: &str, table: &str) -> Self {
+        Self {
+            conn,
+            db: db.into(),
+            schema: schema.into(),
+            table: table.into(),
+        }
+    }
+
     /// `shop.orders` or `ErpShop.dbo.orders`.
     pub fn qualified(&self) -> String {
-        if self.schema.is_empty() {
-            format!("{}.{}", self.db, self.table)
-        } else {
-            format!("{}.{}.{}", self.db, self.schema, self.table)
-        }
+        self.path().qualified()
+    }
+
+    pub fn path(&self) -> ObjectPath {
+        ObjectPath::new(&self.db, &self.schema, &self.table)
+    }
+
+    /// Engine parameters naming this table.
+    pub fn params(&self) -> Json {
+        json!({"conn": self.conn, "db": self.db, "schema": self.schema, "table": self.table})
     }
 }
 
@@ -47,7 +66,7 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub fn conn(&self) -> usize {
+    pub fn conn(&self) -> ConnId {
         match self {
             Self::Data(d) => d.obj.conn,
             Self::Query(q) => q.conn,
@@ -66,8 +85,8 @@ impl Tab {
     pub fn dirty(&self) -> bool {
         match self {
             Self::Data(d) => d.pending() > 0,
-            Self::Query(q) => q.open_tx,
-            Self::Design(d) => d.columns != d.original.columns,
+            Self::Query(_) => false,
+            Self::Design(d) => d.changed(),
         }
     }
 }
@@ -76,21 +95,28 @@ pub struct DataTab {
     pub obj: ObjRef,
     pub page: u64,
     pub page_size: u64,
+    /// WHERE text being typed, and the one in effect.
     pub filter: String,
     pub filter_open: bool,
-    /// The WHERE clause in effect and its parse result.
-    pub applied: Option<Filter>,
-    pub filter_error: Option<String>,
+    pub applied_filter: String,
     pub sort: Option<(usize, bool)>,
-    /// Changed cells: (row id, column) -> new value (`None` = NULL).
-    pub edits: BTreeMap<(u64, usize), Option<String>>,
+    /// Changed cells: (row in page, column) -> new value (`None` = NULL).
+    pub edits: BTreeMap<(usize, usize), Option<String>>,
     pub new_rows: Vec<Vec<Option<String>>>,
-    pub deleted: BTreeSet<u64>,
-    pub cursor: Option<(u64, usize)>,
-    pub editing: Option<(u64, usize, String)>,
-    /// Row ids of the current page after filter and sort (cache).
-    pub rows: Vec<u64>,
-    pub rows_dirty: bool,
+    /// Rows of the page marked for deletion.
+    pub deleted: BTreeSet<usize>,
+    /// Cell cursor in display rows (page rows first, then new rows).
+    pub cursor: Option<(usize, usize)>,
+    pub editing: Option<(usize, usize, String)>,
+    pub rows: Option<ResultSet>,
+    /// The statement that loaded the page (shown in the footer).
+    pub sql: String,
+    pub error: Option<String>,
+    /// Running page request, running apply request.
+    pub req: Option<u64>,
+    pub apply_req: Option<u64>,
+    /// Needs (re)loading.
+    pub stale: bool,
 }
 
 impl DataTab {
@@ -101,50 +127,49 @@ impl DataTab {
             page_size: 1000,
             filter: String::new(),
             filter_open: false,
-            applied: None,
-            filter_error: None,
+            applied_filter: String::new(),
             sort: None,
             edits: BTreeMap::new(),
             new_rows: Vec::new(),
             deleted: BTreeSet::new(),
             cursor: None,
             editing: None,
-            rows: Vec::new(),
-            rows_dirty: true,
+            rows: None,
+            sql: String::new(),
+            error: None,
+            req: None,
+            apply_req: None,
+            stale: true,
         }
     }
 
     pub fn pending(&self) -> usize {
-        let edited_rows: BTreeSet<u64> = self.edits.keys().map(|(r, _)| *r).collect();
-        edited_rows.len() + self.new_rows.len() + self.deleted.len()
+        let edited_rows: BTreeSet<usize> = self.edits.keys().map(|(r, _)| *r).collect();
+        edited_rows.difference(&self.deleted).count() + self.new_rows.len() + self.deleted.len()
     }
-}
 
-/// The tiny WHERE subset the clickdummy can evaluate on the fake rows.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Filter {
-    pub column: usize,
-    pub op: FilterOp,
-    pub value: String,
-}
+    pub fn page_rows(&self) -> usize {
+        self.rows.as_ref().map_or(0, |r| r.rows.len())
+    }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FilterOp {
-    Eq,
-    Ne,
-    Lt,
-    Gt,
-    Like,
-    IsNull,
-    NotNull,
+    pub fn clear_changes(&mut self) {
+        self.edits.clear();
+        self.new_rows.clear();
+        self.deleted.clear();
+        self.editing = None;
+    }
+
+    pub fn reload(&mut self) {
+        self.stale = true;
+        self.cursor = None;
+        self.editing = None;
+    }
 }
 
 pub struct QResult {
     pub title: String,
-    pub columns: Vec<String>,
-    pub rows: Vec<Vec<Cell>>,
-    pub ms: u32,
-    pub limited: bool,
+    pub rows: ResultSet,
+    pub ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,7 +188,7 @@ pub struct Completion {
 }
 
 pub struct QueryTab {
-    pub conn: usize,
+    pub conn: ConnId,
     pub db: String,
     pub title: String,
     pub text: String,
@@ -171,20 +196,19 @@ pub struct QueryTab {
     /// Index into results; `results.len()` = messages.
     pub result_tab: usize,
     pub messages: Vec<(MsgKind, String)>,
-    /// Statements waiting for the simulated server, with the start time.
-    pub running: Option<(f64, Vec<String>, bool)>,
+    /// Running request.
+    pub req: Option<u64>,
     /// Cursor position (byte offset) of the last frame.
     pub cursor: usize,
     pub completion: Option<Completion>,
     pub autocommit: bool,
-    pub open_tx: bool,
     /// Share of the height the editor takes.
     pub split: f32,
     pub result_cursor: Option<(u64, usize)>,
 }
 
 impl QueryTab {
-    pub fn new(conn: usize, db: String, title: String, text: String) -> Self {
+    pub fn new(conn: ConnId, db: String, title: String, text: String) -> Self {
         Self {
             conn,
             db,
@@ -193,11 +217,10 @@ impl QueryTab {
             results: Vec::new(),
             result_tab: 0,
             messages: Vec::new(),
-            running: None,
+            req: None,
             cursor: 0,
             completion: None,
             autocommit: true,
-            open_tx: false,
             split: 0.48,
             result_cursor: None,
         }
@@ -214,10 +237,20 @@ pub enum DesignSection {
 
 pub struct DesignTab {
     pub obj: ObjRef,
-    pub original: Table,
-    pub columns: Vec<Column>,
+    /// The table as described by the server (None while loading).
+    pub original: Option<TableInfo>,
+    pub columns: Vec<ColumnInfo>,
     pub section: DesignSection,
     pub selected: Option<usize>,
+    pub ddl: Option<String>,
+    pub ddl_req: Option<u64>,
+    pub apply_req: Option<u64>,
+}
+
+impl DesignTab {
+    pub fn changed(&self) -> bool {
+        self.original.as_ref().is_some_and(|o| o.columns != self.columns)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,23 +276,9 @@ pub enum ConnSection {
     Agents,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TlsMode {
-    Off,
-    Preferred,
-    Required,
-    Verify,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SshAuth {
-    Password,
-    Key,
-    Agent,
-}
-
+/// The connection dialog's fields (text as typed; converted on save).
 pub struct ConnForm {
-    pub editing: Option<usize>,
+    pub editing: Option<ConnId>,
     pub section: ConnSection,
     pub name: String,
     pub kind: DbKind,
@@ -282,6 +301,7 @@ pub struct ConnForm {
     pub agent: AgentAccess,
     pub agent_login: String,
     pub redact: String,
+    pub demo: Option<String>,
     pub test_result: Option<String>,
 }
 
@@ -301,7 +321,7 @@ impl ConnForm {
             folder: String::new(),
             production: false,
             mark: Mark::None,
-            tls: TlsMode::Required,
+            tls: TlsMode::Verify,
             ssh: false,
             ssh_host: String::new(),
             ssh_port: "22".into(),
@@ -310,39 +330,80 @@ impl ConnForm {
             ssh_key: "~/.ssh/id_ed25519".into(),
             agent: AgentAccess::None,
             agent_login: String::new(),
-            redact: "*password*, *token*, *secret*".into(),
+            redact: dbcraft_core::default_redact().join(", "),
+            demo: None,
             test_result: None,
         }
     }
 
-    pub fn from_conn(i: usize, c: &Connection) -> Self {
+    pub fn from_conn(c: &ConnConfig) -> Self {
+        let ssh = c.ssh.clone().unwrap_or_default();
         Self {
-            editing: Some(i),
+            editing: Some(c.id),
             name: c.name.clone(),
             host: c.host.clone(),
             port: c.port.to_string(),
             user: c.user.clone(),
-            password: "********".into(),
-            database: c.databases.first().map(|d| d.name.clone()).unwrap_or_default(),
-            folder: c.folder.clone().unwrap_or_default(),
+            database: c.database.clone(),
+            folder: c.folder.clone(),
             production: c.production,
             mark: c.mark,
-            tls: if c.tls { TlsMode::Verify } else { TlsMode::Off },
+            tls: c.tls,
             ssh: c.ssh.is_some(),
-            ssh_host: c.ssh.clone().unwrap_or_default(),
-            ssh_user: if c.ssh.is_some() {
-                "deploy".into()
+            ssh_host: ssh.host,
+            ssh_port: if ssh.port == 0 {
+                "22".into()
             } else {
-                String::new()
+                ssh.port.to_string()
+            },
+            ssh_user: ssh.user,
+            ssh_auth: ssh.auth,
+            ssh_key: if ssh.key_file.is_empty() {
+                "~/.ssh/id_ed25519".into()
+            } else {
+                ssh.key_file
             },
             agent: c.agent,
-            agent_login: if c.agent != AgentAccess::None {
-                format!("{}_agent", c.user.split('_').next().unwrap_or("db"))
-            } else {
-                String::new()
-            },
+            agent_login: c.agent_login.clone(),
+            redact: c.redact.join(", "),
+            demo: c.demo.clone(),
             ..Self::new(c.kind)
         }
+    }
+
+    /// The saved form (passwords are not part of it; they go to the keychain in M2).
+    pub fn to_config(&self) -> ConnConfig {
+        let mut c = ConnConfig::new(
+            self.editing.unwrap_or(0),
+            self.name.trim(),
+            self.kind,
+            self.host.trim(),
+            self.user.trim(),
+        );
+        c.port = self.port.trim().parse().unwrap_or(self.kind.default_port());
+        c.database = self.database.trim().into();
+        c.folder = self.folder.trim().into();
+        c.production = self.production;
+        c.mark = self.mark;
+        c.tls = self.tls;
+        c.ssh = self.ssh.then(|| SshConfig {
+            host: self.ssh_host.trim().into(),
+            port: self.ssh_port.trim().parse().unwrap_or(22),
+            user: self.ssh_user.trim().into(),
+            auth: self.ssh_auth,
+            key_file: self.ssh_key.trim().into(),
+        });
+        c.agent = self.agent;
+        c.agent_login = self.agent_login.trim().into();
+        c.redact = self
+            .redact
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        c.demo = self.demo.clone();
+        c
     }
 }
 
@@ -378,19 +439,28 @@ pub enum Dialog {
     About,
 }
 
+/// What to do when a request outside the tabs finishes.
+pub enum Follow {
+    Drop(ObjRef),
+}
+
 pub struct Palette {
     pub query: String,
     pub selected: usize,
 }
 
 pub struct App {
+    pub s: Session,
     pub theme: ThemeMode,
     pub lang: Lang,
     pub custom_frame: bool,
-    pub conns: Vec<Connection>,
     pub expanded: HashSet<String>,
     pub tree_sel: Option<String>,
     pub tree_filter: String,
+    /// Tree data being loaded: request -> tree key; and errors per key.
+    pub loading: HashMap<u64, String>,
+    pub load_errors: HashMap<String, String>,
+    pub follow: HashMap<u64, Follow>,
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub sidebar_open: bool,
@@ -529,16 +599,19 @@ pub fn command_meta(id: &str) -> Option<(&'static str, Option<&'static str>)> {
 }
 
 impl App {
-    pub fn new(theme: ThemeMode, lang: Lang) -> Self {
+    pub fn new(s: Session, theme: ThemeMode, lang: Lang) -> Self {
         dbcraft_i18n::set_lang(lang);
         Self {
+            s,
             theme,
             lang,
             custom_frame: true,
-            conns: demo::connections(),
             expanded: HashSet::new(),
             tree_sel: None,
             tree_filter: String::new(),
+            loading: HashMap::new(),
+            load_errors: HashMap::new(),
+            follow: HashMap::new(),
             tabs: Vec::new(),
             active: 0,
             sidebar_open: true,
@@ -559,36 +632,44 @@ impl App {
         self.notice = Some((text.into(), self.now + 4.0));
     }
 
+    /// Run an engine command; errors become a notice. Returns the result.
+    pub fn exec(&mut self, id: &str, params: Json) -> Option<Json> {
+        match self.s.execute(id, &params) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.notify(e.0);
+                None
+            }
+        }
+    }
+
     pub fn active_tab(&self) -> Option<&Tab> {
         self.tabs.get(self.active)
     }
 
-    pub fn active_conn(&self) -> Option<usize> {
+    pub fn active_conn(&self) -> Option<ConnId> {
         self.active_tab().map(Tab::conn)
     }
 
-    pub fn dialect(&self, conn: usize) -> Dialect {
-        self.conns.get(conn).map_or(Dialect::MySql, |c| c.kind.dialect())
+    pub fn conn(&self, id: ConnId) -> Option<&ConnConfig> {
+        self.s.conn(id)
     }
 
-    pub fn table(&self, obj: &ObjRef) -> Option<&Table> {
-        self.conns
-            .get(obj.conn)?
-            .databases
-            .iter()
-            .find(|d| d.name == obj.db)?
-            .schemas
-            .iter()
-            .find(|s| s.name == obj.schema)?
-            .tables
-            .iter()
-            .find(|t| t.name == obj.table)
+    pub fn dialect(&self, conn: ConnId) -> Dialect {
+        match self.conn(conn).map(|c| c.kind) {
+            Some(DbKind::MsSql) => Dialect::MsSql,
+            _ => Dialect::MySql,
+        }
+    }
+
+    pub fn table(&self, obj: &ObjRef) -> Option<&TableInfo> {
+        self.s.table(obj.conn, &obj.path())
     }
 
     /// The table the user means: selected in the tree, else the one of the active tab.
     pub fn current_table(&self) -> Option<ObjRef> {
         if let Some(key) = &self.tree_sel
-            && let Some(obj) = self.obj_from_key(key)
+            && let Some(obj) = Self::obj_from_key(key)
         {
             return Some(obj);
         }
@@ -604,17 +685,20 @@ impl App {
         format!("t/{}/{}/{}/{}", obj.conn, obj.db, obj.schema, obj.table)
     }
 
-    pub fn obj_from_key(&self, key: &str) -> Option<ObjRef> {
+    pub fn obj_from_key(key: &str) -> Option<ObjRef> {
         let rest = key.strip_prefix("t/")?;
         let mut it = rest.splitn(4, '/');
         let conn = it.next()?.parse().ok()?;
-        let obj = ObjRef {
-            conn,
-            db: it.next()?.to_string(),
-            schema: it.next()?.to_string(),
-            table: it.next()?.to_string(),
-        };
-        self.table(&obj).map(|_| obj)
+        Some(ObjRef::new(conn, it.next()?, it.next()?, it.next()?))
+    }
+
+    /// Connection selected in the tree (any node below it counts), else the active tab's.
+    pub fn selected_conn(&self) -> Option<ConnId> {
+        self.tree_sel
+            .as_deref()
+            .and_then(|k| k.split('/').nth(1))
+            .and_then(|c| c.parse().ok())
+            .or(self.active_conn())
     }
 
     pub fn enabled(&self, id: &str) -> bool {
@@ -623,53 +707,42 @@ impl App {
         let query = matches!(tab, Some(Tab::Query(_)));
         let design = matches!(tab, Some(Tab::Design(_)));
         let editable_data = match tab {
-            Some(Tab::Data(d)) => self.table(&d.obj).is_some_and(|t| t.columns.iter().any(|c| c.pk)),
+            Some(Tab::Data(d)) => self.table(&d.obj).is_some_and(|t| !t.key_columns().is_empty()) && d.rows.is_some(),
             _ => false,
         };
         let pending = match tab {
-            Some(Tab::Data(d)) => d.pending() > 0,
+            Some(Tab::Data(d)) => d.pending() > 0 && d.apply_req.is_none(),
             _ => false,
         };
-        let running = matches!(tab, Some(Tab::Query(q)) if q.running.is_some());
-        let tx = matches!(tab, Some(Tab::Query(q)) if q.open_tx);
+        let running = matches!(tab, Some(Tab::Query(q)) if q.req.is_some());
+        let tx = matches!(tab, Some(Tab::Query(q)) if self.s.open_tx.get(&q.conn).copied().unwrap_or(false));
         let sel_conn = self.selected_conn();
         match id {
             "conn.edit" => sel_conn.is_some(),
-            "conn.connect" => sel_conn.is_some_and(|c| self.conns.get(c).is_some_and(|c| !c.online)),
-            "conn.disconnect" => sel_conn.is_some_and(|c| self.conns.get(c).is_some_and(|c| c.online)),
-            "query.new" => self.conns.iter().any(|c| c.online),
+            "conn.connect" => sel_conn.is_some_and(|c| !self.s.is_open(c)),
+            "conn.disconnect" => sel_conn.is_some_and(|c| self.s.is_open(c)),
+            "query.new" => !self.s.conns.is_empty(),
             "query.run" | "query.runAll" | "query.explain" | "query.complete" => query && !running,
             "query.stop" => running,
-            "tx.commit" | "tx.rollback" => tx,
+            "tx.commit" | "tx.rollback" => tx && !running,
             "data.refresh" | "data.filter" | "data.prevPage" | "data.nextPage" => data,
             "data.addRow" | "data.deleteRow" | "data.setNull" => editable_data,
             "data.apply" | "data.discard" => pending,
             "table.open" | "table.design" | "table.newQuery" | "table.export" | "table.import" | "table.dump"
             | "table.drop" => self.current_table().is_some(),
             "design.addColumn" | "design.removeColumn" => design,
-            "design.save" | "design.discard" => matches!(tab, Some(Tab::Design(d)) if d.columns != d.original.columns),
+            "design.save" | "design.discard" => matches!(tab, Some(Tab::Design(d)) if d.changed()),
             "tab.close" | "tab.next" => !self.tabs.is_empty(),
             _ => true,
         }
-    }
-
-    /// Connection selected in the tree (any node below it counts), else the active tab's.
-    pub fn selected_conn(&self) -> Option<usize> {
-        self.tree_sel
-            .as_deref()
-            .and_then(|k| k.split('/').nth(1))
-            .and_then(|c| c.parse().ok())
-            .or(self.active_conn())
     }
 
     pub fn run(&mut self, id: &str) {
         match id {
             "conn.new" => self.dialog = Some(Dialog::Connection(Box::new(ConnForm::new(DbKind::MySql)))),
             "conn.edit" => {
-                if let Some(i) = self.selected_conn()
-                    && let Some(c) = self.conns.get(i)
-                {
-                    self.dialog = Some(Dialog::Connection(Box::new(ConnForm::from_conn(i, c))));
+                if let Some(c) = self.selected_conn().and_then(|i| self.conn(i)) {
+                    self.dialog = Some(Dialog::Connection(Box::new(ConnForm::from_conn(c))));
                 }
             }
             "conn.connect" => {
@@ -678,51 +751,50 @@ impl App {
                 }
             }
             "conn.disconnect" => {
-                if let Some(i) = self.selected_conn()
-                    && let Some(c) = self.conns.get_mut(i)
-                {
-                    c.online = false;
-                    let name = c.name.clone();
+                if let Some(i) = self.selected_conn() {
+                    self.exec("conn.disconnect", json!({"conn": i}));
                     self.expanded.retain(|k| !k.starts_with(&format!("c/{i}")));
+                    self.load_errors.retain(|k, _| !k.starts_with(&format!("c/{i}")));
+                    let name = self.conn(i).map(|c| c.name.clone()).unwrap_or_default();
                     self.notify(trf("Disconnected from {name}", &[("name", &name)]));
                 }
             }
             "query.new" => {
-                let conn = self
-                    .selected_conn()
-                    .filter(|c| self.conns.get(*c).is_some_and(|c| c.online))
-                    .or_else(|| self.conns.iter().position(|c| c.online));
+                let conn = self.selected_conn().or_else(|| self.s.conns.first().map(|c| c.id));
                 if let Some(conn) = conn {
-                    let db = self.current_table().map(|o| o.db).unwrap_or_else(|| {
-                        self.conns
-                            .get(conn)
-                            .and_then(|c| c.databases.first())
-                            .map(|d| d.name.clone())
-                            .unwrap_or_default()
-                    });
+                    let db = self
+                        .current_table()
+                        .filter(|o| o.conn == conn)
+                        .map(|o| o.db)
+                        .or_else(|| self.conn(conn).map(|c| c.database.clone()))
+                        .unwrap_or_default();
                     self.open_query(conn, db, String::new());
                 }
             }
             "query.run" => self.run_query(false, false),
             "query.runAll" => self.run_query(true, false),
             "query.explain" => self.run_query(false, true),
-            "query.stop" => self.stop_query(),
+            "query.stop" => {
+                if let Some(Tab::Query(q)) = self.tabs.get(self.active)
+                    && let Some(req) = q.req
+                {
+                    self.exec("query.cancel", json!({"request": req}));
+                }
+            }
             "query.complete" => self.open_completion(true),
             "tx.commit" | "tx.rollback" => {
-                if let Some(Tab::Query(q)) = self.tabs.get_mut(self.active) {
-                    q.open_tx = false;
-                    let msg = if id == "tx.commit" {
-                        tr("Transaction committed (simulated)")
-                    } else {
-                        tr("Transaction rolled back (simulated)")
-                    };
-                    q.messages.push((MsgKind::Info, msg.into()));
+                if let Some(Tab::Query(q)) = self.tabs.get(self.active) {
+                    let p = json!({"conn": q.conn, "db": q.db});
+                    if let Some(req) = self.exec(id, p).and_then(|r| r.get("request").and_then(Json::as_u64))
+                        && let Some(Tab::Query(q)) = self.tabs.get_mut(self.active)
+                    {
+                        q.req = Some(req);
+                    }
                 }
             }
             "data.refresh" => {
                 if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active) {
-                    d.rows_dirty = true;
-                    self.notify(tr("Reloaded (demo data)"));
+                    d.reload();
                 }
             }
             "data.filter" => {
@@ -731,63 +803,88 @@ impl App {
                 }
             }
             "data.prevPage" | "data.nextPage" => {
-                let total = self.active_tab().and_then(|t| match t {
-                    Tab::Data(d) => self.table(&d.obj).map(|t| t.rows),
+                let total = match self.active_tab() {
+                    Some(Tab::Data(d)) => self.estimated_rows(&d.obj),
                     _ => None,
-                });
-                if let (Some(Tab::Data(d)), Some(total)) = (self.tabs.get_mut(self.active), total) {
-                    let last = total.saturating_sub(1) / d.page_size;
-                    d.page = if id == "data.nextPage" {
+                };
+                if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active) {
+                    let page = if id == "data.nextPage" {
+                        let last = total.map_or(u64::MAX, |t| t.saturating_sub(1) / d.page_size);
                         (d.page + 1).min(last)
                     } else {
                         d.page.saturating_sub(1)
                     };
-                    d.cursor = None;
-                    d.rows_dirty = true;
+                    if page != d.page {
+                        d.page = page;
+                        d.clear_changes();
+                        d.reload();
+                    }
                 }
             }
             "data.addRow" => {
                 let cols = self.active_table_columns().len();
                 if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active) {
                     d.new_rows.push(vec![None; cols]);
+                    d.cursor = Some((d.page_rows() + d.new_rows.len() - 1, 0));
                 }
             }
             "data.deleteRow" => {
-                // Toggle: a second "delete" on the same row takes it back.
                 if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active)
                     && let Some((row, _)) = d.cursor
-                    && !d.deleted.remove(&row)
                 {
-                    d.deleted.insert(row);
+                    let n = d.page_rows();
+                    if row >= n {
+                        // A new row is simply removed.
+                        if row - n < d.new_rows.len() {
+                            d.new_rows.remove(row - n);
+                            d.cursor = None;
+                        }
+                    } else if !d.deleted.remove(&row) {
+                        // Toggle: a second "delete" on the same row takes it back.
+                        d.deleted.insert(row);
+                    }
                 }
             }
             "data.setNull" => {
-                let nullable = self.active_table_columns();
+                let cols = self.active_table_columns();
                 if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active)
                     && let Some((row, col)) = d.cursor
                 {
-                    if nullable.get(col).is_some_and(|c| c.nullable) {
-                        d.edits.insert((row, col), None);
-                    } else {
+                    if !cols.get(col).is_some_and(|c| c.nullable) {
                         self.notify(tr("This column does not allow NULL"));
+                    } else if row >= d.page_rows() {
+                        let n = d.page_rows();
+                        if let Some(c) = d.new_rows.get_mut(row - n).and_then(|r| r.get_mut(col)) {
+                            *c = None;
+                        }
+                    } else {
+                        d.edits.insert((row, col), None);
                     }
                 }
             }
             "data.apply" => {
-                if let Some(sql) = self.pending_sql() {
-                    self.dialog = Some(Dialog::ApplyEdits {
-                        tab: self.active,
-                        sql,
-                        confirmed: false,
-                    });
+                if let Some(changes) = self.pending_changes()
+                    && let Some(Tab::Data(d)) = self.tabs.get(self.active)
+                {
+                    let mut p = d.obj.params();
+                    p["changes"] = changes;
+                    if let Some(r) = self.exec("data.preview", p) {
+                        let sql = r
+                            .get("statements")
+                            .and_then(Json::as_array)
+                            .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                            .unwrap_or_default();
+                        self.dialog = Some(Dialog::ApplyEdits {
+                            tab: self.active,
+                            sql,
+                            confirmed: false,
+                        });
+                    }
                 }
             }
             "data.discard" => {
                 if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active) {
-                    d.edits.clear();
-                    d.new_rows.clear();
-                    d.deleted.clear();
-                    d.editing = None;
+                    d.clear_changes();
                 }
             }
             "table.open" => {
@@ -827,7 +924,7 @@ impl App {
                     });
                 }
             }
-            "table.import" | "table.dump" => self.notify(tr("Not part of the clickdummy yet (planned for M7)")),
+            "table.import" | "table.dump" => self.notify(tr("Not built in yet (planned for M7)")),
             "table.drop" => {
                 if let Some(obj) = self.current_table() {
                     self.dialog = Some(Dialog::Drop {
@@ -839,7 +936,7 @@ impl App {
             "design.addColumn" => {
                 if let Some(Tab::Design(d)) = self.tabs.get_mut(self.active) {
                     let n = d.columns.len() + 1;
-                    d.columns.push(Column {
+                    d.columns.push(ColumnInfo {
                         name: format!("new_column_{n}"),
                         ty: "varchar(100)".into(),
                         nullable: true,
@@ -861,8 +958,15 @@ impl App {
                 }
             }
             "design.save" => {
-                if let Some(Tab::Design(d)) = self.tabs.get(self.active) {
-                    let sql = crate::design::alter_sql(d, self.dialect(d.obj.conn));
+                if let Some(Tab::Design(d)) = self.tabs.get(self.active)
+                    && let Some(o) = &d.original
+                {
+                    let sql = dbcraft_sql::generate::alter_columns(
+                        &d.obj.path(),
+                        self.dialect(d.obj.conn),
+                        &o.columns,
+                        &d.columns,
+                    );
                     self.dialog = Some(Dialog::ApplyDesign {
                         tab: self.active,
                         sql,
@@ -871,8 +975,10 @@ impl App {
                 }
             }
             "design.discard" => {
-                if let Some(Tab::Design(d)) = self.tabs.get_mut(self.active) {
-                    d.columns = d.original.columns.clone();
+                if let Some(Tab::Design(d)) = self.tabs.get_mut(self.active)
+                    && let Some(o) = &d.original
+                {
+                    d.columns = o.columns.clone();
                 }
             }
             "tab.close" => self.close_tab(self.active),
@@ -909,23 +1015,32 @@ impl App {
         }
     }
 
-    fn show_bottom(&mut self, tab: BottomTab) {
+    pub fn show_bottom(&mut self, tab: BottomTab) {
         self.bottom_open = true;
         self.bottom_tab = tab;
     }
 
-    pub fn connect(&mut self, i: usize) {
-        if let Some(c) = self.conns.get_mut(i) {
-            if !c.online {
-                c.online = true;
-                let name = c.name.clone();
-                self.notify(trf("Connected to {name} (simulated)", &[("name", &name)]));
-            }
-            self.expanded.insert(format!("c/{i}"));
+    pub fn connect(&mut self, id: ConnId) {
+        self.load_errors.retain(|k, _| !k.starts_with(&format!("c/{id}")));
+        if !self.s.is_open(id) {
+            self.exec("conn.connect", json!({"conn": id}));
         }
+        self.expanded.insert(format!("c/{id}"));
     }
 
-    fn active_table_columns(&self) -> Vec<Column> {
+    /// Row estimate of a table from the schema cache.
+    pub fn estimated_rows(&self, obj: &ObjRef) -> Option<u64> {
+        if let Some(t) = self.table(obj) {
+            return Some(t.rows_estimate);
+        }
+        self.s
+            .cache
+            .objects
+            .get(&(obj.conn, obj.db.clone(), obj.schema.clone()))
+            .and_then(|o| o.tables.iter().find(|(n, _)| *n == obj.table).map(|(_, r)| *r))
+    }
+
+    fn active_table_columns(&self) -> Vec<ColumnInfo> {
         match self.active_tab() {
             Some(Tab::Data(d)) => self.table(&d.obj).map(|t| t.columns.clone()).unwrap_or_default(),
             _ => Vec::new(),
@@ -950,18 +1065,21 @@ impl App {
             self.active = i;
             return;
         }
-        let Some(table) = self.table(&obj).cloned() else { return };
+        let original = self.table(&obj).cloned();
         self.tabs.push(Tab::Design(DesignTab {
+            columns: original.as_ref().map(|t| t.columns.clone()).unwrap_or_default(),
+            original,
             obj,
-            columns: table.columns.clone(),
-            original: table,
             section: DesignSection::Columns,
             selected: None,
+            ddl: None,
+            ddl_req: None,
+            apply_req: None,
         }));
         self.active = self.tabs.len() - 1;
     }
 
-    pub fn open_query(&mut self, conn: usize, db: String, text: String) {
+    pub fn open_query(&mut self, conn: ConnId, db: String, text: String) {
         let title = trf("Query {n}", &[("n", &self.next_query.to_string())]);
         self.next_query += 1;
         let cursor = text.len();
@@ -974,7 +1092,7 @@ impl App {
     pub fn close_tab(&mut self, i: usize) {
         if i < self.tabs.len() {
             if self.tabs.get(i).is_some_and(Tab::dirty) {
-                self.notify(tr("Closed a tab with unsaved changes (the real app will ask first)"));
+                self.notify(tr("Closed a tab with unsaved changes (asking first comes in M4)"));
             }
             self.tabs.remove(i);
             if self.active >= self.tabs.len() {
@@ -985,75 +1103,126 @@ impl App {
         }
     }
 
-    /// UPDATE/INSERT/DELETE statements for the pending grid changes (display form; the real
-    /// app sends them parameterised).
-    pub fn pending_sql(&self) -> Option<Vec<String>> {
+    /// The pending grid changes in the engine's format (rows found by their key columns).
+    pub fn pending_changes(&self) -> Option<Json> {
         let Some(Tab::Data(d)) = self.active_tab() else {
             return None;
         };
         let table = self.table(&d.obj)?;
-        let dialect = self.dialect(d.obj.conn);
-        let q = |s: &str| dbcraft_sql::quote_ident(s, dialect);
-        let name = if d.obj.schema.is_empty() {
-            q(&table.name)
-        } else {
-            format!("{}.{}", q(&d.obj.schema), q(&table.name))
+        let rs = d.rows.as_ref()?;
+        let keys = table.key_columns();
+        let key_of = |row: usize| -> Option<Json> {
+            let r = rs.rows.get(row)?;
+            let mut m = serde_json::Map::new();
+            for k in &keys {
+                let name = table.columns.get(*k)?.name.clone();
+                m.insert(name, serde_json::to_value(r.get(*k)?).ok()?);
+            }
+            Some(Json::Object(m))
         };
-        let lit = |v: &Option<String>, col: &Column| match v {
-            None => "NULL".to_string(),
-            Some(s) if is_numeric_type(&col.ty) && s.parse::<f64>().is_ok() => s.clone(),
-            Some(s) => format!("'{}'", s.replace('\'', "''")),
-        };
-        let pk = table.columns.iter().position(|c| c.pk)?;
-        let pk_name = table.columns.get(pk).map(|c| c.name.clone()).unwrap_or_default();
-        let mut out = Vec::new();
-        let mut rows: BTreeMap<u64, Vec<(usize, &Option<String>)>> = BTreeMap::new();
+        let text = |v: &Option<String>| v.as_ref().map_or(Json::Null, |s| Json::String(s.clone()));
+        let mut by_row: BTreeMap<usize, serde_json::Map<String, Json>> = BTreeMap::new();
         for ((r, c), v) in &d.edits {
-            rows.entry(*r).or_default().push((*c, v));
-        }
-        for (r, changes) in rows {
-            if d.deleted.contains(&r) {
+            if d.deleted.contains(r) {
                 continue;
             }
-            let sets: Vec<String> = changes
-                .iter()
-                .filter_map(|(c, v)| {
-                    table
-                        .columns
-                        .get(*c)
-                        .map(|col| format!("{} = {}", q(&col.name), lit(v, col)))
-                })
-                .collect();
-            let id = demo::cell(&table.name, &pk_name, r).display();
-            out.push(format!(
-                "UPDATE {name} SET {} WHERE {} = {id}",
-                sets.join(", "),
-                q(&pk_name)
-            ));
+            if let Some(col) = table.columns.get(*c) {
+                by_row.entry(*r).or_default().insert(col.name.clone(), text(v));
+            }
         }
-        for row in &d.new_rows {
-            let (cols, vals): (Vec<String>, Vec<String>) = table
-                .columns
-                .iter()
-                .zip(row)
-                .filter(|(c, v)| !(c.auto && v.is_none()))
-                .map(|(c, v)| (q(&c.name), lit(v, c)))
-                .unzip();
-            out.push(format!(
-                "INSERT INTO {name} ({}) VALUES ({})",
-                cols.join(", "),
-                vals.join(", ")
-            ));
-        }
-        for r in &d.deleted {
-            let id = demo::cell(&table.name, &pk_name, *r).display();
-            out.push(format!("DELETE FROM {name} WHERE {} = {id}", q(&pk_name)));
-        }
-        Some(out)
+        let updates: Vec<Json> = by_row
+            .into_iter()
+            .filter_map(|(r, set)| Some(json!({"key": key_of(r)?, "set": set})))
+            .collect();
+        let inserts: Vec<Json> = d
+            .new_rows
+            .iter()
+            .map(|row| {
+                let m: serde_json::Map<String, Json> = table
+                    .columns
+                    .iter()
+                    .zip(row)
+                    // Auto-increment columns left empty are filled by the server.
+                    .filter(|(c, v)| !(c.auto && v.is_none()))
+                    .map(|(c, v)| (c.name.clone(), text(v)))
+                    .collect();
+                Json::Object(m)
+            })
+            .collect();
+        let deletes: Vec<Json> = d
+            .deleted
+            .iter()
+            .filter_map(|r| Some(json!({"key": key_of(*r)?})))
+            .collect();
+        Some(json!({"updates": updates, "inserts": inserts, "deletes": deletes}))
     }
 
-    /// Advance simulated work: running queries and jobs.
-    pub fn tick(&mut self, dt: f64) -> bool {
+    fn run_query(&mut self, all: bool, explain: bool) {
+        let Some(Tab::Query(q)) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        q.completion = None;
+        let p = json!({
+            "conn": q.conn, "db": q.db, "sql": q.text, "all": all, "cursor": q.cursor,
+            "explain": explain, "autocommit": q.autocommit,
+        });
+        match self.s.execute("query.run", &p) {
+            Ok(r) => {
+                if let Some(Tab::Query(q)) = self.tabs.get_mut(self.active) {
+                    q.req = r.get("request").and_then(Json::as_u64);
+                }
+            }
+            Err(e) => {
+                if let Some(Tab::Query(q)) = self.tabs.get_mut(self.active) {
+                    q.results.clear();
+                    q.result_tab = 0;
+                    q.messages = vec![(MsgKind::Info, e.0)];
+                }
+            }
+        }
+    }
+
+    pub fn open_completion(&mut self, forced: bool) {
+        let names = self.completion_names();
+        if let Some(Tab::Query(q)) = self.tabs.get_mut(self.active) {
+            crate::editor::update_completion(q, &names, forced);
+        }
+    }
+
+    /// Table and column names of the query tab's database (from the schema cache).
+    pub fn completion_names(&self) -> Vec<(String, &'static str)> {
+        let Some(Tab::Query(q)) = self.active_tab() else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, &'static str)> = Vec::new();
+        for ((c, db, _), objs) in &self.s.cache.objects {
+            if *c != q.conn || !db.eq_ignore_ascii_case(&q.db) {
+                continue;
+            }
+            for (t, _) in &objs.tables {
+                out.push((t.clone(), "table"));
+            }
+            for v in &objs.views {
+                out.push((v.clone(), "view"));
+            }
+        }
+        for ((c, path), t) in &self.s.cache.tables {
+            if *c == q.conn && path.db.eq_ignore_ascii_case(&q.db) {
+                for col in &t.columns {
+                    if !out.iter().any(|(n, _)| n == &col.name) {
+                        out.push((col.name.clone(), "column"));
+                    }
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out.extend(dbcraft_sql::keywords(self.dialect(q.conn)).map(|k| (k.to_string(), "keyword")));
+        out
+    }
+
+    /// Advance UI-only simulations (export jobs until M7). Returns whether anything runs.
+    pub fn tick_jobs(&mut self, dt: f64) -> bool {
         self.now += dt;
         let mut busy = false;
         for job in &mut self.jobs {
@@ -1065,328 +1234,7 @@ impl App {
                 }
             }
         }
-        let now = self.now;
-        let finished: Vec<usize> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| match t {
-                Tab::Query(q) if q.running.as_ref().is_some_and(|(start, ..)| now - start > 0.6) => Some(i),
-                _ => None,
-            })
-            .collect();
-        for i in finished {
-            crate::editor::finish_run(self, i);
-        }
-        busy || self
-            .tabs
-            .iter()
-            .any(|t| matches!(t, Tab::Query(q) if q.running.is_some()))
-    }
-
-    fn run_query(&mut self, all: bool, explain: bool) {
-        let Some(Tab::Query(q)) = self.tabs.get_mut(self.active) else {
-            return;
-        };
-        let d = self.conns.get(q.conn).map_or(Dialect::MySql, |c| c.kind.dialect());
-        let stmts: Vec<String> = if all {
-            dbcraft_sql::split_statements(&q.text, d)
-                .into_iter()
-                .filter_map(|s| q.text.get(s.range).map(str::to_string))
-                .collect()
-        } else {
-            dbcraft_sql::statement_at(&q.text, d, q.cursor)
-                .and_then(|s| q.text.get(s.range).map(str::to_string))
-                .into_iter()
-                .collect()
-        };
-        if stmts.is_empty() {
-            q.messages = vec![(MsgKind::Info, tr("Nothing to run").into())];
-            q.results.clear();
-            q.result_tab = 0;
-            return;
-        }
-        q.completion = None;
-        q.running = Some((self.now, stmts, explain));
-    }
-
-    fn stop_query(&mut self) {
-        if let Some(Tab::Query(q)) = self.tabs.get_mut(self.active)
-            && q.running.take().is_some()
-        {
-            q.results.clear();
-            q.result_tab = 0;
-            q.messages = vec![(MsgKind::Error, tr("Query cancelled (simulated)").into())];
-        }
-    }
-
-    fn open_completion(&mut self, forced: bool) {
-        let names = self.completion_names();
-        if let Some(Tab::Query(q)) = self.tabs.get_mut(self.active) {
-            crate::editor::update_completion(q, &names, forced);
-        }
-    }
-
-    /// Table and column names of the query tab's database (for completion).
-    pub fn completion_names(&self) -> Vec<(String, &'static str)> {
-        let Some(Tab::Query(q)) = self.active_tab() else {
-            return Vec::new();
-        };
-        let Some(c) = self.conns.get(q.conn) else {
-            return Vec::new();
-        };
-        let d = c.kind.dialect();
-        let mut out: Vec<(String, &'static str)> = Vec::new();
-        for db in c.databases.iter().filter(|db| db.name == q.db) {
-            for s in &db.schemas {
-                for t in &s.tables {
-                    out.push((t.name.clone(), "table"));
-                    for col in &t.columns {
-                        if !out.iter().any(|(n, _)| n == &col.name) {
-                            out.push((col.name.clone(), "column"));
-                        }
-                    }
-                }
-                for v in &s.views {
-                    out.push((v.clone(), "view"));
-                }
-            }
-        }
-        out.extend(dbcraft_sql::keywords(d).map(|k| (k.to_string(), "keyword")));
-        out
-    }
-
-    /// Set up a named demo state (screenshots, tests, `--scene`).
-    pub fn apply_scene(&mut self, scene: &str) {
-        let staging_orders = ObjRef {
-            conn: 1,
-            db: "shop".into(),
-            schema: String::new(),
-            table: "orders".into(),
-        };
-        let live = |table: &str| ObjRef {
-            conn: 0,
-            db: "shop".into(),
-            schema: String::new(),
-            table: table.into(),
-        };
-        let erp = |table: &str| ObjRef {
-            conn: 2,
-            db: "ErpShop".into(),
-            schema: "dbo".into(),
-            table: table.into(),
-        };
-        for k in ["c/1", "c/1/shop", "c/1/shop//tables", "c/0", "c/2"] {
-            self.expanded.insert(k.into());
-        }
-        if scene == "empty" {
-            self.expanded.clear();
-            return;
-        }
-        // Common base: a few tabs open, orders of the staging shop selected.
-        self.open_design(ObjRef {
-            table: "customers".into(),
-            ..staging_orders.clone()
-        });
-        self.open_query(
-            1,
-            "shop".into(),
-            "SELECT status, COUNT(*) AS orders, SUM(total) AS revenue\nFROM orders\nGROUP BY status;".into(),
-        );
-        self.open_data(staging_orders.clone());
-        self.tree_sel = Some(Self::table_key(&staging_orders));
-        if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active) {
-            d.cursor = Some((3, 2));
-        }
-        match scene {
-            "main" => {}
-            "edits" => {
-                if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active) {
-                    d.edits.insert((1, 2), Some("shipped".into()));
-                    d.edits.insert((1, 6), Some("2026-12-15 09:30:00".into()));
-                    d.edits.insert((4, 7), Some("Bitte nicht vor 10 Uhr liefern".into()));
-                    d.deleted.insert(6);
-                    d.new_rows.push(vec![
-                        None,
-                        Some("42".into()),
-                        Some("new".into()),
-                        Some("19.90".into()),
-                        Some("EUR".into()),
-                        Some("2026-12-15 10:00:00".into()),
-                        None,
-                        None,
-                    ]);
-                    d.cursor = Some((4, 7));
-                }
-                self.run("data.apply");
-            }
-            "filter" => {
-                if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active) {
-                    d.filter_open = true;
-                    d.filter = "status = 'cancelled'".into();
-                }
-                crate::grid::apply_filter(self);
-            }
-            "query" => {
-                self.open_query(
-                    1,
-                    "shop".into(),
-                    "-- Umsatz je Status, nur bezahlte und versendete Bestellungen\nSELECT status, COUNT(*) AS orders, SUM(total) AS revenue\nFROM orders\nWHERE status IN ('paid', 'shipped')\nGROUP BY status;\n\nSELECT o.id, o.total, c.email\nFROM orders o\nJOIN customers c ON c.id = o.customer_id\nWHERE o.created_at >= '2026-12-01'\nORDER BY o.total DESC\nLIMIT 50;".into(),
-                );
-                self.run("query.runAll");
-                self.finish_now();
-                if let Some(Tab::Query(q)) = self.tabs.get_mut(self.active) {
-                    q.cursor = q.text.find("o.total DESC").unwrap_or(0);
-                    q.result_tab = 1;
-                }
-            }
-            "complete" => {
-                self.open_query(1, "shop".into(), "SELECT id, total, cu\nFROM orders".into());
-                if let Some(Tab::Query(q)) = self.tabs.get_mut(self.active) {
-                    q.cursor = "SELECT id, total, cu".len();
-                }
-                self.open_completion(true);
-            }
-            "mssql" => {
-                self.expanded.extend([
-                    "c/2/ErpShop".to_string(),
-                    "c/2/ErpShop/dbo".into(),
-                    "c/2/ErpShop/dbo/tables".into(),
-                ]);
-                self.open_query(
-                    2,
-                    "ErpShop".into(),
-                    "SET NOCOUNT ON;\nGO\n\n-- Neueste Bestellungen mit Kunde\nSELECT TOP 100 o.[id], o.[total], o.[currency], c.[email]\nFROM [dbo].[orders] AS o\nJOIN [dbo].[customers] AS c ON c.[id] = o.[customer_id]\nWHERE o.[status] = N'paid'\nORDER BY o.[created_at] DESC;".into(),
-                );
-                self.run("query.runAll");
-                self.finish_now();
-                self.tree_sel = Some(Self::table_key(&erp("orders")));
-            }
-            "explain" => {
-                self.open_query(0, "shop".into(), "SELECT * FROM orders WHERE customer_id = 42;".into());
-                self.run("query.explain");
-                self.finish_now();
-            }
-            "design" => {
-                self.open_design(staging_orders.clone());
-                if let Some(Tab::Design(d)) = self.tabs.get_mut(self.active) {
-                    if let Some(c) = d.columns.get_mut(7) {
-                        c.ty = "varchar(500)".into();
-                        c.comment = "Customer note shown on the packing slip".into();
-                    }
-                    d.columns.push(Column {
-                        name: "tracking_code".into(),
-                        ty: "varchar(64)".into(),
-                        nullable: true,
-                        default: "NULL".into(),
-                        pk: false,
-                        auto: false,
-                        comment: String::new(),
-                    });
-                    d.selected = Some(8);
-                }
-            }
-            "ddl" => {
-                self.open_design(erp("orders"));
-                if let Some(Tab::Design(d)) = self.tabs.get_mut(self.active) {
-                    d.section = DesignSection::Ddl;
-                }
-            }
-            "connect" => {
-                let mut f = ConnForm::new(DbKind::MsSql);
-                f.name = "ERP Test".into();
-                f.host = "sql02.corp.example".into();
-                f.user = "erp_dev".into();
-                f.password = "secret".into();
-                f.database = "ErpShop".into();
-                f.folder = "Firma".into();
-                f.mark = Mark::Green;
-                self.dialog = Some(Dialog::Connection(Box::new(f)));
-            }
-            "ssh" | "agents" => {
-                if let Some(c) = self.conns.first() {
-                    let mut f = ConnForm::from_conn(0, c);
-                    f.section = if scene == "ssh" {
-                        ConnSection::Ssh
-                    } else {
-                        ConnSection::Agents
-                    };
-                    self.dialog = Some(Dialog::Connection(Box::new(f)));
-                }
-            }
-            "drop" => {
-                self.open_data(live("orders"));
-                self.tree_sel = Some(Self::table_key(&live("orders")));
-                self.expanded
-                    .extend(["c/0/shop".to_string(), "c/0/shop//tables".into()]);
-                self.dialog = Some(Dialog::Drop {
-                    obj: live("orders"),
-                    typed: "ord".into(),
-                });
-            }
-            "live" => {
-                self.expanded
-                    .extend(["c/0/shop".to_string(), "c/0/shop//tables".into()]);
-                self.open_data(live("customers"));
-                self.tree_sel = Some(Self::table_key(&live("customers")));
-            }
-            "readonly" => {
-                self.open_data(ObjRef {
-                    table: "audit_log".into(),
-                    ..staging_orders.clone()
-                });
-            }
-            "palette" => {
-                self.palette = Some(Palette {
-                    query: "ord".into(),
-                    selected: 0,
-                });
-            }
-            "export" => {
-                self.run("table.export");
-            }
-            "jobs" => {
-                self.seed_jobs();
-                self.show_bottom(BottomTab::Jobs);
-            }
-            "history" => self.show_bottom(BottomTab::History),
-            "log" => self.show_bottom(BottomTab::Log),
-            _ => {}
-        }
-    }
-
-    fn finish_now(&mut self) {
-        let i = self.active;
-        crate::editor::finish_run(self, i);
-    }
-
-    fn seed_jobs(&mut self) {
-        self.jobs = vec![
-            Job {
-                label: trf("Export {table} to CSV", &[("table", "shop.orders")]),
-                detail: "~/Exports/orders.csv".into(),
-                progress: 0.62,
-                speed: 0.0,
-                state: JobState::Running,
-            },
-            Job {
-                label: trf("SQL dump of {db}", &[("db", "shop")]),
-                detail: "~/Backups/shop-2026-12-15.sql".into(),
-                progress: 1.0,
-                speed: 0.0,
-                state: JobState::Done,
-            },
-            Job {
-                label: trf(
-                    "Import {file} into {table}",
-                    &[("file", "kunden.csv"), ("table", "customers")],
-                ),
-                detail: tr("Row 214: duplicate entry for uq_customers_email. Rolled back.").into(),
-                progress: 0.31,
-                speed: 0.0,
-                state: JobState::Failed,
-            },
-        ];
+        busy
     }
 }
 
@@ -1396,8 +1244,8 @@ pub fn is_numeric_type(ty: &str) -> bool {
         .iter()
         .any(|k| {
             t.starts_with(k)
-                || t.starts_with(&format!("tiny{k}"))
-                || t.starts_with(&format!("small{k}"))
-                || t.starts_with(&format!("big{k}"))
+                || ["tiny", "small", "big", "medium"]
+                    .iter()
+                    .any(|p| t.starts_with(&format!("{p}{k}")))
         })
 }

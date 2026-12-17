@@ -5,6 +5,7 @@
 
 use std::ops::Range;
 
+pub mod generate;
 mod keywords;
 
 pub use keywords::{is_keyword, keywords};

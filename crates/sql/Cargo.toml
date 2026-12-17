@@ -1,6 +1,6 @@
 [package]
 name = "dbcraft-sql"
-description = "SQL text tools per dialect: tokenizer for highlighting, statement splitting, identifier quoting. No IO."
+description = "SQL text tools per dialect: tokenizer, statement splitting, quoting, DDL and DML generators. No IO."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,3 +9,4 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+dbcraft-core.workspace = true

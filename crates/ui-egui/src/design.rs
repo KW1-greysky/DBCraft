@@ -1,167 +1,21 @@
-//! Table designer: columns are edited in place, the ALTER statements are shown live and run
-//! only after a preview. (The DDL generator moves into `dbcraft-sql` in M4.)
+//! Table designer: columns are edited in place, the ALTER statements (from `dbcraft-sql`) are
+//! shown live and run only after a preview. The DDL comes from the server.
 
 use dbcraft_i18n::{tr, trf};
-use dbcraft_sql::{Dialect, quote_ident};
 use egui::{Align, Layout, Margin, RichText, TextEdit, Ui, vec2};
 
 use crate::app::{App, DesignSection, DesignTab, Tab};
-use crate::demo::{Column, Table};
 use crate::editor::sql_view;
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
 use crate::widgets;
 
-fn qualified(d: &DesignTab, dialect: Dialect) -> String {
-    let q = |s: &str| quote_ident(s, dialect);
-    if d.obj.schema.is_empty() {
-        q(&d.obj.table)
-    } else {
-        format!("{}.{}", q(&d.obj.schema), q(&d.obj.table))
-    }
-}
-
-fn column_def(c: &Column, dialect: Dialect) -> String {
-    let mut s = format!("{} {}", quote_ident(&c.name, dialect), c.ty);
-    s.push_str(if c.nullable { " NULL" } else { " NOT NULL" });
-    if c.auto {
-        s.push_str(match dialect {
-            Dialect::MySql => " AUTO_INCREMENT",
-            Dialect::MsSql => " IDENTITY(1,1)",
-        });
-    }
-    if !c.default.is_empty() && !(c.nullable && c.default == "NULL") {
-        s.push_str(&format!(" DEFAULT {}", c.default));
-    }
-    if dialect == Dialect::MySql && !c.comment.is_empty() {
-        s.push_str(&format!(" COMMENT '{}'", c.comment.replace('\'', "''")));
-    }
-    s
-}
-
-/// ALTER statements that turn the original columns into the edited ones. Columns are matched
-/// by position (the clickdummy has no rename tracking yet); new ones are added at the end.
-pub fn alter_sql(d: &DesignTab, dialect: Dialect) -> Vec<String> {
-    let table = qualified(d, dialect);
-    let q = |s: &str| quote_ident(s, dialect);
-    let mut out = Vec::new();
-    let orig = &d.original.columns;
-    for (i, c) in d.columns.iter().enumerate() {
-        match orig.get(i) {
-            Some(o) if o == c => {}
-            Some(o) => {
-                if o.name != c.name {
-                    out.push(match dialect {
-                        Dialect::MySql => format!("ALTER TABLE {table} RENAME COLUMN {} TO {}", q(&o.name), q(&c.name)),
-                        Dialect::MsSql => format!(
-                            "EXEC sp_rename '{}.{}', '{}', 'COLUMN'",
-                            d.obj.table.replace('\'', "''"),
-                            o.name.replace('\'', "''"),
-                            c.name.replace('\'', "''")
-                        ),
-                    });
-                }
-                if (o.ty.as_str(), o.nullable, o.default.as_str(), o.comment.as_str())
-                    != (c.ty.as_str(), c.nullable, c.default.as_str(), c.comment.as_str())
-                {
-                    out.push(match dialect {
-                        Dialect::MySql => format!("ALTER TABLE {table} MODIFY COLUMN {}", column_def(c, dialect)),
-                        Dialect::MsSql => format!(
-                            "ALTER TABLE {table} ALTER COLUMN {} {}{}",
-                            q(&c.name),
-                            c.ty,
-                            if c.nullable { " NULL" } else { " NOT NULL" }
-                        ),
-                    });
-                }
-            }
-            None => out.push(match dialect {
-                Dialect::MySql => format!("ALTER TABLE {table} ADD COLUMN {}", column_def(c, dialect)),
-                Dialect::MsSql => format!("ALTER TABLE {table} ADD {}", column_def(c, dialect)),
-            }),
-        }
-    }
-    for o in orig.iter().skip(d.columns.len()) {
-        out.push(format!("ALTER TABLE {table} DROP COLUMN {}", q(&o.name)));
-    }
-    out
-}
-
-/// CREATE TABLE of the original table (DDL view).
-pub fn create_sql(t: &Table, schema: &str, dialect: Dialect) -> String {
-    let q = |s: &str| quote_ident(s, dialect);
-    let name = if schema.is_empty() {
-        q(&t.name)
-    } else {
-        format!("{}.{}", q(schema), q(&t.name))
-    };
-    let mut lines: Vec<String> = t
-        .columns
-        .iter()
-        .map(|c| format!("  {}", column_def(c, dialect)))
-        .collect();
-    let pk: Vec<String> = t.columns.iter().filter(|c| c.pk).map(|c| q(&c.name)).collect();
-    if !pk.is_empty() {
-        lines.push(match dialect {
-            Dialect::MySql => format!("  PRIMARY KEY ({})", pk.join(", ")),
-            Dialect::MsSql => format!(
-                "  CONSTRAINT {} PRIMARY KEY ({})",
-                q(&format!("PK_{}", t.name)),
-                pk.join(", ")
-            ),
-        });
-    }
-    for ix in t.indexes.iter().filter(|i| i.name != "PRIMARY") {
-        if dialect == Dialect::MySql {
-            let cols: Vec<String> = ix.columns.iter().map(|c| q(c)).collect();
-            lines.push(format!(
-                "  {}KEY {} ({})",
-                if ix.unique { "UNIQUE " } else { "" },
-                q(&ix.name),
-                cols.join(", ")
-            ));
-        }
-    }
-    for fk in &t.foreign_keys {
-        lines.push(format!(
-            "  CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE {}",
-            q(&fk.name),
-            q(&fk.column),
-            q(&fk.ref_table),
-            q(&fk.ref_column),
-            fk.on_delete
-        ));
-    }
-    let mut s = format!("CREATE TABLE {name} (\n{}\n)", lines.join(",\n"));
-    match dialect {
-        Dialect::MySql => {
-            s.push_str(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
-            if !t.comment.is_empty() {
-                s.push_str(&format!(" COMMENT='{}'", t.comment.replace('\'', "''")));
-            }
-            s.push(';');
-        }
-        Dialect::MsSql => {
-            s.push_str(";\nGO");
-            for ix in t.indexes.iter().filter(|i| i.name != "PRIMARY") {
-                let cols: Vec<String> = ix.columns.iter().map(|c| q(c)).collect();
-                s.push_str(&format!(
-                    "\nCREATE {}NONCLUSTERED INDEX {} ON {name} ({});",
-                    if ix.unique { "UNIQUE " } else { "" },
-                    q(&ix.name),
-                    cols.join(", ")
-                ));
-            }
-        }
-    }
-    s
-}
-
 pub fn design_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
     let i = app.active;
     let Some(Tab::Design(d)) = app.tabs.get(i) else { return };
     let dialect = app.dialect(d.obj.conn);
-    let production = app.conns.get(d.obj.conn).is_some_and(|c| c.production);
+    let production = app.conn(d.obj.conn).is_some_and(|c| c.production);
+    let saving = d.apply_req.is_some();
 
     egui::Frame::new().inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -170,13 +24,15 @@ pub fn design_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                 (Icon::Plus, tr("Column"), "design.addColumn"),
                 (Icon::Minus, tr("Remove"), "design.removeColumn"),
             ] {
-                if icons::tool(ui, t, icon, label, app.enabled(id)).clicked() {
+                if icons::tool(ui, t, icon, label, app.enabled(id) && !saving).clicked() {
                     app.run(id);
                 }
             }
             widgets::vsep(ui, t);
-            let changed = app.enabled("design.save");
-            if changed {
+            if saving {
+                ui.spinner();
+                ui.label(widgets::muted(t, tr("Saving …")).size(12.0));
+            } else if app.enabled("design.save") {
                 ui.add_space(4.0);
                 if widgets::primary(ui, t, tr("Save…")).clicked() {
                     app.run("design.save");
@@ -213,7 +69,16 @@ pub fn design_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
     let Some(Tab::Design(d)) = app.tabs.get_mut(i) else {
         return;
     };
-    let preview = alter_sql(d, dialect);
+    let Some(original) = d.original.clone() else {
+        ui.add_space(20.0);
+        ui.horizontal(|ui| {
+            ui.add_space(16.0);
+            ui.spinner();
+            ui.label(tr("Loading …"));
+        });
+        return;
+    };
+    let preview = dbcraft_sql::generate::alter_columns(&d.obj.path(), dialect, &original.columns, &d.columns);
     let preview_h = if d.section == DesignSection::Columns {
         150.0
     } else {
@@ -238,14 +103,14 @@ pub fn design_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                                         ui.label(widgets::muted(t, h).strong().size(12.0));
                                     }
                                     ui.end_row();
-                                    for ix in &d.original.indexes {
+                                    for ix in &original.indexes {
                                         ui.label(RichText::new(&ix.name).monospace());
                                         ui.label(RichText::new(ix.columns.join(", ")).monospace());
                                         ui.label(if ix.unique { tr("yes") } else { tr("no") });
                                         ui.end_row();
                                     }
                                 });
-                            if d.original.indexes.is_empty() {
+                            if original.indexes.is_empty() {
                                 ui.label(widgets::muted(t, tr("No indexes")));
                             }
                             ui.add_space(10.0);
@@ -260,7 +125,7 @@ pub fn design_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                                         ui.label(widgets::muted(t, h).strong().size(12.0));
                                     }
                                     ui.end_row();
-                                    for fk in &d.original.foreign_keys {
+                                    for fk in &original.foreign_keys {
                                         ui.label(RichText::new(&fk.name).monospace());
                                         ui.label(RichText::new(&fk.column).monospace());
                                         ui.label(
@@ -270,20 +135,28 @@ pub fn design_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                                         ui.end_row();
                                     }
                                 });
-                            if d.original.foreign_keys.is_empty() {
+                            if original.foreign_keys.is_empty() {
                                 ui.label(widgets::muted(t, tr("No foreign keys")));
                             }
                         }
-                        DesignSection::Ddl => {
-                            let sql = create_sql(&d.original, &d.obj.schema, dialect);
-                            ui.horizontal(|ui| {
-                                if widgets::secondary(ui, t, tr("Copy DDL")).clicked() {
-                                    ui.ctx().copy_text(sql.clone());
-                                }
-                            });
-                            ui.add_space(8.0);
-                            sql_view(ui, t, &sql, dialect);
-                        }
+                        DesignSection::Ddl => match &d.ddl {
+                            Some(sql) => {
+                                let sql = sql.clone();
+                                ui.horizontal(|ui| {
+                                    if widgets::secondary(ui, t, tr("Copy DDL")).clicked() {
+                                        ui.ctx().copy_text(sql.clone());
+                                    }
+                                });
+                                ui.add_space(8.0);
+                                sql_view(ui, t, &sql, dialect);
+                            }
+                            None => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(tr("Loading …"));
+                                });
+                            }
+                        },
                     });
             });
     });
@@ -313,7 +186,7 @@ pub fn design_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
 }
 
 fn columns_grid(ui: &mut Ui, t: &Tokens, d: &mut DesignTab) {
-    let orig = d.original.columns.clone();
+    let orig = d.original.as_ref().map(|o| o.columns.clone()).unwrap_or_default();
     egui::Grid::new(("cols", d.obj.qualified()))
         .num_columns(8)
         .spacing(vec2(10.0, 6.0))
@@ -396,70 +269,4 @@ fn columns_grid(ui: &mut Ui, t: &Tokens, d: &mut DesignTab) {
         )
         .size(12.0),
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::app::ObjRef;
-    use crate::demo;
-
-    fn tab(kind_ms: bool) -> DesignTab {
-        let c = demo::connections();
-        let (ci, db, schema) = if kind_ms {
-            (2, "ErpShop", "dbo")
-        } else {
-            (1, "shop", "")
-        };
-        let t = c[ci].databases[0].schemas[0].tables[1].clone();
-        DesignTab {
-            obj: ObjRef {
-                conn: ci,
-                db: db.into(),
-                schema: schema.into(),
-                table: t.name.clone(),
-            },
-            columns: t.columns.clone(),
-            original: t,
-            section: DesignSection::Columns,
-            selected: None,
-        }
-    }
-
-    #[test]
-    fn unchanged_design_has_no_statements() {
-        assert!(alter_sql(&tab(false), Dialect::MySql).is_empty());
-    }
-
-    #[test]
-    fn changes_become_alter_statements_per_dialect() {
-        let mut d = tab(false);
-        d.columns[7].ty = "varchar(500)".into();
-        d.columns.push(Column {
-            name: "tracking".into(),
-            ty: "varchar(64)".into(),
-            nullable: true,
-            default: "NULL".into(),
-            pk: false,
-            auto: false,
-            comment: String::new(),
-        });
-        let sql = alter_sql(&d, Dialect::MySql);
-        assert_eq!(sql.len(), 2);
-        assert!(sql[0].starts_with("ALTER TABLE `orders` MODIFY COLUMN `note` varchar(500) NULL"));
-        assert_eq!(sql[1], "ALTER TABLE `orders` ADD COLUMN `tracking` varchar(64) NULL");
-
-        let mut m = tab(true);
-        m.columns.pop();
-        let sql = alter_sql(&m, Dialect::MsSql);
-        assert_eq!(sql, vec!["ALTER TABLE [dbo].[orders] DROP COLUMN [note]".to_string()]);
-    }
-
-    #[test]
-    fn ddl_quotes_names_for_the_dialect() {
-        let d = tab(true);
-        let s = create_sql(&d.original, "dbo", Dialect::MsSql);
-        assert!(s.starts_with("CREATE TABLE [dbo].[orders] ("));
-        assert!(s.contains("IDENTITY(1,1)"));
-    }
 }

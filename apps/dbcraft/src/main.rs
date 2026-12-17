@@ -1,16 +1,16 @@
 // No console window behind the app on Windows (release builds).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! DBCraft desktop app (clickdummy).
+//! DBCraft desktop app.
 //!
 //! ```text
-//! dbcraft [--theme light|dark|system] [--scene NAME] [--screenshot out.png] [--size 1440x900] [--native-frame] [--lang de|en]
+//! dbcraft [--demo] [--theme light|dark|system] [--scene NAME] [--screenshot out.png] [--size 1440x900] [--native-frame] [--lang de|en]
 //! ```
 //! Scenes: empty, main, edits, filter, readonly, live, query, complete, mssql, explain, design, ddl,
 //! connect, ssh, agents, drop, export, palette, jobs, history, log.
 
 use dbcraft_ui_egui::{DbCraftApp, Lang, Options, ThemeMode};
 
-const USAGE: &str = "dbcraft [--theme light|dark|system] [--scene NAME] [--screenshot out.png] [--size WxH] [--native-frame] [--lang de|en]";
+const USAGE: &str = "dbcraft [--demo] [--theme light|dark|system] [--scene NAME] [--screenshot out.png] [--size WxH] [--native-frame] [--lang de|en]";
 
 fn main() -> eframe::Result {
     let mut opts = Options::default();
@@ -26,6 +26,7 @@ fn main() -> eframe::Result {
                 }
             }
             "--scene" => opts.scene = args.next(),
+            "--demo" => opts.demo = true,
             "--native-frame" => opts.native_frame = true,
             "--lang" => {
                 opts.lang = match args.next().as_deref() {

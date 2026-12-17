@@ -35,6 +35,7 @@ cargo build --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 cargo test --workspace
+script/test-mariadb.sh test     # MySQL/MariaDB-Tests gegen eine Wegwerf-MariaDB (ohne sudo); ohne laufen sie als "skipped"
 script/screenshots.sh           # bei UI-Änderungen; Bilder in docs/screenshots/ ansehen
 script/i18n-keys.py --missing   # muss leer sein
 script/licenses.py              # muss "all licences allowed" melden

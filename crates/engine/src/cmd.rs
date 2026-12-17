@@ -205,9 +205,10 @@ fn conn_save(s: &mut Session, p: &Json) -> Result<Json> {
     if c.host.trim().is_empty() && c.demo.is_none() {
         return err(tr("The connection needs a host"));
     }
-    if c.name.len() > 200 || c.host.len() > 255 || c.user.len() > 255 {
+    if c.name.len() > 200 || c.host.len() > 255 || c.user.len() > 255 || c.ca_file.len() > 4096 {
         return err(tr("Name, host or user is too long"));
     }
+    let before = s.conns.clone();
     match s.conns.iter_mut().find(|x| x.id == c.id && c.id != 0) {
         Some(existing) => {
             let changed_target = (
@@ -217,8 +218,12 @@ fn conn_save(s: &mut Session, p: &Json) -> Result<Json> {
                 &existing.user,
                 &existing.demo,
             ) != (c.kind, &c.host, c.port, &c.user, &c.demo);
+            let tls_changed = (existing.tls, &existing.ca_file) != (c.tls, &c.ca_file);
             *existing = c.clone();
             if changed_target {
+                s.session_password_forget(c.id);
+            }
+            if changed_target || tls_changed {
                 s.close(c.id);
             }
         }
@@ -227,21 +232,165 @@ fn conn_save(s: &mut Session, p: &Json) -> Result<Json> {
             s.conns.push(c.clone());
         }
     }
+    if let Err(e) = s.persist() {
+        s.conns = before;
+        return Err(e);
+    }
+    if let Some(pw) = p.get("password").and_then(Json::as_str) {
+        s.remember_password(c.id, pw);
+        if opt_bool(p, "savePassword", true) {
+            let account = crate::passwords::account(&c);
+            s.save_password(c.id, &account, pw);
+        }
+    }
     Ok(json!({ "id": c.id }))
 }
 
 fn conn_delete(s: &mut Session, p: &Json) -> Result<Json> {
     let id = req_conn(s, p)?;
+    let before = s.conns.clone();
+    let account = s.conn(id).map(crate::passwords::account);
     s.close(id);
     s.conns.retain(|c| c.id != id);
+    if let Err(e) = s.persist() {
+        s.conns = before;
+        return Err(e);
+    }
     s.state.remove(&id);
+    s.session_password_forget(id);
+    // The saved password goes too, unless another connection uses the same login.
+    if let Some(a) = account
+        && !s.conns.iter().any(|c| crate::passwords::account(c) == a)
+    {
+        s.forget_password(&a);
+    }
     Ok(json!({}))
 }
 
 fn conn_connect(s: &mut Session, p: &Json) -> Result<Json> {
     let id = req_conn(s, p)?;
+    if let Some(pw) = p.get("password").and_then(Json::as_str) {
+        s.remember_password(id, pw);
+        if opt_bool(p, "savePassword", false)
+            && let Some(c) = s.conn(id).cloned()
+        {
+            let account = crate::passwords::account(&c);
+            s.save_password(id, &account, pw);
+        }
+        // A new password replaces a failed attempt.
+        if matches!(s.conn_state(id), crate::ConnState::Failed(_)) {
+            s.close(id);
+        }
+    }
     s.open(id)?;
-    Ok(json!({ "state": "connecting" }))
+    let state = match s.conn_state(id) {
+        crate::ConnState::Connecting => "connecting",
+        crate::ConnState::Open(_) => "open",
+        // No password yet: the NeedPassword or VaultLocked event tells the client.
+        _ => "waiting",
+    };
+    Ok(json!({ "state": state }))
+}
+
+fn conn_set_password(s: &mut Session, p: &Json) -> Result<Json> {
+    let id = req_conn(s, p)?;
+    let pw = req_str(p, "password")?.to_string();
+    s.remember_password(id, &pw);
+    if opt_bool(p, "save", true)
+        && let Some(c) = s.conn(id).cloned()
+    {
+        let account = crate::passwords::account(&c);
+        s.save_password(id, &account, &pw);
+    }
+    Ok(json!({}))
+}
+
+fn conn_forget_password(s: &mut Session, p: &Json) -> Result<Json> {
+    let id = req_conn(s, p)?;
+    s.session_password_forget(id);
+    if let Some(c) = s.conn(id).cloned() {
+        s.forget_password(&crate::passwords::account(&c));
+    }
+    Ok(json!({}))
+}
+
+fn conn_test(s: &mut Session, p: &Json) -> Result<Json> {
+    let cfg = p.get("config").ok_or_else(|| missing("config"))?;
+    let c: ConnConfig = serde_json::from_value(cfg.clone()).map_err(|e| EngineError(e.to_string()))?;
+    if c.host.trim().is_empty() && c.demo.is_none() {
+        return err(tr("The connection needs a host"));
+    }
+    // The typed password, else the saved one of this connection (when it exists).
+    let pw = match p.get("password").and_then(Json::as_str) {
+        Some(pw) => Some(pw.to_string()),
+        None => s.saved_password(&crate::passwords::account(&c)).ok().flatten(),
+    };
+    Ok(request(s.test_connection(c, pw)))
+}
+
+// ---- vault and settings --------------------------------------------------------------------
+
+fn vault_status(s: &mut Session, _: &Json) -> Result<Json> {
+    let (exists, unlocked) = s.vault.as_ref().map_or((false, false), |v| (v.exists(), v.unlocked()));
+    Ok(json!({ "exists": exists, "unlocked": unlocked, "passwordStore": s.settings.password_store }))
+}
+
+fn need_store(s: &Session) -> Result<()> {
+    if s.store.is_none() {
+        return err(tr("Nothing is saved in this session (demo)"));
+    }
+    Ok(())
+}
+
+fn vault_create(s: &mut Session, p: &Json) -> Result<Json> {
+    need_store(s)?;
+    let master = req_str(p, "master")?;
+    let path = s
+        .store
+        .as_ref()
+        .map(crate::store::Store::vault_path)
+        .ok_or_else(|| missing("store"))?;
+    let mut v = match s.vault.take() {
+        Some(v) => v,
+        None => crate::vault::Vault::load(&path).map_err(|e| EngineError(e.to_string()))?,
+    };
+    let r = v.create(master);
+    s.vault = Some(v);
+    r.map_err(|e| EngineError(e.to_string()))?;
+    Ok(json!({}))
+}
+
+fn vault_unlock(s: &mut Session, p: &Json) -> Result<Json> {
+    let master = req_str(p, "master")?;
+    match s.vault.as_mut() {
+        Some(v) => v.unlock(master).map_err(|e| EngineError(e.to_string()))?,
+        None => return err(tr("There is no password vault yet")),
+    }
+    Ok(json!({}))
+}
+
+fn vault_lock(s: &mut Session, _: &Json) -> Result<Json> {
+    if let Some(v) = s.vault.as_mut() {
+        v.lock();
+    }
+    Ok(json!({}))
+}
+
+fn settings_get(s: &mut Session, _: &Json) -> Result<Json> {
+    to_json(&s.settings)
+}
+
+fn settings_set(s: &mut Session, p: &Json) -> Result<Json> {
+    need_store(s)?;
+    let mut next = s.settings.clone();
+    if let Some(v) = p.get("passwordStore") {
+        next.password_store = serde_json::from_value(v.clone()).map_err(|e| EngineError(e.to_string()))?;
+    }
+    if let Some(st) = &s.store {
+        st.save_settings(&next).map_err(|e| EngineError(e.to_string()))?;
+    }
+    s.settings = next;
+    to_json(&s.settings)
 }
 
 fn conn_disconnect(s: &mut Session, p: &Json) -> Result<Json> {
@@ -604,6 +753,7 @@ pub fn reply_json(r: &Reply) -> Result<Json> {
         Reply::Objects(o) => to_json(o)?,
         Reply::Table(t) => to_json(t)?,
         Reply::Ddl(d) => json!({ "ddl": d }),
+        Reply::Tested(info) => json!({ "server": to_json(info)? }),
         Reply::Statements(list) => {
             let items = list
                 .iter()
@@ -688,11 +838,45 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec!(
         "conn.save",
         "Save connection",
-        "{config: ConnConfig (id 0 = new)}",
+        "{config: ConnConfig (id 0 = new), password?, savePassword? (default true)}",
         conn_save
     ),
     spec!("conn.delete", "Delete connection", "{conn}", conn_delete),
-    spec!("conn.connect", "Connect", "{conn}", conn_connect),
+    spec!(
+        "conn.connect",
+        "Connect",
+        "{conn, password?, savePassword? (default false)}",
+        conn_connect
+    ),
+    spec!(
+        "conn.setPassword",
+        "Set password",
+        "{conn, password, save? (default true)}",
+        conn_set_password
+    ),
+    spec!(
+        "conn.forgetPassword",
+        "Forget saved password",
+        "{conn}",
+        conn_forget_password
+    ),
+    spec!(
+        "conn.test",
+        "Test connection settings",
+        "{config: ConnConfig, password?}",
+        conn_test
+    ),
+    spec!("vault.status", "Password vault status", "{}", vault_status),
+    spec!("vault.create", "Create password vault", "{master}", vault_create),
+    spec!("vault.unlock", "Unlock password vault", "{master}", vault_unlock),
+    spec!("vault.lock", "Lock password vault", "{}", vault_lock),
+    spec!("settings.get", "Show settings", "{}", settings_get),
+    spec!(
+        "settings.set",
+        "Change settings",
+        "{passwordStore?: \"keychain\"|\"vault\"}",
+        settings_set
+    ),
     spec!("conn.disconnect", "Disconnect", "{conn}", conn_disconnect),
     spec!("schema.databases", "List databases", "{conn}", schema_databases),
     spec!("schema.schemas", "List schemas", "{conn, db}", schema_schemas),

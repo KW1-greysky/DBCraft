@@ -197,6 +197,23 @@ impl App {
                     self.notify(trf("{name}: {error}", &[("name", &name), ("error", &msg)]));
                 }
                 Event::Connected(_) | Event::Disconnected(_) => {}
+                Event::Notice(msg) => self.notify(msg),
+                // Ask for the password, unless another dialog is open (then the next try asks).
+                Event::NeedPassword(id) if self.dialog.is_none() => {
+                    self.dialog = Some(Dialog::Password {
+                        conn: id,
+                        password: String::new(),
+                        save: true,
+                    });
+                }
+                Event::VaultLocked(id) if self.dialog.is_none() => {
+                    self.dialog = Some(Dialog::VaultUnlock {
+                        conn: Some(id),
+                        master: String::new(),
+                        error: None,
+                    });
+                }
+                Event::NeedPassword(_) | Event::VaultLocked(_) => {}
                 Event::RequestDone(req) => self.request_done(req),
             }
         }
@@ -589,6 +606,30 @@ impl App {
                 self.show_bottom(BottomTab::Jobs);
             }
             "log" => self.show_bottom(BottomTab::Log),
+            "password" => {
+                self.dialog = Some(Dialog::Password {
+                    conn: 4,
+                    password: String::new(),
+                    save: true,
+                });
+            }
+            "settings" => {
+                self.run("app.settings");
+                if let Some(Dialog::Settings(f)) = self.dialog.as_mut() {
+                    f.store = dbcraft_engine::store::PasswordStore::Vault;
+                }
+            }
+            "tls" => {
+                let mut f = ConnForm::new(dbcraft_core::DbKind::MariaDb);
+                f.name = "Kunde Server".into();
+                f.host = "db.kunde.example".into();
+                f.user = "app".into();
+                f.section = ConnSection::Tls;
+                f.tls = dbcraft_core::TlsMode::Required;
+                let tls = trf("{tls}, certificate not checked", &[("tls", "TLS 1.3")]);
+                f.test_result = Some(Ok(format!("MariaDB 11.8.6 · {tls}")));
+                self.dialog = Some(Dialog::Connection(Box::new(f)));
+            }
             _ => {}
         }
         // Connection states settle in the background; nothing should be left running.

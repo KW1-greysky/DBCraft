@@ -11,6 +11,10 @@
 //! connection). Findings of the M1 spike are in docs/KONZEPT.md.
 
 pub mod memory;
+pub mod mysql;
+
+#[cfg(test)]
+mod mysql_tests;
 
 use std::fmt;
 use std::sync::Arc;
@@ -108,12 +112,20 @@ pub trait Connection: Send {
 
 /// Open a connection. `secret` is the password (never logged, never stored here).
 pub fn connect(cfg: &ConnConfig, secret: Option<&str>) -> Result<Box<dyn Connection>> {
-    let _ = secret;
-    match &cfg.demo {
-        Some(set) => memory::MemoryDb::open(set, cfg.kind).map(|c| Box::new(c) as Box<dyn Connection>),
-        None => Err(DriverError::new(
-            ErrorKind::Unsupported,
-            "Real database drivers are not built in yet (MySQL/MariaDB in M2, SQL Server in M5).",
-        )),
+    if let Some(set) = &cfg.demo {
+        return memory::MemoryDb::open(set, cfg.kind).map(|c| Box::new(c) as Box<dyn Connection>);
     }
+    if cfg.ssh.is_some() {
+        return Err(DriverError::new(
+            ErrorKind::Unsupported,
+            "SSH tunnels are not built in yet (planned for M6).",
+        ));
+    }
+    if mysql::handles(cfg.kind) {
+        return mysql::MySqlConn::connect(cfg, secret).map(|c| Box::new(c) as Box<dyn Connection>);
+    }
+    Err(DriverError::new(
+        ErrorKind::Unsupported,
+        "The SQL Server driver is not built in yet (planned for M5).",
+    ))
 }

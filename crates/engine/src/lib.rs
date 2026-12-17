@@ -6,6 +6,9 @@
 
 pub mod cmd;
 pub mod demo;
+mod passwords;
+pub mod store;
+pub mod vault;
 mod worker;
 
 #[cfg(test)]
@@ -18,6 +21,7 @@ use std::time::{Duration, Instant};
 use dbcraft_core::{ConnConfig, ConnId, ObjectList, ObjectPath, Outcome, ServerInfo, TableInfo};
 use dbcraft_driver::CancelToken;
 use jiff::Timestamp;
+use zeroize::Zeroizing;
 
 pub use cmd::{COMMANDS, CommandInfo, CommandSpec, find};
 pub use worker::StmtResult;
@@ -59,6 +63,8 @@ pub enum ReqKind {
         db: String,
         purpose: Purpose,
     },
+    /// "Test connection" with settings that are not saved yet.
+    Test,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +82,7 @@ pub enum Reply {
     Table(TableInfo),
     Ddl(String),
     Statements(Vec<StmtResult>),
+    Tested(ServerInfo),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,6 +107,12 @@ pub enum Event {
     ConnectFailed(ConnId, String),
     Disconnected(ConnId),
     RequestDone(u64),
+    /// No saved password: ask the user, then `conn.connect` with `password`.
+    NeedPassword(ConnId),
+    /// The password is in the vault, which is locked: ask for the master password.
+    VaultLocked(ConnId),
+    /// Something the user should know (e.g. the keychain is missing).
+    Notice(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +173,16 @@ pub struct Session {
     pub history: Vec<HistoryEntry>,
     /// Open transaction per connection (manual commit mode).
     pub open_tx: HashMap<ConnId, bool>,
+    /// Where connections and settings are saved; `None` = nothing is written (demo, tests).
+    pub store: Option<store::Store>,
+    /// `connections.json` could not be read: shown to the user, and nothing is saved over it.
+    pub load_error: Option<String>,
+    pub settings: store::Settings,
+    pub vault: Option<vault::Vault>,
+    /// Passwords typed in this session (also when they are not saved).
+    session_passwords: HashMap<ConnId, Zeroizing<String>>,
+    /// Running "test connection" workers by request.
+    testers: HashMap<u64, Worker>,
     next_req: u64,
 }
 
@@ -182,8 +205,49 @@ impl Session {
             log: Vec::new(),
             history: Vec::new(),
             open_tx: HashMap::new(),
+            store: None,
+            load_error: None,
+            settings: store::Settings::default(),
+            vault: None,
+            session_passwords: HashMap::new(),
+            testers: HashMap::new(),
             next_req: 1,
         }
+    }
+
+    /// The user's session: saved connections, settings and vault from the config folder.
+    pub fn load() -> Self {
+        let mut s = Self::new();
+        let Some(dir) = store::config_dir() else {
+            s.load_error = Some(dbcraft_i18n::tr("No config folder found (HOME/APPDATA is not set)").into());
+            return s;
+        };
+        Self::load_from(store::Store::new(dir))
+    }
+
+    /// A session on a given config folder (tests, portable use).
+    pub fn load_from(st: store::Store) -> Self {
+        let mut s = Self::new();
+        match st.load_connections() {
+            Ok(c) => s.conns = c,
+            Err(e) => s.load_error = Some(e),
+        }
+        s.settings = st.load_settings();
+        s.vault = vault::Vault::load(&st.vault_path()).ok();
+        s.store = Some(st);
+        s
+    }
+
+    /// Write the connections (no-op without a store; refused when the file was damaged).
+    pub(crate) fn persist(&mut self) -> Result<()> {
+        let Some(st) = &self.store else { return Ok(()) };
+        if let Some(e) = &self.load_error {
+            return err(dbcraft_i18n::trf(
+                "Not saved: the connection file could not be read ({error}). Fix or move it first.",
+                &[("error", e)],
+            ));
+        }
+        st.save_connections(&self.conns).map_err(|e| EngineError(e.to_string()))
     }
 
     pub fn conn(&self, id: ConnId) -> Option<&ConnConfig> {
@@ -241,10 +305,56 @@ impl Session {
             LogKind::Info,
             format!("Connecting to {}:{} as {}", cfg.host, cfg.port, cfg.user),
         );
+        // Demo connections need no password; others take the one typed in this session or
+        // the saved one, else the user is asked.
+        let secret = if cfg.demo.is_some() {
+            None
+        } else if let Some(p) = self.session_passwords.get(&id) {
+            Some(p.to_string())
+        } else {
+            match self.saved_password(&passwords::account(&cfg)) {
+                Ok(Some(p)) => Some(p),
+                Ok(None) => {
+                    self.events.push(Event::NeedPassword(id));
+                    return Ok(());
+                }
+                Err(()) => {
+                    self.events.push(Event::VaultLocked(id));
+                    return Ok(());
+                }
+            }
+        };
         self.state.insert(id, ConnState::Connecting);
-        // Passwords come from the keychain or vault in M2.
-        self.workers.insert(id, Worker::start(cfg, None));
+        self.workers.insert(id, Worker::start(cfg, secret));
         Ok(())
+    }
+
+    /// Remember a password for this session (used by the next connect).
+    pub(crate) fn remember_password(&mut self, id: ConnId, password: &str) {
+        self.session_passwords.insert(id, Zeroizing::new(password.to_string()));
+    }
+
+    pub(crate) fn session_password_forget(&mut self, id: ConnId) {
+        self.session_passwords.remove(&id);
+    }
+
+    /// Start a test connection with unsaved settings; the answer is a request result.
+    pub(crate) fn test_connection(&mut self, cfg: ConnConfig, secret: Option<String>) -> u64 {
+        let id = self.next_req;
+        self.next_req += 1;
+        self.testers.insert(id, Worker::start(cfg, secret));
+        self.requests.insert(
+            id,
+            Request {
+                id,
+                conn: 0,
+                kind: ReqKind::Test,
+                state: ReqState::Pending,
+                started: Instant::now(),
+                cancel: None,
+            },
+        );
+        id
     }
 
     pub(crate) fn close(&mut self, id: ConnId) {
@@ -322,6 +432,27 @@ impl Session {
 
     /// Collect answers from the workers. Returns whether anything is still running.
     pub fn tick(&mut self) -> bool {
+        let tests: Vec<u64> = self.testers.keys().copied().collect();
+        for req in tests {
+            let Some(w) = self.testers.get(&req) else { continue };
+            let (answers, alive) = w.drain();
+            let mut result = None;
+            for (_, a) in answers {
+                match a {
+                    Answer::Connected(info) => result = Some(ReqState::Done(Reply::Tested(info))),
+                    Answer::ConnectFailed(e) => result = Some(ReqState::Failed(e.message)),
+                    _ => {}
+                }
+            }
+            if result.is_none() && !alive {
+                result = Some(ReqState::Failed(dbcraft_i18n::tr("Connection lost").into()));
+            }
+            if let Some(r) = result {
+                // Dropping the worker closes the test connection.
+                self.testers.remove(&req);
+                self.finish(req, r);
+            }
+        }
         let ids: Vec<ConnId> = self.workers.keys().copied().collect();
         for id in ids {
             let Some(w) = self.workers.get(&id) else { continue };
@@ -346,7 +477,7 @@ impl Session {
                 }
             }
         }
-        self.pending() > 0 || self.state.values().any(|s| *s == ConnState::Connecting)
+        self.pending() > 0 || self.state.values().any(|s| *s == ConnState::Connecting) || !self.testers.is_empty()
     }
 
     fn answer(&mut self, conn: ConnId, req: u64, a: Answer) {

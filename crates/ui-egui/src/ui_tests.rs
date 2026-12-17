@@ -9,7 +9,7 @@ use dbcraft_i18n::Lang;
 
 const SCENES: &[&str] = &[
     "empty", "main", "edits", "filter", "readonly", "live", "query", "complete", "mssql", "explain", "design", "ddl",
-    "connect", "ssh", "agents", "drop", "export", "palette", "jobs", "history", "log",
+    "connect", "ssh", "agents", "drop", "export", "palette", "jobs", "history", "log", "password", "settings", "tls",
 ];
 
 fn harness(scene: &str) -> Harness<'static, App> {

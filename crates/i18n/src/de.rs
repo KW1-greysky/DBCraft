@@ -235,7 +235,6 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Port", "Port"),
     ("User", "Benutzer"),
     ("Password", "Passwort"),
-    ("Save in keychain", "Im Schlüsselbund speichern"),
     ("Database", "Datenbank"),
     ("optional", "optional"),
     ("Folder", "Ordner"),
@@ -251,19 +250,6 @@ pub const TABLE: &[(&str, &str)] = &[
     ),
     ("Encryption", "Verschlüsselung"),
     ("Off (only for local servers)", "Aus (nur für lokale Server)"),
-    (
-        "Preferred: use TLS when the server offers it",
-        "Bevorzugt: TLS, wenn der Server es anbietet",
-    ),
-    ("Required: connect only with TLS", "Erforderlich: nur mit TLS verbinden"),
-    (
-        "Required and verify the certificate (recommended)",
-        "Erforderlich und Zertifikat prüfen (empfohlen)",
-    ),
-    (
-        "Unknown or self-signed certificates are shown with their fingerprint on first contact and pinned, like host keys.",
-        "Unbekannte oder selbst signierte Zertifikate werden beim ersten Kontakt mit Fingerabdruck gezeigt und dann gemerkt, wie Host-Keys.",
-    ),
     (
         "Passwords and data travel unencrypted.",
         "Passwörter und Daten gehen unverschlüsselt übers Netz.",
@@ -470,14 +456,6 @@ pub const TABLE: &[(&str, &str)] = &[
     ),
     ("Not dropped: {error}", "Nicht gelöscht: {error}"),
     (
-        "Connection {name} saved (kept until the app closes; saving to disk comes in M2)",
-        "Verbindung {name} gespeichert (bis zum Beenden; Speichern auf der Platte kommt in M2)",
-    ),
-    (
-        "Testing a connection comes with the real drivers (M2).",
-        "Verbindungstest kommt mit den echten Treibern (M2).",
-    ),
-    (
         "Not built in yet (planned for M7)",
         "Noch nicht eingebaut (geplant für M7)",
     ),
@@ -492,10 +470,6 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Nothing logged yet.", "Noch nichts protokolliert."),
     ("No connections yet", "Noch keine Verbindungen"),
     (
-        "Real databases come with M2. Start with --demo to try the demo connections.",
-        "Echte Datenbanken kommen mit M2. Mit --demo lassen sich die Demo-Verbindungen ausprobieren.",
-    ),
-    (
         "~/Exports/orders.csv (simulated until M7)",
         "~/Exports/orders.csv (bis M7 simuliert)",
     ),
@@ -503,4 +477,147 @@ pub const TABLE: &[(&str, &str)] = &[
         "~/Backups/shop-2026-12-15.sql (simulated until M7)",
         "~/Backups/shop-2026-12-15.sql (bis M7 simuliert)",
     ),
+    // M2: saved connections, passwords, vault, TLS
+    ("Settings…", "Einstellungen …"),
+    ("Settings", "Einstellungen"),
+    ("Settings saved", "Einstellungen gespeichert"),
+    ("Show settings", "Einstellungen anzeigen"),
+    ("Change settings", "Einstellungen ändern"),
+    ("Passwords", "Passwörter"),
+    ("System keychain (recommended)", "Schlüsselbund des Systems (empfohlen)"),
+    (
+        "DBCraft vault with a master password",
+        "DBCraft-Tresor mit Master-Passwort",
+    ),
+    (
+        "Create the vault: choose a master password (at least 8 characters).",
+        "Tresor anlegen: ein Master-Passwort wählen (mindestens 8 Zeichen).",
+    ),
+    ("Master password", "Master-Passwort"),
+    ("Repeat", "Wiederholen"),
+    (
+        "The two master passwords differ",
+        "Die beiden Master-Passwörter sind verschieden",
+    ),
+    ("The vault is unlocked.", "Der Tresor ist entsperrt."),
+    (
+        "The vault is locked; it asks when a password is needed.",
+        "Der Tresor ist gesperrt; er fragt, wenn ein Passwort gebraucht wird.",
+    ),
+    (
+        "Saved passwords are not moved when you switch; DBCraft asks again where one is missing.",
+        "Beim Wechsel werden gespeicherte Passwörter nicht umgezogen; DBCraft fragt neu, wo eines fehlt.",
+    ),
+    (
+        "Demo: settings are not saved.",
+        "Demo: Einstellungen werden nicht gespeichert.",
+    ),
+    (
+        "Nothing is saved in this session (demo)",
+        "In dieser Sitzung wird nichts gespeichert (Demo)",
+    ),
+    ("Password vault status", "Status des Passwort-Tresors"),
+    ("Create password vault", "Passwort-Tresor anlegen"),
+    ("Unlock password vault", "Passwort-Tresor entsperren"),
+    ("Lock password vault", "Passwort-Tresor sperren"),
+    ("Unlock the password vault", "Passwort-Tresor entsperren"),
+    (
+        "The saved password is in the DBCraft vault. Enter the master password.",
+        "Das gespeicherte Passwort liegt im DBCraft-Tresor. Bitte das Master-Passwort eingeben.",
+    ),
+    ("Unlock", "Entsperren"),
+    (
+        "A password vault already exists",
+        "Es gibt bereits einen Passwort-Tresor",
+    ),
+    ("There is no password vault yet", "Es gibt noch keinen Passwort-Tresor"),
+    ("The password vault is locked", "Der Passwort-Tresor ist gesperrt"),
+    ("Wrong master password", "Falsches Master-Passwort"),
+    (
+        "The master password must have at least 8 characters",
+        "Das Master-Passwort muss mindestens 8 Zeichen haben",
+    ),
+    (
+        "The password vault is damaged: {detail}",
+        "Der Passwort-Tresor ist beschädigt: {detail}",
+    ),
+    (
+        "The password vault is locked; unlock it to save the password. Kept for this session only.",
+        "Der Passwort-Tresor ist gesperrt; zum Speichern bitte entsperren. Das Passwort gilt nur für diese Sitzung.",
+    ),
+    (
+        "Create the password vault in the settings first; the password is kept for this session only.",
+        "Bitte zuerst in den Einstellungen den Passwort-Tresor anlegen; das Passwort gilt nur für diese Sitzung.",
+    ),
+    (
+        "Keychain not available ({detail}); the password is kept for this session only.",
+        "Kein Schlüsselbund verfügbar ({detail}); das Passwort gilt nur für diese Sitzung.",
+    ),
+    (
+        "Password saved in the DBCraft vault",
+        "Passwort im DBCraft-Tresor gespeichert",
+    ),
+    (
+        "Password saved in the system keychain",
+        "Passwort im Schlüsselbund gespeichert",
+    ),
+    ("Password for {name}", "Passwort für {name}"),
+    ("Save in the system keychain", "Im Schlüsselbund speichern"),
+    ("Save in the DBCraft vault", "Im DBCraft-Tresor speichern"),
+    ("Save password", "Passwort speichern"),
+    ("unchanged", "unverändert"),
+    ("Set password", "Passwort setzen"),
+    ("Forget saved password", "Gespeichertes Passwort vergessen"),
+    ("Test connection settings", "Verbindungseinstellungen testen"),
+    ("Testing …", "Teste …"),
+    ("Connected: {server}", "Verbunden: {server}"),
+    ("Connection {name} saved", "Verbindung {name} gespeichert"),
+    (
+        "Connection {name} kept for this session (demo: nothing is saved)",
+        "Verbindung {name} für diese Sitzung übernommen (Demo: es wird nichts gespeichert)",
+    ),
+    (
+        "Saved connections could not be read: {error}",
+        "Gespeicherte Verbindungen ließen sich nicht lesen: {error}",
+    ),
+    (
+        "Not saved: the connection file could not be read ({error}). Fix or move it first.",
+        "Nicht gespeichert: Die Verbindungsdatei ließ sich nicht lesen ({error}). Bitte zuerst reparieren oder wegschieben.",
+    ),
+    (
+        "No config folder found (HOME/APPDATA is not set)",
+        "Kein Konfigurationsordner gefunden (HOME/APPDATA fehlt)",
+    ),
+    (
+        "Add a MySQL or MariaDB connection with Ctrl+N, or start with --demo to try the demo connections.",
+        "Mit Strg+N eine MySQL- oder MariaDB-Verbindung anlegen, oder mit --demo die Demo-Verbindungen ausprobieren.",
+    ),
+    (
+        "Verify: certificate of a public authority or own CA (recommended)",
+        "Prüfen: Zertifikat einer öffentlichen Stelle oder eigenen CA (empfohlen)",
+    ),
+    (
+        "Required: encrypted, certificate not checked",
+        "Erforderlich: verschlüsselt, Zertifikat ungeprüft",
+    ),
+    (
+        "Preferred: encrypted if the server can, not checked",
+        "Bevorzugt: verschlüsselt, wenn der Server es kann, ungeprüft",
+    ),
+    ("CA file", "CA-Datei"),
+    (
+        "optional, PEM; empty = public authorities",
+        "optional, PEM; leer = öffentliche Stellen",
+    ),
+    (
+        "Encrypted, but the server is not checked: not protected against interception. Self-signed certificates (e.g. MariaDB's own) can only be used this way until pinning comes.",
+        "Verschlüsselt, aber der Server wird nicht geprüft: nicht gegen Abhören geschützt. Selbst signierte Zertifikate (z. B. das von MariaDB) gehen bis zum Anpinnen nur so.",
+    ),
+    (
+        "The host name must match the certificate. For an own authority give its CA file.",
+        "Der Hostname muss zum Zertifikat passen. Für eine eigene CA deren CA-Datei angeben.",
+    ),
+    ("{tls}, certificate checked", "{tls}, Zertifikat geprüft"),
+    ("{tls}, certificate not checked", "{tls}, Zertifikat ungeprüft"),
+    ("{tls}, not checked", "{tls}, ungeprüft"),
 ];

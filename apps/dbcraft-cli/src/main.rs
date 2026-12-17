@@ -23,8 +23,11 @@ const USAGE: &str = "dbcraft-cli [--demo] <command>
   conns                             list connections
   tables CONN [--db DB] [--schema S]
   query CONN SQL [--db DB] [--format table|csv|json] [--max-rows N]
-CONN is a connection id or name. --demo uses the built-in demo connections
-(saved connections come in M2).";
+CONN is a connection id or name. Without --demo the saved connections are used;
+--demo uses the built-in demo connections.
+Passwords come from the keychain or vault. For scripts: DBCRAFT_PASSWORD (connection
+password) and DBCRAFT_VAULT_PASSWORD (master password) in the environment, never as
+arguments (they would show up in the process list).";
 
 const WAIT: Duration = Duration::from_secs(300);
 
@@ -44,8 +47,19 @@ fn main() -> ExitCode {
     let mut s = if demo {
         dbcraft_engine::demo::session()
     } else {
-        Session::new()
+        Session::load()
     };
+    if let Some(e) = &s.load_error {
+        eprintln!("Saved connections could not be read: {e}");
+    }
+    // Scripts may unlock the vault up front (needed e.g. to save a password into it).
+    if let Ok(master) = std::env::var("DBCRAFT_VAULT_PASSWORD")
+        && s.vault.as_ref().is_some_and(|v| v.exists())
+        && let Err(e) = s.execute("vault.unlock", &json!({ "master": master }))
+    {
+        eprintln!("{}", e.0);
+        return ExitCode::from(1);
+    }
     match run(&mut s, args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Fail(msg, code)) => {
@@ -74,7 +88,16 @@ fn take_opt(args: &mut Vec<String>, name: &str) -> Result<Option<String>, Fail> 
 }
 
 fn exec(s: &mut Session, id: &str, p: &Json) -> Result<Json, Fail> {
-    s.execute(id, p).map_err(|e| Fail(e.0, 1))
+    let r = s.execute(id, p).map_err(|e| Fail(e.0, 1));
+    // Notices (e.g. "keychain not available") go to stderr instead of being lost.
+    s.events.retain(|e| match e {
+        dbcraft_engine::Event::Notice(msg) => {
+            eprintln!("{msg}");
+            false
+        }
+        _ => true,
+    });
+    r
 }
 
 /// Run a command; if it started a request, wait for it.
@@ -93,7 +116,7 @@ fn exec_wait(s: &mut Session, id: &str, p: &Json) -> Result<(Json, Option<Reply>
 fn find_conn(s: &Session, arg: &str) -> Result<u32, Fail> {
     if s.conns.is_empty() {
         return Err(Fail(
-            "No connections. Saving connections comes in M2; use --demo for the demo connections.".into(),
+            "No connections. Add one in the app, or use --demo for the demo connections.".into(),
             1,
         ));
     }
@@ -103,6 +126,40 @@ fn find_conn(s: &Session, arg: &str) -> Result<u32, Fail> {
         .filter(|id| s.conn(*id).is_some())
         .or_else(|| s.conns.iter().find(|c| c.name.eq_ignore_ascii_case(arg)).map(|c| c.id));
     found.ok_or_else(|| Fail(format!("Unknown connection: {arg}"), 1))
+}
+
+/// Open the connection; answer password questions from the environment.
+fn connect(s: &mut Session, conn: u32) -> Result<(), Fail> {
+    let name = s.conn(conn).map(|c| c.name.clone()).unwrap_or_default();
+    s.events.clear();
+    exec(s, "conn.connect", &json!({ "conn": conn }))?;
+    for _ in 0..2 {
+        let events = std::mem::take(&mut s.events);
+        if events.contains(&dbcraft_engine::Event::VaultLocked(conn)) {
+            let master = std::env::var("DBCRAFT_VAULT_PASSWORD").map_err(|_| {
+                Fail(
+                    format!("{name}: the password vault is locked; set DBCRAFT_VAULT_PASSWORD"),
+                    1,
+                )
+            })?;
+            exec(s, "vault.unlock", &json!({ "master": master }))?;
+            exec(s, "conn.connect", &json!({ "conn": conn }))?;
+        } else if events.contains(&dbcraft_engine::Event::NeedPassword(conn)) {
+            let pw = std::env::var("DBCRAFT_PASSWORD").map_err(|_| {
+                Fail(
+                    format!("{name}: no saved password; save it in the app or set DBCRAFT_PASSWORD"),
+                    1,
+                )
+            })?;
+            exec(s, "conn.connect", &json!({ "conn": conn, "password": pw }))?;
+        }
+    }
+    s.settle(WAIT);
+    match s.conn_state(conn) {
+        dbcraft_engine::ConnState::Open(_) => Ok(()),
+        dbcraft_engine::ConnState::Failed(e) => Err(Fail(format!("{name}: {e}"), 1)),
+        _ => Err(Fail(format!("{name}: not connected"), 1)),
+    }
 }
 
 fn demo_note(s: &Session, conn: u32) {
@@ -157,7 +214,7 @@ fn run(s: &mut Session, mut args: Vec<String>) -> Result<(), Fail> {
                 );
             }
             if s.conns.is_empty() {
-                eprintln!("No connections. Saving connections comes in M2; use --demo for the demo connections.");
+                eprintln!("No connections. Add one in the app, or use --demo for the demo connections.");
             }
             Ok(())
         }
@@ -165,6 +222,7 @@ fn run(s: &mut Session, mut args: Vec<String>) -> Result<(), Fail> {
             let db = take_opt(&mut args, "--db")?;
             let schema = take_opt(&mut args, "--schema")?;
             let conn = find_conn(s, args.first().ok_or_else(|| usage("tables needs a connection"))?)?;
+            connect(s, conn)?;
             let db = db
                 .or_else(|| s.conn(conn).map(|c| c.database.clone()))
                 .unwrap_or_default();
@@ -195,6 +253,7 @@ fn run(s: &mut Session, mut args: Vec<String>) -> Result<(), Fail> {
                 return Err(usage("query needs a connection and SQL"));
             }
             let conn = find_conn(s, &args[0])?;
+            connect(s, conn)?;
             let mut p = json!({"conn": conn, "sql": args[1]});
             if let Some(db) = db {
                 p["db"] = json!(db);

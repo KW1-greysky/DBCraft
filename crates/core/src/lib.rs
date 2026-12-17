@@ -59,13 +59,16 @@ pub enum AgentAccess {
     ReadWrite,
 }
 
+/// TLS like the mysql client's `--ssl-mode` (KONZEPT 9.8).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TlsMode {
     Off,
+    /// TLS if the server offers it, certificate not checked.
     Preferred,
+    /// TLS or no connection; certificate not checked (not safe against interception).
     Required,
-    /// Required, and the certificate must be valid or pinned.
+    /// TLS, certificate signed by a public authority or the configured CA file, host name checked.
     #[default]
     Verify,
 }
@@ -111,6 +114,9 @@ pub struct ConnConfig {
     pub mark: Mark,
     #[serde(default)]
     pub tls: TlsMode,
+    /// CA certificate (PEM) for [`TlsMode::Verify`] with an own authority; empty = public CAs.
+    #[serde(default)]
+    pub ca_file: String,
     #[serde(default)]
     pub ssh: Option<SshConfig>,
     #[serde(default)]
@@ -140,6 +146,7 @@ impl ConnConfig {
             production: false,
             mark: Mark::None,
             tls: TlsMode::Verify,
+            ca_file: String::new(),
             ssh: None,
             agent: AgentAccess::None,
             agent_login: String::new(),
@@ -439,6 +446,10 @@ pub struct ServerInfo {
     pub version: String,
     /// e.g. `TLS 1.3`; `None` = unencrypted.
     pub tls: Option<String>,
+    /// The certificate was checked (public CA or CA file). Encrypted but unchecked is
+    /// shown as a warning.
+    #[serde(default)]
+    pub tls_verified: bool,
     /// Served by the in-memory demo driver: nothing reaches a real database.
     #[serde(default)]
     pub demo: bool,

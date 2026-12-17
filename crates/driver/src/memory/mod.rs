@@ -31,6 +31,7 @@ impl MemoryDb {
             .ok_or_else(|| DriverError::new(ErrorKind::Connect, format!("Unknown demo data set '{set}'")))?;
         let info = ServerInfo {
             version: data.version.clone(),
+            tls_verified: data.tls.is_some(),
             tls: data.tls.clone(),
             demo: true,
         };

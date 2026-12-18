@@ -41,6 +41,8 @@ const SCENES: &[&str] = &[
     "newtable",
     "newdb",
     "rename",
+    "value",
+    "blob",
 ];
 
 fn harness(scene: &str) -> Harness<'static, App> {
@@ -505,6 +507,118 @@ fn removing_a_middle_column_drops_only_that_column() {
         "{:?}",
         h.state().notice
     );
+}
+
+/// Closing a tab, sorting and quitting with pending changes ask first; Cancel keeps them,
+/// "Discard changes" goes on without them.
+#[test]
+fn unsaved_changes_are_never_lost_silently() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness("edits");
+    steps(&mut h, 2);
+    h.state_mut().dialog = None;
+    let tab = h.state().active;
+    let pending = data_tab(&h).map_or(0, |d| d.pending());
+    assert!(pending > 0);
+
+    // Sorting loads other rows.
+    h.state_mut().guarded(crate::app::AfterUnsaved::Sort {
+        tab,
+        sort: Some((2, true)),
+    });
+    steps(&mut h, 2);
+    assert!(matches!(h.state().dialog, Some(Dialog::Unsaved { .. })));
+    h.get_by_label("Cancel").click();
+    steps(&mut h, 2);
+    assert!(h.state().dialog.is_none());
+    assert!(data_tab(&h).is_some_and(|d| d.pending() == pending && d.sort.is_none()));
+
+    // Quitting.
+    h.state_mut().run("app.quit");
+    steps(&mut h, 2);
+    assert!(matches!(h.state().dialog, Some(Dialog::Unsaved { .. })));
+    assert!(!h.state().quit_requested);
+    h.get_by_label("Cancel").click();
+    steps(&mut h, 2);
+
+    // Closing the tab: discard, and the tab goes.
+    let tabs = h.state().tabs.len();
+    h.state_mut().close_tab(tab);
+    steps(&mut h, 2);
+    assert!(matches!(h.state().dialog, Some(Dialog::Unsaved { .. })));
+    assert_eq!(h.state().tabs.len(), tabs, "nothing closed before the answer");
+    h.get_by_label("Discard changes").click();
+    steps(&mut h, 2);
+    assert!(h.state().dialog.is_none());
+    assert_eq!(h.state().tabs.len(), tabs - 1);
+}
+
+/// Binary data opens in a read-only view (it showed as "[BLOB n B]" text that would have been
+/// written back); text opens in the editor and lands in the pending changes.
+#[test]
+fn the_value_editor_protects_binary_data_and_edits_text() {
+    let mut h = harness("empty");
+    h.state_mut().connect(2);
+    settle(&mut h);
+    h.state_mut()
+        .open_data(crate::app::ObjRef::new(2, "shop", "", "products"));
+    settle(&mut h);
+    steps(&mut h, 2);
+    let blob_row = data_tab(&h).and_then(|d| d.rows.as_ref()).and_then(|rs| {
+        rs.rows
+            .iter()
+            .position(|r| matches!(r.get(6), Some(dbcraft_core::Value::Bytes { .. })))
+    });
+    assert!(blob_row.is_some(), "the demo products have images");
+    let row = blob_row.unwrap_or(0);
+    // Enter on the BLOB cell opens the view, never the in-place editor.
+    if let Some(Tab::Data(d)) = h.state_mut().tabs.last_mut() {
+        d.cursor = Some((row, 6));
+    }
+    steps(&mut h, 1);
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    assert!(data_tab(&h).is_some_and(|d| d.editing.is_none()));
+    let state = (
+        h.state().dialog.is_some(),
+        data_tab(&h).map(|d| d.cursor),
+        h.state().tabs.len(),
+        h.state().active,
+    );
+    assert!(
+        matches!(&h.state().dialog, Some(Dialog::Value(v)) if v.blob.is_some() && !v.editable),
+        "binary data is only shown: {state:?}"
+    );
+    h.state_mut().dialog = None;
+
+    // Text (name, column 2) in the editor: Apply puts it into the pending changes.
+    let active = h.state().active;
+    h.state_mut().open_value(active, 0, 2);
+    if let Some(Dialog::Value(v)) = h.state_mut().dialog.as_mut() {
+        assert!(v.editable && v.blob.is_none());
+        v.text = "Zweizeilig\nBeschreibung".into();
+    }
+    // The dialog fades in; clicks count once it is there.
+    steps(&mut h, 3);
+    use egui_kittest::kittest::Queryable;
+    h.get_by_label("Apply").click();
+    steps(&mut h, 2);
+    let state = (
+        matches!(&h.state().dialog, Some(Dialog::Value(_))),
+        data_tab(&h).map(|d| d.edits.clone()),
+        h.state().notice.clone(),
+    );
+    assert!(h.state().dialog.is_none(), "{state:?}");
+    assert!(data_tab(&h).is_some_and(|d| d.edits.get(&(0, 2)) == Some(&Some("Zweizeilig\nBeschreibung".to_string()))));
+    // A value with several lines is not edited in place: Enter opens the editor again.
+    if let Some(Tab::Data(d)) = h.state_mut().tabs.last_mut() {
+        d.cursor = Some((0, 2));
+    }
+    steps(&mut h, 1);
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    assert!(data_tab(&h).is_some_and(|d| d.editing.is_none()));
+    assert!(matches!(&h.state().dialog, Some(Dialog::Value(v)) if v.text.contains('\n')));
 }
 
 /// Pending grid changes are kept by column position: no structure change under them.

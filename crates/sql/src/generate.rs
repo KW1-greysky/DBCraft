@@ -150,6 +150,18 @@ pub fn delete(path: &ObjectPath, d: Dialect, keys: &[(&str, &Value)]) -> Stmt {
     b.done()
 }
 
+/// One cell, found by the row's key (the grid loads long values in full this way).
+pub fn select_cell(path: &ObjectPath, d: Dialect, column: &str, keys: &[(&str, &Value)]) -> Stmt {
+    let mut b = Builder::new(d);
+    b.text(&format!(
+        "SELECT {} FROM {}",
+        quote_ident(column, d),
+        table_name(path, d)
+    ));
+    b.key_filter(keys);
+    b.done()
+}
+
 /// One page of a table for the data grid. `filter` is the user's WHERE text (sent as written;
 /// it is the user's own query on their own connection). Without an order, the key orders.
 pub fn select_page(

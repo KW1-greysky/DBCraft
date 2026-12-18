@@ -358,7 +358,38 @@ impl App {
             }
             return;
         }
-        if let Some(Follow::Structure(op)) = self.follow.remove(&req) {
+        let follow = self.follow.remove(&req);
+        if let Some(Follow::Cell) = follow {
+            // The full value for the open value editor.
+            if let Some(Dialog::Value(v)) = self.dialog.as_mut()
+                && v.req == Some(req)
+            {
+                v.req = None;
+                let first = match &state {
+                    ReqState::Done(Reply::Statements(list)) => match list.first().map(|s| &s.outcome) {
+                        Some(Ok(Outcome::Rows(rs))) => Ok(rs.rows.first().and_then(|r| r.first()).cloned()),
+                        Some(Err(e)) => Err(e.message.clone()),
+                        _ => Err(tr("Unexpected answer").to_string()),
+                    },
+                    ReqState::Failed(e) => Err(e.clone()),
+                    _ => Err(tr("Unexpected answer").to_string()),
+                };
+                match first {
+                    Ok(Some(dbcraft_core::Value::Bytes { len, head })) => {
+                        v.blob = Some((len, head));
+                        v.editable = false;
+                    }
+                    Ok(Some(val)) if !val.is_null() => v.text = val.display(),
+                    Ok(_) => v.text = String::new(),
+                    Err(e) => {
+                        v.error = Some(e);
+                        v.editable = false;
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(Follow::Structure(op)) = follow {
             let ok =
                 matches!(&state, ReqState::Done(Reply::Statements(list)) if list.iter().all(|s| s.outcome.is_ok()));
             let error = match &state {
@@ -805,6 +836,27 @@ impl App {
                     }
                 }
                 self.pump();
+            }
+            "value" | "blob" => {
+                self.open_data(ObjRef::new(2, "shop", "", "products"));
+                self.pump();
+                let row = match self.active_tab() {
+                    Some(Tab::Data(d)) if scene == "blob" => d.rows.as_ref().and_then(|rs| {
+                        rs.rows
+                            .iter()
+                            .position(|r| matches!(r.get(6), Some(dbcraft_core::Value::Bytes { .. })))
+                    }),
+                    _ => Some(0),
+                };
+                let col = if scene == "blob" { 6 } else { 2 };
+                if let Some(row) = row {
+                    self.open_value(self.active, row, col);
+                }
+                if let Some(Dialog::Value(v)) = self.dialog.as_mut()
+                    && scene == "value"
+                {
+                    v.text = "{\"de\": \"Wanderschuh\", \"en\": \"Hiking shoe\", \"sizes\": [38, 39, 40]}".into();
+                }
             }
             "newdb" => {
                 self.structure(StructOp::NewDb {

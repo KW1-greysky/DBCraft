@@ -78,6 +78,10 @@ impl App {
                 self.connection_dialog(ui, t, f)
             } else if matches!(d, Dialog::Structure { .. }) {
                 self.structure_dialog(ui, t, &mut d)
+            } else if matches!(d, Dialog::Unsaved { .. }) {
+                self.unsaved_dialog(ui, t, &d)
+            } else if let Dialog::Value(v) = &mut d {
+                self.value_dialog(ui, t, v)
             } else if matches!(d, Dialog::Export { .. }) {
                 self.export_dialog(ui, t, &mut d)
             } else if matches!(d, Dialog::About) {
@@ -978,6 +982,170 @@ impl App {
             }
             out = Outcome::Close;
         }
+        out
+    }
+
+    /// One cell in a large editor. Long values are loaded in full first; binary data is shown,
+    /// not edited. "Apply" puts the value into the tab's pending changes.
+    fn value_dialog(&mut self, ui: &mut Ui, t: &Tokens, v: &mut crate::app::ValueEdit) -> Outcome {
+        ui.set_width(W_WIDE);
+        header(
+            ui,
+            t,
+            Icon::Design,
+            t.accent,
+            &trf("Value of {column}", &[("column", &v.column)]),
+        );
+        ui.label(widgets::muted(t, RichText::new(&v.ty).monospace().text()).size(12.0));
+        ui.add_space(6.0);
+        if let Some(e) = &v.error {
+            ui.label(RichText::new(e).color(t.danger));
+            ui.add_space(6.0);
+        }
+        let mut out = Outcome::Keep;
+        if v.req.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(tr("Loading the full value …"));
+            });
+        } else if let Some((len, head)) = &v.blob {
+            ui.label(trf(
+                "Binary data, {n} bytes.",
+                &[("n", &crate::view::group_digits(*len))],
+            ));
+            ui.add_space(6.0);
+            let hex: String = head
+                .chunks(16)
+                .enumerate()
+                .map(|(i, chunk)| {
+                    let bytes: Vec<String> = chunk.iter().map(|b| format!("{b:02X}")).collect();
+                    format!("{:08X}  {}\n", i * 16, bytes.join(" "))
+                })
+                .collect();
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                ui.label(RichText::new(hex.trim_end()).monospace().size(12.0));
+            });
+            if (head.len() as u64) < *len {
+                ui.label(widgets::muted(t, tr("Only the beginning is shown.")).size(12.0));
+            }
+            ui.label(
+                widgets::muted(
+                    t,
+                    tr("Loading and saving binary content as files comes with import and export (M7)."),
+                )
+                .size(12.0),
+            );
+        } else {
+            let json = v.ty.to_ascii_lowercase().contains("json")
+                || matches!(v.text.trim_start().chars().next(), Some('{' | '['));
+            if json && v.editable {
+                ui.horizontal(|ui| {
+                    if widgets::secondary(ui, t, tr("Format JSON")).clicked() {
+                        match serde_json::from_str::<Json>(&v.text) {
+                            Ok(j) => {
+                                v.text = serde_json::to_string_pretty(&j).unwrap_or_else(|_| v.text.clone());
+                                v.error = None;
+                            }
+                            Err(e) => v.error = Some(trf("Not valid JSON: {error}", &[("error", &e.to_string())])),
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            // A fixed width: INFINITY inside a scroll area would widen the dialog without end.
+            let w = ui.available_width();
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                ui.add_enabled(
+                    v.editable,
+                    TextEdit::multiline(&mut v.text)
+                        .font(egui::FontId::monospace(12.5))
+                        .desired_width(w - 16.0)
+                        .desired_rows(14),
+                )
+                .accessible_name(trf("Value of {column}", &[("column", &v.column)]));
+            });
+            ui.label(
+                widgets::muted(
+                    t,
+                    trf(
+                        "{n} characters",
+                        &[("n", &crate::view::group_digits(v.text.chars().count() as u64))],
+                    ),
+                )
+                .size(11.5),
+            );
+        }
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_text = v.editable && v.blob.is_none() && v.req.is_none();
+                if can_text && widgets::primary(ui, t, tr("Apply")).clicked() {
+                    let value = Some(v.text.clone());
+                    self.set_cell(v.tab, v.row, v.col, value);
+                    out = Outcome::Close;
+                }
+                // NULL works for binary data too (that needs no content).
+                let null_ok = v.nullable && v.req.is_none() && (v.editable || v.blob.is_some());
+                if null_ok && widgets::secondary(ui, t, tr("Set to NULL")).clicked() {
+                    self.set_cell(v.tab, v.row, v.col, None);
+                    out = Outcome::Close;
+                }
+                if widgets::secondary(ui, t, tr("Close")).clicked() {
+                    out = Outcome::Close;
+                }
+            });
+        });
+        out
+    }
+
+    /// Changes not applied or saved would be lost: discard them, look at them, or cancel.
+    fn unsaved_dialog(&mut self, ui: &mut Ui, t: &Tokens, d: &Dialog) -> Outcome {
+        let Dialog::Unsaved { tabs, then } = d else {
+            return Outcome::Close;
+        };
+        ui.set_width(W_MEDIUM);
+        header(ui, t, Icon::Warning, t.warning, tr("Unsaved changes"));
+        let names: Vec<String> = tabs
+            .iter()
+            .filter_map(|i| self.tabs.get(*i))
+            .map(|tab| {
+                let n = match tab {
+                    Tab::Data(d) => trf("{n} changes", &[("n", &d.pending().to_string())]),
+                    _ => tr("design changed").to_string(),
+                };
+                format!("{} ({n})", tab.title())
+            })
+            .collect();
+        ui.label(trf(
+            "These tabs have changes that are not applied yet: {tabs}. They are lost if you go on.",
+            &[("tabs", &names.join(", "))],
+        ));
+        ui.add_space(14.0);
+        let mut out = Outcome::Keep;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::danger(ui, t, tr("Discard changes")).clicked() {
+                    let (tabs, then) = (tabs.clone(), *then);
+                    self.discard_and(&tabs, then);
+                    out = Outcome::Close;
+                }
+                // One tab: show its preview (apply or save from there, then go on again).
+                if let [one] = tabs.as_slice()
+                    && widgets::secondary(ui, t, tr("Review and save…")).clicked()
+                {
+                    self.active = *one;
+                    let cmd = match self.tabs.get(*one) {
+                        Some(Tab::Design(_)) => "design.save",
+                        _ => "data.apply",
+                    };
+                    out = Outcome::Close;
+                    self.run(cmd);
+                }
+                if widgets::secondary(ui, t, tr("Cancel")).clicked() {
+                    out = Outcome::Close;
+                }
+            });
+        });
         out
     }
 

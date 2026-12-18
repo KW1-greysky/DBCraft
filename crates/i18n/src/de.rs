@@ -931,4 +931,35 @@ pub const TABLE: &[(&str, &str)] = &[
         "The table is being loaded again; save once more in a moment",
         "Die Tabelle wird neu geladen; gleich noch einmal speichern",
     ),
+    // M4: value editor, unsaved changes, copy as INSERT
+    ("Binary data, {n} bytes.", "Binärdaten, {n} Bytes."),
+    ("Copy all as INSERT", "Alles als INSERT kopieren"),
+    ("Copy row as INSERT", "Zeile als INSERT kopieren"),
+    ("Format JSON", "JSON formatieren"),
+    (
+        "Loading and saving binary content as files comes with import and export (M7).",
+        "Binärinhalte als Datei laden und speichern kommt mit Import und Export (M7).",
+    ),
+    ("Loading the full value …", "Der vollständige Wert wird geladen …"),
+    ("Not valid JSON: {error}", "Kein gültiges JSON: {error}"),
+    ("Only the beginning is shown.", "Gezeigt wird nur der Anfang."),
+    ("Open in editor…", "Im Editor öffnen …"),
+    ("Review and save…", "Ansehen und speichern …"),
+    (
+        "Some values on this page are cut; INSERT statements would be incomplete",
+        "Einige Werte dieser Seite sind gekürzt; INSERT-Anweisungen wären unvollständig",
+    ),
+    (
+        "The full value of one cell (pages cut long values)",
+        "Vollständiger Wert einer Zelle (Seiten kürzen lange Werte)",
+    ),
+    (
+        "These tabs have changes that are not applied yet: {tabs}. They are lost if you go on.",
+        "Diese Reiter haben noch nicht übernommene Änderungen: {tabs}. Sie gehen verloren, wenn du weitermachst.",
+    ),
+    ("Unsaved changes", "Ungespeicherte Änderungen"),
+    ("Value of {column}", "Wert von {column}"),
+    ("design changed", "Entwurf geändert"),
+    ("{n} changes", "{n} Änderungen"),
+    ("{n} characters", "{n} Zeichen"),
 ];

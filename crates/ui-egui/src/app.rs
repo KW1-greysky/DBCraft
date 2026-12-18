@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use dbcraft_core::{
     AgentAccess, ColumnInfo, ConnConfig, ConnId, DbKind, Mark, ObjectPath, ResultSet, SshAuth, SshConfig, TableDesign,
-    TableInfo, TlsMode,
+    TableInfo, TlsMode, Value,
 };
 use dbcraft_engine::Session;
 use dbcraft_i18n::{Lang, tr, trf};
@@ -522,6 +522,14 @@ pub enum Dialog {
         /// Columns removed with their data: a red button, no Enter.
         dropped: Vec<String>,
     },
+    /// One cell of a data tab in a large editor (long text, JSON, several lines) or, for binary
+    /// data, a read-only view.
+    Value(Box<ValueEdit>),
+    /// Tabs with changes not applied or saved; `then` would lose them.
+    Unsaved {
+        tabs: Vec<usize>,
+        then: AfterUnsaved,
+    },
     /// Drop, empty or rename a table, create or drop a database.
     Structure {
         op: StructOp,
@@ -569,9 +577,50 @@ pub struct SettingsForm {
 }
 
 /// What to do when a request outside the tabs finishes.
+pub struct ValueEdit {
+    pub tab: usize,
+    pub row: usize,
+    pub col: usize,
+    pub column: String,
+    pub ty: String,
+    pub text: String,
+    /// Loading the full value from the server (the page had it cut).
+    pub req: Option<u64>,
+    /// Binary data: size and the first bytes. Not editable here.
+    pub blob: Option<(u64, Vec<u8>)>,
+    pub editable: bool,
+    pub nullable: bool,
+    pub error: Option<String>,
+}
+
+/// What happens after the user chose to discard unsaved changes (or when there were none).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AfterUnsaved {
+    CloseTab(usize),
+    Quit,
+    Disconnect(ConnId),
+    /// Data tab actions that load other rows (pending changes are kept by row position).
+    Page {
+        tab: usize,
+        page: u64,
+    },
+    Sort {
+        tab: usize,
+        sort: Option<(usize, bool)>,
+    },
+    Filter {
+        tab: usize,
+    },
+    Refresh {
+        tab: usize,
+    },
+}
+
 pub enum Follow {
     /// A structure change from the tree; the tabs follow it when it worked.
     Structure(StructOp),
+    /// The full value of a cell for the value editor.
+    Cell,
 }
 
 /// Structure changes started from the tree (the designer has its own tab).
@@ -1006,19 +1055,7 @@ impl App {
             }
             "conn.disconnect" => {
                 if let Some(i) = self.selected_conn() {
-                    let open: Vec<(ConnId, u32)> = self.s.open_transactions(i).into_iter().map(|s| (i, s)).collect();
-                    if !open.is_empty() {
-                        self.dialog = Some(Dialog::OpenTransaction {
-                            targets: open,
-                            then: AfterTx::Disconnect(i),
-                        });
-                        return;
-                    }
-                    self.exec("conn.disconnect", json!({"conn": i}));
-                    self.expanded.retain(|k| !k.starts_with(&format!("c/{i}")));
-                    self.load_errors.retain(|k, _| !k.starts_with(&format!("c/{i}")));
-                    let name = self.conn(i).map(|c| c.name.clone()).unwrap_or_default();
-                    self.notify(trf("Disconnected from {name}", &[("name", &name)]));
+                    self.guarded(AfterUnsaved::Disconnect(i));
                 }
             }
             "query.new" => {
@@ -1090,8 +1127,8 @@ impl App {
                 }
             }
             "data.refresh" => {
-                if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active) {
-                    d.reload();
+                if matches!(self.active_tab(), Some(Tab::Data(_))) {
+                    self.guarded(AfterUnsaved::Refresh { tab: self.active });
                 }
             }
             "data.filter" => {
@@ -1104,7 +1141,7 @@ impl App {
                     Some(Tab::Data(d)) => self.estimated_rows(&d.obj),
                     _ => None,
                 };
-                if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active) {
+                if let Some(Tab::Data(d)) = self.tabs.get(self.active) {
                     let page = if id == "data.nextPage" {
                         let last = total.map_or(u64::MAX, |t| t.saturating_sub(1) / d.page_size);
                         (d.page + 1).min(last)
@@ -1112,9 +1149,7 @@ impl App {
                         d.page.saturating_sub(1)
                     };
                     if page != d.page {
-                        d.page = page;
-                        d.clear_changes();
-                        d.reload();
+                        self.guarded(AfterUnsaved::Page { tab: self.active, page });
                     }
                 }
             }
@@ -1320,17 +1355,7 @@ impl App {
                     error: None,
                 })))
             }
-            "app.quit" => {
-                let open = self.all_open_transactions();
-                if open.is_empty() {
-                    self.quit_requested = true;
-                } else {
-                    self.dialog = Some(Dialog::OpenTransaction {
-                        targets: open,
-                        then: AfterTx::Quit,
-                    });
-                }
-            }
+            "app.quit" => self.quit(),
             _ => {}
         }
     }
@@ -1546,7 +1571,230 @@ impl App {
         v
     }
 
+    /// Tabs whose unsaved changes `then` would lose.
+    fn unsaved_for(&self, then: AfterUnsaved) -> Vec<usize> {
+        let dirty = |i: &usize| self.tabs.get(*i).is_some_and(Tab::dirty);
+        match then {
+            AfterUnsaved::CloseTab(tab)
+            | AfterUnsaved::Page { tab, .. }
+            | AfterUnsaved::Sort { tab, .. }
+            | AfterUnsaved::Filter { tab }
+            | AfterUnsaved::Refresh { tab } => Some(tab).filter(dirty).into_iter().collect(),
+            AfterUnsaved::Quit => (0..self.tabs.len()).filter(dirty).collect(),
+            AfterUnsaved::Disconnect(conn) => (0..self.tabs.len())
+                .filter(|i| self.tabs.get(*i).is_some_and(|t| t.conn() == conn))
+                .filter(dirty)
+                .collect(),
+        }
+    }
+
+    /// Do `then`, asking first when it would lose unsaved changes.
+    pub fn guarded(&mut self, then: AfterUnsaved) {
+        let tabs = self.unsaved_for(then);
+        if tabs.is_empty() {
+            self.after_unsaved(then);
+        } else {
+            self.dialog = Some(Dialog::Unsaved { tabs, then });
+        }
+    }
+
+    /// Throw away the changes of these tabs, then go on.
+    pub fn discard_and(&mut self, tabs: &[usize], then: AfterUnsaved) {
+        for i in tabs {
+            match self.tabs.get_mut(*i) {
+                Some(Tab::Data(d)) => d.clear_changes(),
+                Some(Tab::Design(d)) => {
+                    d.discard();
+                    // A new table that is thrown away has nothing left to show.
+                    if d.is_new {
+                        d.design.columns.clear();
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.after_unsaved(then);
+    }
+
+    fn data_tab_mut(&mut self, tab: usize) -> Option<&mut DataTab> {
+        match self.tabs.get_mut(tab) {
+            Some(Tab::Data(d)) => Some(d),
+            _ => None,
+        }
+    }
+
+    fn after_unsaved(&mut self, then: AfterUnsaved) {
+        let data = Self::data_tab_mut;
+        match then {
+            AfterUnsaved::CloseTab(i) => self.close_tab_checked(i),
+            AfterUnsaved::Quit => self.quit_checked(),
+            AfterUnsaved::Disconnect(conn) => self.disconnect_checked(conn),
+            AfterUnsaved::Page { tab, page } => {
+                if let Some(d) = data(self, tab) {
+                    d.page = page;
+                    d.clear_changes();
+                    d.reload();
+                }
+            }
+            AfterUnsaved::Sort { tab, sort } => {
+                if let Some(d) = data(self, tab) {
+                    d.sort = sort;
+                    d.clear_changes();
+                    d.reload();
+                }
+            }
+            AfterUnsaved::Filter { tab } => {
+                if let Some(d) = data(self, tab) {
+                    d.applied_filter = d.filter.trim().to_string();
+                    d.page = 0;
+                    d.clear_changes();
+                    d.reload();
+                }
+            }
+            AfterUnsaved::Refresh { tab } => {
+                if let Some(d) = data(self, tab) {
+                    d.clear_changes();
+                    d.reload();
+                }
+            }
+        }
+    }
+
+    /// Open a cell of a data tab in the value editor. Values the page has cut are loaded in
+    /// full first; binary data is only shown.
+    pub fn open_value(&mut self, tab: usize, row: usize, col: usize) {
+        let Some(Tab::Data(d)) = self.tabs.get(tab) else {
+            return;
+        };
+        let Some(table) = self.table(&d.obj).cloned() else {
+            return;
+        };
+        let Some(column) = table.columns.get(col).cloned() else {
+            return;
+        };
+        let n = d.page_rows();
+        let keyed = !table.key_columns().is_empty();
+        let mut edit = ValueEdit {
+            tab,
+            row,
+            col,
+            column: column.name.clone(),
+            ty: column.ty.clone(),
+            text: String::new(),
+            req: None,
+            blob: None,
+            editable: keyed && column.generated.is_empty() && !d.deleted.contains(&row),
+            nullable: column.nullable,
+            error: None,
+        };
+        let mut load_key: Option<Json> = None;
+        if row >= n {
+            edit.text = d
+                .new_rows
+                .get(row - n)
+                .and_then(|r| r.get(col))
+                .cloned()
+                .flatten()
+                .flatten()
+                .unwrap_or_default();
+        } else if let Some(v) = d.edits.get(&(row, col)) {
+            edit.text = v.clone().unwrap_or_default();
+        } else if let Some(v) = d.rows.as_ref().and_then(|rs| rs.rows.get(row)).and_then(|r| r.get(col)) {
+            match v {
+                Value::Bytes { len, head } => {
+                    // Shown only: the page has the first bytes, not the content to write back.
+                    edit.blob = Some((*len, head.clone()));
+                    edit.editable = false;
+                }
+                _ if crate::grid::is_cut(d, v) => {
+                    // The key of the row, as the engine expects it.
+                    let rs_row = d.rows.as_ref().and_then(|rs| rs.rows.get(row));
+                    let mut key = serde_json::Map::new();
+                    for k in table.key_columns() {
+                        if let (Some(c), Some(val)) = (table.columns.get(k), rs_row.and_then(|r| r.get(k))) {
+                            key.insert(c.name.clone(), serde_json::to_value(val).unwrap_or(Json::Null));
+                        }
+                    }
+                    load_key = Some(Json::Object(key));
+                }
+                Value::Null => {}
+                other => edit.text = other.display(),
+            }
+        }
+        if let Some(key) = load_key {
+            let mut p = d.obj.params();
+            p["key"] = key;
+            p["column"] = json!(column.name);
+            match self.s.execute("data.cell", &p) {
+                Ok(r) => {
+                    edit.req = r.get("request").and_then(Json::as_u64);
+                    if let Some(req) = edit.req {
+                        self.follow.insert(req, Follow::Cell);
+                    }
+                }
+                Err(e) => {
+                    edit.error = Some(e.0);
+                    edit.editable = false;
+                }
+            }
+        }
+        self.dialog = Some(Dialog::Value(Box::new(edit)));
+    }
+
+    /// The value editor's result goes into the tab's pending changes (`None` = NULL).
+    pub fn set_cell(&mut self, tab: usize, row: usize, col: usize, value: Option<String>) {
+        let Some(Tab::Data(d)) = self.tabs.get_mut(tab) else {
+            return;
+        };
+        let n = d.page_rows();
+        if row >= n {
+            if let Some(cell) = d.new_rows.get_mut(row - n).and_then(|r| r.get_mut(col)) {
+                *cell = Some(value);
+            }
+        } else {
+            d.edits.insert((row, col), value);
+        }
+    }
+
+    /// Quit: unsaved changes and open transactions ask first.
+    pub fn quit(&mut self) {
+        self.guarded(AfterUnsaved::Quit);
+    }
+
+    fn quit_checked(&mut self) {
+        let open = self.all_open_transactions();
+        if open.is_empty() {
+            self.quit_requested = true;
+        } else {
+            self.dialog = Some(Dialog::OpenTransaction {
+                targets: open,
+                then: AfterTx::Quit,
+            });
+        }
+    }
+
+    fn disconnect_checked(&mut self, i: ConnId) {
+        let open: Vec<(ConnId, u32)> = self.s.open_transactions(i).into_iter().map(|s| (i, s)).collect();
+        if !open.is_empty() {
+            self.dialog = Some(Dialog::OpenTransaction {
+                targets: open,
+                then: AfterTx::Disconnect(i),
+            });
+            return;
+        }
+        self.exec("conn.disconnect", json!({"conn": i}));
+        self.expanded.retain(|k| !k.starts_with(&format!("c/{i}")));
+        self.load_errors.retain(|k, _| !k.starts_with(&format!("c/{i}")));
+        let name = self.conn(i).map(|c| c.name.clone()).unwrap_or_default();
+        self.notify(trf("Disconnected from {name}", &[("name", &name)]));
+    }
+
+    /// Close a tab: unsaved changes and an open transaction ask first.
     pub fn close_tab(&mut self, i: usize) {
+        self.guarded(AfterUnsaved::CloseTab(i));
+    }
+
+    fn close_tab_checked(&mut self, i: usize) {
         // A query tab with an open transaction asks first (commit or roll back).
         if let Some(Tab::Query(q)) = self.tabs.get(i)
             && self.s.open_tx.get(&(q.conn, q.session)).copied().unwrap_or(false)
@@ -1563,9 +1811,6 @@ impl App {
     /// Close without asking; a query tab's session (server connection) closes too.
     pub fn close_tab_now(&mut self, i: usize) {
         if i < self.tabs.len() {
-            if self.tabs.get(i).is_some_and(Tab::dirty) {
-                self.notify(tr("Closed a tab with unsaved changes (asking first comes in M4)"));
-            }
             if let Some(Tab::Query(q)) = self.tabs.get(i)
                 && q.session != 0
             {

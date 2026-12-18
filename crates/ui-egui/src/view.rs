@@ -167,16 +167,14 @@ impl App {
         self.dialogs(ui, &t);
         self.notice_toast(ui, &t);
 
-        // Closing the window with open transactions asks first (commit or roll back).
+        // Closing the window with unsaved changes or open transactions asks first.
         if ui.ctx().input(|i| i.viewport().close_requested()) && !self.quit_requested {
+            let dirty = self.tabs.iter().any(crate::app::Tab::dirty);
             let open = self.all_open_transactions();
-            if !open.is_empty() {
+            if dirty || !open.is_empty() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 if self.dialog.is_none() {
-                    self.dialog = Some(crate::app::Dialog::OpenTransaction {
-                        targets: open,
-                        then: crate::app::AfterTx::Quit,
-                    });
+                    self.quit();
                 }
             }
         }

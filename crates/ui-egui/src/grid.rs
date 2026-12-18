@@ -7,9 +7,10 @@ use egui::{
     vec2,
 };
 
-use dbcraft_core::{ResultSet, TableInfo, Value};
+use dbcraft_core::{ObjectPath, ResultSet, TableInfo, Value};
+use dbcraft_sql::Dialect;
 
-use crate::app::{App, DataTab, Tab};
+use crate::app::{AfterUnsaved, App, DataTab, Tab};
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
 use crate::view::group_digits;
@@ -56,6 +57,8 @@ pub struct GridOut {
     pub tab: Option<bool>,
     /// Chosen in the row's context menu (acts on the cursor cell or row).
     pub copy: Option<CopyKind>,
+    /// "Open in editor…" for the cell under the pointer.
+    pub open_editor: Option<(usize, usize)>,
 }
 
 /// What to copy from a grid.
@@ -66,6 +69,35 @@ pub enum CopyKind {
     Row,
     AllCsv,
     AllJson,
+    /// INSERT statements (data tabs, which know their table).
+    RowInsert,
+    AllInsert,
+}
+
+/// `INSERT INTO t (cols) VALUES (…);` per row. Binary values not loaded completely become
+/// NULL with a comment (they cannot be written from the preview bytes).
+fn insert_text(path: &ObjectPath, d: Dialect, columns: &[String], rows: &[&Vec<Value>]) -> String {
+    let table = dbcraft_sql::generate::table_name(path, d);
+    let cols: Vec<String> = columns.iter().map(|c| dbcraft_sql::quote_ident(c, d)).collect();
+    rows.iter()
+        .map(|row| {
+            let vals: Vec<String> = row
+                .iter()
+                .map(|v| match v {
+                    Value::Bytes { len, head } if *len != head.len() as u64 => {
+                        format!("NULL /* {len} B not loaded */")
+                    }
+                    other => dbcraft_sql::generate::literal(other),
+                })
+                .collect();
+            format!(
+                "INSERT INTO {table} ({}) VALUES ({});",
+                cols.join(", "),
+                vals.join(", ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn plain(v: &Value) -> String {
@@ -98,8 +130,18 @@ pub fn copy_text(
     columns: &[String],
     rows: &[Vec<Value>],
     cursor: Option<(usize, usize)>,
+    insert_into: Option<(&ObjectPath, Dialect)>,
 ) -> Option<String> {
     match kind {
+        CopyKind::RowInsert => {
+            let (path, d) = insert_into?;
+            let row = rows.get(cursor?.0)?;
+            Some(insert_text(path, d, columns, &[row]))
+        }
+        CopyKind::AllInsert => {
+            let (path, d) = insert_into?;
+            Some(insert_text(path, d, columns, &rows.iter().collect::<Vec<_>>()))
+        }
         CopyKind::Value => {
             let (r, c) = cursor?;
             rows.get(r).and_then(|row| row.get(c)).map(plain)
@@ -172,6 +214,10 @@ pub struct GridSpec<'a> {
     pub mark: &'a dyn Fn(usize) -> RowMark,
     pub cursor: Option<(usize, usize)>,
     pub sort: Option<(usize, bool)>,
+    /// The row menu offers "Open in editor…" (data tabs).
+    pub value_editor: bool,
+    /// Table for "Copy as INSERT" (data tabs).
+    pub insert_into: Option<(&'a ObjectPath, Dialect)>,
 }
 
 /// Generic virtualised grid. `editing` is the cell being edited and its text buffer.
@@ -185,6 +231,8 @@ pub fn grid(ui: &mut Ui, t: &Tokens, spec: &GridSpec<'_>, mut editing: Option<(u
         mark,
         cursor,
         sort,
+        value_editor,
+        insert_into,
     } = *spec;
     let mut out = GridOut::default();
     // Row numbers: only as wide as the widest label (the last rows have the longest).
@@ -498,6 +546,13 @@ pub fn grid(ui: &mut Ui, t: &Tokens, spec: &GridSpec<'_>, mut editing: Option<(u
                 }
                 resp.context_menu(|ui| {
                     ui.set_min_width(200.0);
+                    if value_editor {
+                        if ui.button(tr("Open in editor…")).clicked() {
+                            out.open_editor = cursor.or(Some((r, 0)));
+                            ui.close();
+                        }
+                        ui.separator();
+                    }
                     for (kind, label) in [
                         (CopyKind::Value, tr("Copy value")),
                         (CopyKind::Row, tr("Copy row (tab-separated)")),
@@ -507,6 +562,17 @@ pub fn grid(ui: &mut Ui, t: &Tokens, spec: &GridSpec<'_>, mut editing: Option<(u
                         if ui.button(label).clicked() {
                             out.copy = Some(kind);
                             ui.close();
+                        }
+                    }
+                    if insert_into.is_some() {
+                        for (kind, label) in [
+                            (CopyKind::RowInsert, tr("Copy row as INSERT")),
+                            (CopyKind::AllInsert, tr("Copy all as INSERT")),
+                        ] {
+                            if ui.button(label).clicked() {
+                                out.copy = Some(kind);
+                                ui.close();
+                            }
                         }
                     }
                 });
@@ -703,11 +769,8 @@ fn date_picker(
 /// Apply the typed WHERE text: the server evaluates it (the demo database understands a
 /// subset and says so).
 pub fn apply_filter(app: &mut App) {
-    if let Some(Tab::Data(d)) = app.tabs.get_mut(app.active) {
-        d.applied_filter = d.filter.trim().to_string();
-        d.page = 0;
-        d.clear_changes();
-        d.reload();
+    if matches!(app.active_tab(), Some(Tab::Data(_))) {
+        app.guarded(AfterUnsaved::Filter { tab: app.active });
     }
 }
 
@@ -718,6 +781,7 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
     let Some(conn) = app.conn(obj.conn).cloned() else {
         return;
     };
+    let dialect = app.dialect(obj.conn);
     let table = app.table(&obj).cloned();
     let total = app.estimated_rows(&obj);
     let keys: Vec<usize> = table.as_ref().map(TableInfo::key_columns).unwrap_or_default();
@@ -939,6 +1003,8 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                 },
                 cursor: d.cursor,
                 sort: d.sort,
+                value_editor: true,
+                insert_into: Some((&table.path, dialect)),
             };
             out = grid(ui, t, &spec, editing_pos.map(|(r, c)| (r, c, &mut edit_buf)));
         });
@@ -966,6 +1032,25 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                 .unwrap_or_default()
         }
     };
+    // Cells edited in place: not binary data, not values the page has cut (they would be
+    // written back cut), not several lines, not generated columns. Those open the editor.
+    let in_place = |d: &DataTab, r: usize, c: usize| -> bool {
+        if table.columns.get(c).is_some_and(|col| !col.generated.is_empty()) {
+            return false;
+        }
+        if current(d, r, c).contains('\n') {
+            return false;
+        }
+        if r < n_existing && !d.edits.contains_key(&(r, c)) {
+            return match rs.rows.get(r).and_then(|row| row.get(c)) {
+                Some(Value::Bytes { .. }) => false,
+                Some(v) => !is_cut(d, v),
+                None => true,
+            };
+        }
+        true
+    };
+    let mut open_value: Option<(usize, usize)> = out.open_editor;
     if let Some((_, _, buf)) = d.editing.as_mut() {
         *buf = edit_buf;
     }
@@ -1006,7 +1091,8 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
         };
         if let Some((nr, nc)) = next {
             d.cursor = Some((nr, nc));
-            if !d.deleted.contains(&nr) {
+            // Cells for the editor are passed over by Tab (the cursor stays on them).
+            if !d.deleted.contains(&nr) && in_place(d, nr, nc) {
                 let v = current(d, nr, nc);
                 d.editing = Some((nr, nc, v));
             }
@@ -1014,10 +1100,23 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
             d.cursor = Some((r, c));
         }
     }
-    if let Some(kind) = out.copy
-        && let Some(text) = copy_text(kind, &rs.columns, &rs.rows, out.clicked.or(d.cursor))
-    {
-        ui.ctx().copy_text(text);
+    let mut notice: Option<&str> = None;
+    if let Some(kind) = out.copy {
+        let insert = matches!(kind, CopyKind::RowInsert | CopyKind::AllInsert);
+        if insert && rs.cells_cut {
+            // Cut values would make wrong statements.
+            notice = Some(tr(
+                "Some values on this page are cut; INSERT statements would be incomplete",
+            ));
+        } else if let Some(text) = copy_text(
+            kind,
+            &rs.columns,
+            &rs.rows,
+            out.clicked.or(d.cursor),
+            Some((&table.path, dialect)),
+        ) {
+            ui.ctx().copy_text(text);
+        }
     }
     if let Some((r, c)) = out.clicked {
         d.cursor = Some((r, c));
@@ -1027,20 +1126,18 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
     }
     if let Some((r, c)) = out.double {
         d.cursor = Some((r, c));
-        if editable && !d.deleted.contains(&r) {
+        if !in_place(d, r, c) {
+            open_value = Some((r, c));
+        } else if editable && !d.deleted.contains(&r) {
             let v = current(d, r, c);
             d.editing = Some((r, c, v));
         }
     }
-    if let Some(c) = out.header {
-        d.sort = match d.sort {
-            Some((sc, true)) if sc == c => Some((c, false)),
-            Some((sc, false)) if sc == c => None,
-            _ => Some((c, true)),
-        };
-        d.clear_changes();
-        d.reload();
-    }
+    let sort_to = out.header.map(|c| match d.sort {
+        Some((sc, true)) if sc == c => Some((c, false)),
+        Some((sc, false)) if sc == c => None,
+        _ => Some((c, true)),
+    });
     // Keyboard: arrows move the cell cursor, Enter/F2 edits, Ctrl+C copies.
     let typing = ui.ctx().text_edit_focused();
     // Not in the frame an edit ended: the Enter that ended it must not start it again.
@@ -1059,24 +1156,30 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                     dy += y;
                 }
             }
+            // Shift+Enter opens any cell in the editor.
+            let editor = inp.consume_key(egui::Modifiers::SHIFT, Key::Enter);
             let edit =
                 inp.consume_key(egui::Modifiers::NONE, Key::Enter) || inp.consume_key(egui::Modifiers::NONE, Key::F2);
             let copy = inp.consume_key(egui::Modifiers::COMMAND, Key::C);
-            (dx, dy, edit, copy)
+            (dx, dy, (edit, editor), copy)
         });
+        let (edit, editor) = edit;
+        if editor && let Some(cell) = d.cursor {
+            open_value = Some(cell);
+        }
         if (dx != 0 || dy != 0) && nrows > 0 {
             let (r, c) = d.cursor.unwrap_or((0, 0));
             let nr = (r as i64 + dy).clamp(0, nrows as i64 - 1) as usize;
             let nc = (c as i64 + dx).clamp(0, cols.len() as i64 - 1) as usize;
             d.cursor = Some((nr, nc));
         }
-        if edit
-            && editable
-            && let Some((r, c)) = d.cursor
-            && !d.deleted.contains(&r)
-        {
-            let v = current(d, r, c);
-            d.editing = Some((r, c, v));
+        if edit && let Some((r, c)) = d.cursor {
+            if !in_place(d, r, c) {
+                open_value = Some((r, c));
+            } else if editable && !d.deleted.contains(&r) {
+                let v = current(d, r, c);
+                d.editing = Some((r, c, v));
+            }
         }
         if copy && let Some((r, c)) = d.cursor {
             ui.ctx().copy_text(current(d, r, c));
@@ -1117,6 +1220,23 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                 });
             });
         });
+    // Sorting loads other rows: with pending changes it asks first.
+    if let Some(sort) = sort_to {
+        app.guarded(AfterUnsaved::Sort { tab: i, sort });
+    }
+    if let Some((r, c)) = open_value {
+        app.open_value(i, r, c);
+    }
+    if let Some(n) = notice {
+        app.notify(n);
+    }
+}
+
+/// A value the data page cut to its size limit (it ends with "…" at the limit).
+pub fn is_cut(d: &DataTab, v: &Value) -> bool {
+    let limit = dbcraft_core::Limits::default().max_cell_bytes;
+    d.rows.as_ref().is_some_and(|rs| rs.cells_cut)
+        && matches!(v, Value::Text(s) | Value::Dec(s) | Value::DateTime(s) if s.len() >= limit && s.ends_with('…'))
 }
 
 fn banner(ui: &mut Ui, icon: Icon, color: egui::Color32, text: &str) {
@@ -1178,6 +1298,8 @@ pub fn result_grid(ui: &mut Ui, t: &Tokens, id: &str, rs: &ResultSet, cursor: &m
         mark: &|_| RowMark::None,
         cursor: cur,
         sort: None,
+        value_editor: false,
+        insert_into: None,
     };
     let out = grid(ui, t, &spec, None);
     if let Some((r, c)) = out.clicked.or(out.double) {
@@ -1185,14 +1307,14 @@ pub fn result_grid(ui: &mut Ui, t: &Tokens, id: &str, rs: &ResultSet, cursor: &m
     }
     let cur = cursor.map(|(r, c)| (r as usize, c));
     if let Some(kind) = out.copy
-        && let Some(text) = copy_text(kind, &rs.columns, &rs.rows, cur)
+        && let Some(text) = copy_text(kind, &rs.columns, &rs.rows, cur, None)
     {
         ui.ctx().copy_text(text);
     }
     // Ctrl+C copies the value under the cursor (unless someone types).
     if !ui.ctx().text_edit_focused()
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::C))
-        && let Some(text) = copy_text(CopyKind::Value, &rs.columns, &rs.rows, cur)
+        && let Some(text) = copy_text(CopyKind::Value, &rs.columns, &rs.rows, cur, None)
     {
         ui.ctx().copy_text(text);
     }
@@ -1210,22 +1332,32 @@ mod tests {
             vec![Value::Int(2), Value::Null, Value::Dec("19.90".into())],
         ];
         assert_eq!(
-            copy_text(CopyKind::Value, &cols, &rows, Some((0, 2))).as_deref(),
+            copy_text(CopyKind::Value, &cols, &rows, Some((0, 2)), None).as_deref(),
             Some("0.10")
         );
         assert_eq!(
-            copy_text(CopyKind::Row, &cols, &rows, Some((1, 0))).as_deref(),
+            copy_text(CopyKind::Row, &cols, &rows, Some((1, 0)), None).as_deref(),
             Some("2\t\t19.90")
         );
         assert_eq!(
-            copy_text(CopyKind::AllCsv, &cols, &rows, None).as_deref(),
+            copy_text(CopyKind::AllCsv, &cols, &rows, None, None).as_deref(),
             Some("id,note,total\n1,\"a, \"\"b\"\"\",0.10\n2,,19.90")
         );
-        let json = copy_text(CopyKind::AllJson, &cols, &rows, None).unwrap_or_default();
+        let json = copy_text(CopyKind::AllJson, &cols, &rows, None, None).unwrap_or_default();
         assert!(
             json.contains("\"total\": \"0.10\"") && json.contains("\"note\": null"),
             "{json}"
         );
-        assert_eq!(copy_text(CopyKind::Value, &cols, &rows, None), None);
+        assert_eq!(copy_text(CopyKind::Value, &cols, &rows, None, None), None);
+        // INSERT: only where the table is known; quotes doubled, NULL bare, decimals exact.
+        let path = ObjectPath::new("shop", "", "orders");
+        assert_eq!(copy_text(CopyKind::RowInsert, &cols, &rows, Some((0, 0)), None), None);
+        assert_eq!(
+            copy_text(CopyKind::AllInsert, &cols, &rows, None, Some((&path, Dialect::MySql))).as_deref(),
+            Some(
+                "INSERT INTO `orders` (`id`, `note`, `total`) VALUES (1, 'a, \"b\"', 0.10);\n\
+                 INSERT INTO `orders` (`id`, `note`, `total`) VALUES (2, NULL, 19.90);"
+            )
+        );
     }
 }

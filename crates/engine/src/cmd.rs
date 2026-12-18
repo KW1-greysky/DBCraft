@@ -611,6 +611,59 @@ fn data_preview(s: &mut Session, p: &Json) -> Result<Json> {
     Ok(json!({ "statements": stmts.iter().map(|s| s.display.clone()).collect::<Vec<_>>() }))
 }
 
+/// The full value of one cell (data pages cut long values): `{conn, db, schema?, table, key,
+/// column}`; up to 16 MB.
+fn data_cell(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let path = path(p)?;
+    let t = described(s, conn, &path)?;
+    let column = req_str(p, "column")?;
+    if !t.columns.iter().any(|c| c.name == column) {
+        return err(trf("Unknown column {name}", &[("name", column)]));
+    }
+    let key_names: Vec<String> = t
+        .key_columns()
+        .into_iter()
+        .filter_map(|i| t.columns.get(i).map(|c| c.name.clone()))
+        .collect();
+    let given = p.get("key").and_then(Json::as_object).ok_or_else(|| missing("key"))?;
+    if key_names.is_empty() || key_names.len() != given.len() || key_names.iter().any(|k| !given.contains_key(k)) {
+        return err(trf(
+            "The key must name exactly: {cols}",
+            &[("cols", &key_names.join(", "))],
+        ));
+    }
+    let key: Vec<(String, Value)> = key_names
+        .iter()
+        .filter_map(|k| {
+            let ty = t
+                .columns
+                .iter()
+                .find(|c| &c.name == k)
+                .map(|c| c.ty.as_str())
+                .unwrap_or("");
+            given.get(k).map(|v| (k.clone(), typed(json_to_value(v), ty)))
+        })
+        .collect();
+    let key_r: Vec<(&str, &Value)> = key.iter().map(|(c, v)| (c.as_str(), v)).collect();
+    let st = generate::select_cell(&path, dialect(s, conn), column, &key_r);
+    let limits = Limits {
+        max_rows: 1,
+        max_cell_bytes: 16 * 1024 * 1024,
+        ..Limits::default()
+    };
+    let id = run_statements(
+        s,
+        (conn, 0),
+        &path.db,
+        Purpose::Page,
+        vec![(st.sql, st.params)],
+        limits,
+        None,
+    )?;
+    Ok(request(id))
+}
+
 fn tx_words(d: Dialect) -> (&'static str, &'static str, &'static str) {
     match d {
         Dialect::MySql => ("START TRANSACTION", "COMMIT", "ROLLBACK"),
@@ -1165,6 +1218,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Show CREATE statement",
         "{conn, db, schema?, table}",
         table_ddl
+    ),
+    spec!(
+        "data.cell",
+        "The full value of one cell (pages cut long values)",
+        "{conn, db, schema?, table, key: {column: value}, column}",
+        data_cell
     ),
     spec!(
         "table.alter",

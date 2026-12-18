@@ -746,6 +746,83 @@ fn mysql_ddl_does_not_hang_behind_an_open_transaction() -> T {
     Ok(())
 }
 
+/// Pages cut long values (the grid must not write them back cut); data.cell loads them in
+/// full. BIT, JSON, TIME and DECIMAL survive a round trip through data.apply.
+#[test]
+fn mysql_long_values_and_special_types_round_trip() -> T {
+    let Some((cfg, pass, db)) = mysql_target()? else {
+        return Ok(());
+    };
+    let mut s = Session::new();
+    exec(&mut s, "conn.save", json!({"config": cfg, "password": pass}))?;
+    exec(&mut s, "conn.connect", json!({"conn": 1}))?;
+    s.settle(WAIT);
+    let q = |sql: &str| json!({"conn": 1, "db": db, "sql": sql});
+    // TEXT holds at most 64 KB (the page limit): a MEDIUMTEXT scratch table for the long value.
+    let long = "x".repeat(100_000);
+    let _ = run(&mut s, "query.run", q("DROP TABLE IF EXISTS dbc_long"));
+    run(
+        &mut s,
+        "query.run",
+        q("CREATE TABLE dbc_long (id INT PRIMARY KEY, body MEDIUMTEXT NULL)"),
+    )?;
+    run(&mut s, "query.run", q("INSERT INTO dbc_long VALUES (1, NULL)"))?;
+    let scratch = json!({"conn": 1, "db": db, "table": "dbc_long"});
+    run(&mut s, "table.describe", scratch.clone())?;
+    let mut p = scratch.clone();
+    p["changes"] = json!({"updates": [{"key": {"id": 1}, "set": {"body": long}}]});
+    let r = statements(run(&mut s, "data.apply", p)?)?;
+    assert!(r.iter().all(|st| st.outcome.is_ok()), "{r:?}");
+
+    let page = statements(run(&mut s, "data.page", scratch.clone())?)?;
+    let rs = match page.first().map(|st| &st.outcome) {
+        Some(Ok(Outcome::Rows(rs))) => rs.clone(),
+        other => return Err(format!("{other:?}")),
+    };
+    assert!(rs.cells_cut, "the page cuts the long value");
+    let mut p = scratch.clone();
+    p["key"] = json!({"id": 1});
+    p["column"] = json!("body");
+    let full = rows_of(run(&mut s, "data.cell", p)?)?;
+    assert_eq!(full, vec![vec![Value::Text(long.clone())]], "data.cell has it in full");
+    run(&mut s, "query.run", q("DROP TABLE dbc_long"))?;
+    let customers = json!({"conn": 1, "db": db, "table": "customers"});
+    run(&mut s, "table.describe", customers.clone())?;
+
+    // Special types through data.apply (values as the grid sends them: text).
+    let blobs = json!({"conn": 1, "db": db, "table": "blobs"});
+    run(&mut s, "table.describe", blobs.clone())?;
+    let mut p = blobs.clone();
+    p["changes"] = json!({"updates": [{"key": {"id": 2}, "set": {"flag": "1", "j": "{\"a\": 3}", "t": "-02:00:00"}}]});
+    let r = statements(run(&mut s, "data.apply", p)?)?;
+    assert!(r.iter().all(|st| st.outcome.is_ok()), "{r:?}");
+    let back = rows_of(run(
+        &mut s,
+        "query.run",
+        q("SELECT flag + 0, JSON_EXTRACT(j, '$.a'), t FROM blobs WHERE id = 2"),
+    )?)?;
+    let row = back.first().cloned().unwrap_or_default();
+    assert_eq!(row.first(), Some(&Value::Int(1)), "{row:?}");
+    assert_eq!(row.get(1).map(Value::display).as_deref(), Some("3"), "{row:?}");
+    assert_eq!(row.get(2).map(Value::display).as_deref(), Some("-02:00:00"), "{row:?}");
+    let mut p = customers.clone();
+    p["changes"] = json!({"updates": [{"key": {"id": 3}, "set": {"balance": "99999999.99", "note": ""}}]});
+    statements(run(&mut s, "data.apply", p)?)?;
+    let dec = rows_of(run(
+        &mut s,
+        "query.run",
+        q("SELECT balance FROM customers WHERE id = 3"),
+    )?)?;
+    assert_eq!(dec, vec![vec![Value::Dec("99999999.99".into())]]);
+    // Back to the test data.
+    run(
+        &mut s,
+        "query.run",
+        q("UPDATE blobs SET flag = NULL, j = NULL, t = NULL WHERE id = 2"),
+    )?;
+    Ok(())
+}
+
 /// Connection settings and password from `DBCRAFT_TEST_MYSQL` (see `script/test-mariadb.sh`).
 fn mysql_target() -> Result<Option<(dbcraft_core::ConnConfig, String, String)>, String> {
     let Some(url) = std::env::var("DBCRAFT_TEST_MYSQL").ok() else {

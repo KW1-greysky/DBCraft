@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{Value as Json, json};
 
 use crate::worker::Job;
-use crate::{EngineError, LogKind, Purpose, Reply, ReqKind, ReqState, Result, Session, err};
+use crate::{EngineError, LogKind, Purpose, Reply, ReqKind, ReqState, Result, Session, SessionId, err};
 
 pub type Run = fn(&mut Session, &Json) -> Result<Json>;
 pub type Enabled = fn(&Session, &Json) -> std::result::Result<(), String>;
@@ -386,6 +386,12 @@ fn settings_set(s: &mut Session, p: &Json) -> Result<Json> {
     if let Some(v) = p.get("passwordStore") {
         next.password_store = serde_json::from_value(v.clone()).map_err(|e| EngineError(e.to_string()))?;
     }
+    if let Some(v) = p.get("keepHistory").and_then(Json::as_bool) {
+        next.keep_history = v;
+        if !v && let Some(st) = &s.store {
+            st.delete_history();
+        }
+    }
     if let Some(st) = &s.store {
         st.save_settings(&next).map_err(|e| EngineError(e.to_string()))?;
     }
@@ -443,7 +449,7 @@ fn table_ddl(s: &mut Session, p: &Json) -> Result<Json> {
 /// Statements against `db`: log them (placeholders only) and queue them.
 fn run_statements(
     s: &mut Session,
-    conn: ConnId,
+    (conn, session): (ConnId, SessionId),
     db: &str,
     purpose: Purpose,
     statements: Vec<(String, Vec<Value>)>,
@@ -458,8 +464,9 @@ fn run_statements(
         };
         s.log(conn, LogKind::Sent, format!("{}{extra}", shorten(sql)));
     }
-    s.submit(
+    s.submit_to(
         conn,
+        session,
         ReqKind::Execute {
             db: db.to_string(),
             purpose,
@@ -513,7 +520,7 @@ fn data_page(s: &mut Session, p: &Json) -> Result<Json> {
     };
     let id = run_statements(
         s,
-        conn,
+        (conn, 0),
         &path.db,
         Purpose::Page,
         vec![(sql.clone(), Vec::new())],
@@ -632,7 +639,7 @@ fn data_apply(s: &mut Session, p: &Json) -> Result<Json> {
     list.push((commit.to_string(), Vec::new()));
     let id = run_statements(
         s,
-        conn,
+        (conn, 0),
         &path.db,
         Purpose::Apply,
         list,
@@ -671,10 +678,11 @@ fn query_run(s: &mut Session, p: &Json) -> Result<Json> {
     if picked.is_empty() {
         return err(tr("Nothing to run"));
     }
+    let session = session_param(p);
     let mut list: Vec<(String, Vec<Value>)> = Vec::new();
-    if !opt_bool(p, "autocommit", true) && !s.open_tx.get(&conn).copied().unwrap_or(false) {
+    if !opt_bool(p, "autocommit", true) && !s.open_tx.get(&(conn, session)).copied().unwrap_or(false) {
         list.push((tx_words(d).0.to_string(), Vec::new()));
-        s.open_tx.insert(conn, true);
+        s.open_tx.insert((conn, session), true);
     }
     for st in picked {
         if opt_bool(p, "explain", false) {
@@ -699,7 +707,7 @@ fn query_run(s: &mut Session, p: &Json) -> Result<Json> {
         ..Limits::default()
     };
     let statements: Vec<String> = list.iter().map(|(s, _)| s.clone()).collect();
-    let id = run_statements(s, conn, &db, Purpose::Query, list, limits, None)?;
+    let id = run_statements(s, (conn, session), &db, Purpose::Query, list, limits, None)?;
     Ok(json!({ "request": id, "statements": statements }))
 }
 
@@ -713,7 +721,8 @@ fn query_cancel(s: &mut Session, p: &Json) -> Result<Json> {
 
 fn tx_end(s: &mut Session, p: &Json, commit: bool) -> Result<Json> {
     let conn = req_conn(s, p)?;
-    if !s.open_tx.get(&conn).copied().unwrap_or(false) {
+    let session = session_param(p);
+    if !s.open_tx.get(&(conn, session)).copied().unwrap_or(false) {
         return err(tr("No open transaction"));
     }
     let (_, c, r) = tx_words(dialect(s, conn));
@@ -722,11 +731,11 @@ fn tx_end(s: &mut Session, p: &Json, commit: bool) -> Result<Json> {
         "" => db,
         x => x.to_string(),
     };
-    s.open_tx.insert(conn, false);
+    s.open_tx.insert((conn, session), false);
     let sql = if commit { c } else { r };
     run_statements(
         s,
-        conn,
+        (conn, session),
         &db,
         Purpose::Query,
         vec![(sql.to_string(), Vec::new())],
@@ -734,6 +743,29 @@ fn tx_end(s: &mut Session, p: &Json, commit: bool) -> Result<Json> {
         None,
     )
     .map(request)
+}
+
+/// `session` parameter: 0 (the main connection) when missing.
+fn session_param(p: &Json) -> SessionId {
+    p.get("session")
+        .and_then(Json::as_u64)
+        .and_then(|v| SessionId::try_from(v).ok())
+        .unwrap_or(0)
+}
+
+fn session_new(s: &mut Session, p: &Json) -> Result<Json> {
+    req_conn(s, p)?;
+    Ok(json!({ "session": s.new_session() }))
+}
+
+fn session_close(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let session = session_param(p);
+    if session == 0 {
+        return err(tr("Session 0 is the main connection; use conn.disconnect"));
+    }
+    s.close_session(conn, session);
+    Ok(json!({}))
 }
 
 fn tx_commit(s: &mut Session, p: &Json) -> Result<Json> {
@@ -789,6 +821,87 @@ fn limit(p: &Json) -> usize {
     p.get("limit")
         .and_then(Json::as_u64)
         .map_or(100, |n| n.min(2000) as usize)
+}
+
+fn history_clear(s: &mut Session, _: &Json) -> Result<Json> {
+    s.history.clear();
+    if let Some(st) = &s.store {
+        st.delete_history();
+    }
+    Ok(json!({}))
+}
+
+fn saved_list(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = p.get("conn").and_then(Json::as_u64);
+    let list: Vec<&crate::store::SavedQuery> = s
+        .saved
+        .iter()
+        .filter(|q| conn.is_none_or(|c| u64::from(q.conn) == c))
+        .collect();
+    to_json(&list)
+}
+
+fn persist_saved(s: &Session) -> Result<()> {
+    match &s.store {
+        Some(st) => st.save_queries(&s.saved).map_err(|e| EngineError(e.to_string())),
+        None => Ok(()),
+    }
+}
+
+fn saved_save(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let name = req_str(p, "name")?.trim().to_string();
+    let sql = req_str(p, "sql")?.to_string();
+    if name.is_empty() {
+        return err(tr("The query needs a name"));
+    }
+    if name.len() > 200 || sql.len() > 1024 * 1024 {
+        return err(tr("Name or SQL text is too long"));
+    }
+    let db = opt_str(p, "db").to_string();
+    let before = s.saved.clone();
+    let id = match p.get("id").and_then(Json::as_u64).and_then(|v| u32::try_from(v).ok()) {
+        Some(id) if id != 0 => {
+            let Some(q) = s.saved.iter_mut().find(|q| q.id == id) else {
+                return err(tr("Unknown saved query"));
+            };
+            q.name = name;
+            q.sql = sql;
+            q.db = db;
+            q.conn = conn;
+            id
+        }
+        _ => {
+            if s.saved.len() >= 5000 {
+                return err(tr("Too many saved queries (at most 5,000)"));
+            }
+            let id = s.saved.iter().map(|q| q.id).max().unwrap_or(0) + 1;
+            s.saved.push(crate::store::SavedQuery {
+                id,
+                conn,
+                name,
+                db,
+                sql,
+            });
+            id
+        }
+    };
+    if let Err(e) = persist_saved(s) {
+        s.saved = before;
+        return Err(e);
+    }
+    Ok(json!({ "id": id }))
+}
+
+fn saved_delete(s: &mut Session, p: &Json) -> Result<Json> {
+    let id = p.get("id").and_then(Json::as_u64).ok_or_else(|| missing("id"))?;
+    let before = s.saved.clone();
+    s.saved.retain(|q| u64::from(q.id) != id);
+    if let Err(e) = persist_saved(s) {
+        s.saved = before;
+        return Err(e);
+    }
+    Ok(json!({}))
 }
 
 fn history_list(s: &mut Session, p: &Json) -> Result<Json> {
@@ -919,18 +1032,44 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec!(
         "query.run",
         "Run SQL",
-        "{conn, sql, db?, all? (default true), cursor?, explain?, autocommit? (default true), maxRows?}",
+        "{conn, sql, session?, db?, all? (default true), cursor?, explain?, autocommit? (default true), maxRows?}",
         query_run
     ),
     spec!("query.cancel", "Cancel a running request", "{request}", query_cancel),
-    spec!("tx.commit", "Commit the open transaction", "{conn, db?}", tx_commit),
+    spec!(
+        "tx.commit",
+        "Commit the open transaction",
+        "{conn, session?, db?}",
+        tx_commit
+    ),
     spec!(
         "tx.rollback",
         "Roll back the open transaction",
-        "{conn, db?}",
+        "{conn, session?, db?}",
         tx_rollback
+    ),
+    spec!(
+        "session.new",
+        "New query session (own server connection)",
+        "{conn}",
+        session_new
+    ),
+    spec!(
+        "session.close",
+        "Close a query session",
+        "{conn, session}",
+        session_close
     ),
     spec!("request.get", "Result of a request", "{request}", request_get),
     spec!("history.list", "Query history", "{limit?}", history_list),
+    spec!("history.clear", "Clear the query history", "{}", history_clear),
+    spec!("saved.list", "Saved queries", "{conn?}", saved_list),
+    spec!(
+        "saved.save",
+        "Save a query",
+        "{conn, name, sql, db?, id? (update)}",
+        saved_save
+    ),
+    spec!("saved.delete", "Delete a saved query", "{id}", saved_delete),
     spec!("log.list", "Protocol log", "{limit?}", log_list),
 ];

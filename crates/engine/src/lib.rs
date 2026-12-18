@@ -92,9 +92,14 @@ pub enum ReqState {
     Failed(String),
 }
 
+/// A server connection of its own for one query tab; 0 = the main connection (tree, data
+/// pages, schema).
+pub type SessionId = u32;
+
 pub struct Request {
     pub id: u64,
     pub conn: ConnId,
+    pub session: SessionId,
     pub kind: ReqKind,
     pub state: ReqState,
     pub started: Instant,
@@ -131,7 +136,7 @@ pub struct LogLine {
     pub text: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HistoryEntry {
     pub at: Timestamp,
     pub conn: ConnId,
@@ -171,8 +176,11 @@ pub struct Session {
     pub events: Vec<Event>,
     pub log: Vec<LogLine>,
     pub history: Vec<HistoryEntry>,
-    /// Open transaction per connection (manual commit mode).
-    pub open_tx: HashMap<ConnId, bool>,
+    /// Open transaction per connection and session (manual commit mode).
+    pub open_tx: HashMap<(ConnId, SessionId), bool>,
+    /// Query sessions with their own server connection, started on first use.
+    sides: HashMap<(ConnId, SessionId), Worker>,
+    next_session: SessionId,
     /// Where connections and settings are saved; `None` = nothing is written (demo, tests).
     pub store: Option<store::Store>,
     /// `connections.json` could not be read: shown to the user, and nothing is saved over it.
@@ -183,12 +191,23 @@ pub struct Session {
     session_passwords: HashMap<ConnId, Zeroizing<String>>,
     /// Running "test connection" workers by request.
     testers: HashMap<u64, Worker>,
+    /// Saved queries (queries.json).
+    pub saved: Vec<store::SavedQuery>,
+    /// History changed since it was last written; written at most once a second.
+    history_dirty: bool,
+    history_saved: Instant,
     next_req: u64,
 }
 
 impl Default for Session {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.flush_history(true);
     }
 }
 
@@ -205,12 +224,17 @@ impl Session {
             log: Vec::new(),
             history: Vec::new(),
             open_tx: HashMap::new(),
+            sides: HashMap::new(),
+            next_session: 1,
             store: None,
             load_error: None,
             settings: store::Settings::default(),
             vault: None,
             session_passwords: HashMap::new(),
             testers: HashMap::new(),
+            saved: Vec::new(),
+            history_dirty: false,
+            history_saved: Instant::now(),
             next_req: 1,
         }
     }
@@ -234,6 +258,10 @@ impl Session {
         }
         s.settings = st.load_settings();
         s.vault = vault::Vault::load(&st.vault_path()).ok();
+        s.saved = st.load_queries();
+        if s.settings.keep_history {
+            s.history = st.load_history();
+        }
         s.store = Some(st);
         s
     }
@@ -305,28 +333,66 @@ impl Session {
             LogKind::Info,
             format!("Connecting to {}:{} as {}", cfg.host, cfg.port, cfg.user),
         );
-        // Demo connections need no password; others take the one typed in this session or
-        // the saved one, else the user is asked.
-        let secret = if cfg.demo.is_some() {
-            None
-        } else if let Some(p) = self.session_passwords.get(&id) {
-            Some(p.to_string())
-        } else {
-            match self.saved_password(&passwords::account(&cfg)) {
-                Ok(Some(p)) => Some(p),
-                Ok(None) => {
-                    self.events.push(Event::NeedPassword(id));
-                    return Ok(());
-                }
-                Err(()) => {
-                    self.events.push(Event::VaultLocked(id));
-                    return Ok(());
-                }
+        let secret = match self.secret(&cfg) {
+            Ok(s) => s,
+            Err(e) => {
+                self.events.push(e);
+                return Ok(());
             }
         };
         self.state.insert(id, ConnState::Connecting);
         self.workers.insert(id, Worker::start(cfg, secret));
         Ok(())
+    }
+
+    /// Password for a connection: none for demo connections, else the one typed in this
+    /// session or the saved one. `Err` = the event that asks the user.
+    fn secret(&mut self, cfg: &ConnConfig) -> std::result::Result<Option<String>, Event> {
+        if cfg.demo.is_some() {
+            return Ok(None);
+        }
+        if let Some(p) = self.session_passwords.get(&cfg.id) {
+            return Ok(Some(p.to_string()));
+        }
+        match self.saved_password(&passwords::account(cfg)) {
+            Ok(Some(p)) => Ok(Some(p)),
+            Ok(None) => Err(Event::NeedPassword(cfg.id)),
+            Err(()) => Err(Event::VaultLocked(cfg.id)),
+        }
+    }
+
+    /// A new query session id for `conn` (its connection opens on first use).
+    pub(crate) fn new_session(&mut self) -> SessionId {
+        let id = self.next_session;
+        self.next_session += 1;
+        id
+    }
+
+    /// Close a query session; the server rolls back what was not committed.
+    pub(crate) fn close_session(&mut self, conn: ConnId, session: SessionId) {
+        if session == 0 {
+            return;
+        }
+        if self.sides.remove(&(conn, session)).is_some() {
+            self.log(conn, LogKind::Info, format!("Query session {session} closed"));
+        }
+        self.open_tx.remove(&(conn, session));
+        for r in self
+            .requests
+            .values_mut()
+            .filter(|r| r.conn == conn && r.session == session && r.state == ReqState::Pending)
+        {
+            r.state = ReqState::Failed(dbcraft_i18n::tr("Disconnected").into());
+        }
+    }
+
+    /// Sessions of a connection with an open transaction (to ask before closing).
+    pub fn open_transactions(&self, conn: ConnId) -> Vec<SessionId> {
+        self.open_tx
+            .iter()
+            .filter(|((c, _), open)| *c == conn && **open)
+            .map(|((_, s), _)| *s)
+            .collect()
     }
 
     /// Remember a password for this session (used by the next connect).
@@ -348,6 +414,7 @@ impl Session {
             Request {
                 id,
                 conn: 0,
+                session: 0,
                 kind: ReqKind::Test,
                 state: ReqState::Pending,
                 started: Instant::now(),
@@ -365,7 +432,11 @@ impl Session {
         }
         self.state.insert(id, ConnState::Closed);
         self.cache.forget(id);
-        self.open_tx.remove(&id);
+        let sessions: Vec<SessionId> = self.sides.keys().filter(|(c, _)| *c == id).map(|(_, s)| *s).collect();
+        for s in sessions {
+            self.close_session(id, s);
+        }
+        self.open_tx.retain(|(c, _), _| *c != id);
         for r in self
             .requests
             .values_mut()
@@ -377,8 +448,28 @@ impl Session {
 
     /// Queue a job on an open (or opening) connection and return the request id.
     pub(crate) fn submit(&mut self, conn: ConnId, kind: ReqKind, job: Job) -> Result<u64> {
+        self.submit_to(conn, 0, kind, job)
+    }
+
+    /// Queue a job in a session: 0 = the main connection, else the query session's own
+    /// connection (opened here on first use, with the same password).
+    pub(crate) fn submit_to(&mut self, conn: ConnId, session: SessionId, kind: ReqKind, job: Job) -> Result<u64> {
         if matches!(self.conn_state(conn), ConnState::Closed | ConnState::Failed(_)) {
             self.open(conn)?;
+        }
+        let mut refused = None;
+        if session != 0 && !self.sides.contains_key(&(conn, session)) {
+            match self.conn(conn).cloned() {
+                Some(cfg) => match self.secret(&cfg) {
+                    Ok(secret) => {
+                        self.log(conn, LogKind::Info, format!("Query session {session}: connecting"));
+                        self.sides.insert((conn, session), Worker::start(cfg, secret));
+                    }
+                    // The main connection's open() already asked the user.
+                    Err(_) => refused = Some(dbcraft_i18n::tr("A password is needed first").to_string()),
+                },
+                None => refused = Some(dbcraft_i18n::tr("Unknown connection").to_string()),
+            }
         }
         let cancel = match &job {
             Job::Execute { cancel, .. } => Some(cancel.clone()),
@@ -386,17 +477,23 @@ impl Session {
         };
         let id = self.next_req;
         self.next_req += 1;
-        let sent = self.workers.get(&conn).is_some_and(|w| w.send(id, job));
-        let state = if sent {
-            ReqState::Pending
+        let worker = if session == 0 {
+            self.workers.get(&conn)
         } else {
-            ReqState::Failed(dbcraft_i18n::tr("The connection is not available").into())
+            self.sides.get(&(conn, session))
+        };
+        let sent = refused.is_none() && worker.is_some_and(|w| w.send(id, job));
+        let state = match (sent, refused) {
+            (true, _) => ReqState::Pending,
+            (false, Some(why)) => ReqState::Failed(why),
+            (false, None) => ReqState::Failed(dbcraft_i18n::tr("The connection is not available").into()),
         };
         self.requests.insert(
             id,
             Request {
                 id,
                 conn,
+                session,
                 kind,
                 state,
                 started: Instant::now(),
@@ -431,7 +528,26 @@ impl Session {
     }
 
     /// Collect answers from the workers. Returns whether anything is still running.
+    /// Write the history if it changed (at most once a second unless `now`).
+    pub fn flush_history(&mut self, now: bool) {
+        if !self.history_dirty || (!now && self.history_saved.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        self.history_dirty = false;
+        self.history_saved = Instant::now();
+        if let Some(st) = &self.store
+            && self.settings.keep_history
+            && let Err(e) = st.save_history(&self.history)
+        {
+            self.events.push(Event::Notice(dbcraft_i18n::trf(
+                "The query history could not be saved: {error}",
+                &[("error", &e.to_string())],
+            )));
+        }
+    }
+
     pub fn tick(&mut self) -> bool {
+        self.flush_history(false);
         let tests: Vec<u64> = self.testers.keys().copied().collect();
         for req in tests {
             let Some(w) = self.testers.get(&req) else { continue };
@@ -453,6 +569,37 @@ impl Session {
                 self.finish(req, r);
             }
         }
+        let sides: Vec<(ConnId, SessionId)> = self.sides.keys().copied().collect();
+        for key in sides {
+            let Some(w) = self.sides.get(&key) else { continue };
+            let (answers, alive) = w.drain();
+            let mut failed = None;
+            for (req, a) in answers {
+                match a {
+                    // The session's own connection: its state does not change the tree's.
+                    Answer::Connected(info) => self.log(
+                        key.0,
+                        LogKind::Info,
+                        format!("Query session {}: connected ({})", key.1, info.version),
+                    ),
+                    Answer::ConnectFailed(e) => failed = Some(e.message),
+                    other => self.answer(key.0, req, other),
+                }
+            }
+            if failed.is_some() || !alive {
+                let why = failed.unwrap_or_else(|| dbcraft_i18n::tr("Connection lost").into());
+                self.log(key.0, LogKind::Error, why.clone());
+                self.sides.remove(&key);
+                self.open_tx.remove(&key);
+                for r in self
+                    .requests
+                    .values_mut()
+                    .filter(|r| r.conn == key.0 && r.session == key.1 && r.state == ReqState::Pending)
+                {
+                    r.state = ReqState::Failed(why.clone());
+                }
+            }
+        }
         let ids: Vec<ConnId> = self.workers.keys().copied().collect();
         for id in ids {
             let Some(w) = self.workers.get(&id) else { continue };
@@ -471,7 +618,7 @@ impl Session {
                 for r in self
                     .requests
                     .values_mut()
-                    .filter(|r| r.conn == id && r.state == ReqState::Pending)
+                    .filter(|r| r.conn == id && r.session == 0 && r.state == ReqState::Pending)
                 {
                     r.state = ReqState::Failed(dbcraft_i18n::tr("Connection lost").into());
                 }
@@ -548,6 +695,9 @@ impl Session {
                 }
                 if self.history.len() > KEEP {
                     self.history.drain(..self.history.len() - KEEP);
+                }
+                if *purpose == Purpose::Query {
+                    self.history_dirty = true;
                 }
             }
             _ => {}

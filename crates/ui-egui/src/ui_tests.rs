@@ -8,8 +8,34 @@ use crate::theme::ThemeMode;
 use dbcraft_i18n::Lang;
 
 const SCENES: &[&str] = &[
-    "empty", "main", "edits", "filter", "readonly", "live", "query", "complete", "mssql", "explain", "design", "ddl",
-    "connect", "ssh", "agents", "drop", "export", "palette", "jobs", "history", "log", "password", "settings", "tls",
+    "empty",
+    "main",
+    "edits",
+    "filter",
+    "readonly",
+    "live",
+    "query",
+    "complete",
+    "mssql",
+    "explain",
+    "design",
+    "ddl",
+    "connect",
+    "ssh",
+    "agents",
+    "drop",
+    "export",
+    "palette",
+    "jobs",
+    "history",
+    "log",
+    "password",
+    "settings",
+    "tls",
+    "opentx",
+    "saved",
+    "savequery",
+    "newrow",
 ];
 
 fn harness(scene: &str) -> Harness<'static, App> {
@@ -182,4 +208,299 @@ fn saving_a_connection_goes_through_the_engine() {
     steps(&mut h, 2);
     assert_eq!(h.state().s.conns.len(), before + 1);
     assert!(h.state().dialog.is_none());
+}
+
+fn data_tab<'a>(h: &'a Harness<'static, App>) -> Option<&'a crate::app::DataTab> {
+    match h.state().active_tab() {
+        Some(Tab::Data(d)) => Some(d),
+        _ => None,
+    }
+}
+
+fn start_edit(h: &mut Harness<'static, App>, cell: (usize, usize), typed: &str) {
+    if let Some(Tab::Data(d)) = h.state_mut().tabs.iter_mut().find(|t| matches!(t, Tab::Data(_))) {
+        d.cursor = Some(cell);
+    }
+    steps(h, 1);
+    h.key_press(Key::Enter);
+    steps(h, 2);
+    assert!(data_tab(h).is_some_and(|d| d.editing.is_some()), "Enter starts editing");
+    h.event(egui::Event::Text(typed.into()));
+    steps(h, 2);
+}
+
+fn click_at(h: &mut Harness<'static, App>, x: f32, y: f32) {
+    let pos = egui::pos2(x, y);
+    h.event(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+    }
+    steps(h, 3);
+}
+
+/// Enter keeps the value, a click on another cell keeps it too, Escape drops it.
+#[test]
+fn cell_edits_end_with_enter_or_a_click_and_escape_drops_them() {
+    let mut h = harness("main");
+    steps(&mut h, 2);
+    assert!(data_tab(&h).is_some_and(|d| d.pending() == 0));
+
+    start_edit(&mut h, (0, 2), "X");
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    let d = data_tab(&h);
+    assert!(d.is_some_and(|d| d.editing.is_none()), "Enter ends editing");
+    assert!(
+        d.is_some_and(|d| d
+            .edits
+            .get(&(0, 2))
+            .is_some_and(|v| v.as_deref().is_some_and(|v| v.ends_with('X')))),
+        "Enter keeps the value"
+    );
+
+    // Row 2, same column; then a click on row 4 (rows are 24 px from y = 217).
+    start_edit(&mut h, (1, 2), "Y");
+    click_at(&mut h, 600.0, 289.0);
+    let d = data_tab(&h);
+    assert!(
+        d.is_some_and(|d| d
+            .edits
+            .get(&(1, 2))
+            .is_some_and(|v| v.as_deref().is_some_and(|v| v.ends_with('Y')))),
+        "a click elsewhere keeps the value"
+    );
+    assert!(d.is_some_and(|d| d.editing.is_none() && d.cursor == Some((3, 2))));
+
+    start_edit(&mut h, (2, 2), "Z");
+    h.key_press(Key::Escape);
+    steps(&mut h, 2);
+    let d = data_tab(&h);
+    assert!(d.is_some_and(|d| d.editing.is_none() && !d.edits.contains_key(&(2, 2))));
+    assert!(d.is_some_and(|d| d.pending() == 2));
+}
+
+fn type_and(h: &mut Harness<'static, App>, text: &str, key: Key, modifiers: Modifiers) {
+    h.event(egui::Event::Text(text.into()));
+    steps(h, 1);
+    h.key_press_modifiers(modifiers, key);
+    steps(h, 2);
+}
+
+/// Tab moves through the cells of a new row (it used to jump to the menu bar), and cells
+/// left alone stay out of the INSERT so the server fills in auto values and defaults.
+#[test]
+fn tab_walks_a_new_row_and_unset_cells_get_server_defaults() {
+    let mut h = harness("main");
+    steps(&mut h, 2);
+    h.state_mut().run("data.addRow");
+    let n = data_tab(&h).map_or(0, |d| d.page_rows());
+    start_edit(&mut h, (n, 1), "42");
+    h.key_press(Key::Tab);
+    steps(&mut h, 2);
+    assert!(
+        data_tab(&h).is_some_and(|d| d.editing.as_ref().is_some_and(|(r, c, _)| (*r, *c) == (n, 2))),
+        "Tab continues in the next cell"
+    );
+    type_and(&mut h, "new", Key::Tab, Modifiers::NONE);
+    // Shift+Tab goes back, Tab forward again; the typed values stay.
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    steps(&mut h, 2);
+    assert!(data_tab(&h).is_some_and(|d| d.editing.as_ref().is_some_and(|(_, c, s)| *c == 2 && s == "new")));
+    h.key_press(Key::Tab);
+    steps(&mut h, 2);
+    type_and(&mut h, "19.90", Key::Enter, Modifiers::NONE);
+    let row = data_tab(&h)
+        .and_then(|d| d.new_rows.first().cloned())
+        .unwrap_or_default();
+    assert_eq!(row.get(1), Some(&Some(Some("42".to_string()))));
+    assert_eq!(row.get(2), Some(&Some(Some("new".to_string()))));
+    assert_eq!(row.get(3), Some(&Some(Some("19.90".to_string()))));
+    assert_eq!(row.first(), Some(&None), "id was never typed: auto value");
+
+    let changes = h.state().pending_changes().unwrap_or_default();
+    let insert = &changes["inserts"][0];
+    assert!(insert.is_object(), "{changes}");
+    assert!(
+        insert.get("id").is_none() && insert.get("created_at").is_none(),
+        "{insert}"
+    );
+    assert_eq!(insert["customer_id"], "42");
+    // The preview shows only the set columns, and the demo database accepts the INSERT.
+    h.state_mut().run("data.apply");
+    steps(&mut h, 2);
+    assert!(
+        matches!(&h.state().dialog, Some(Dialog::ApplyEdits { sql, .. })
+            if sql.iter().any(|s| s.starts_with("INSERT INTO `orders` (`customer_id`, `status`, `total`) VALUES"))),
+        "{:?}",
+        h.state().dialog.as_ref().map(|_| "other dialog")
+    );
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    settle(&mut h);
+    assert!(data_tab(&h).is_some_and(|d| d.pending() == 0 && d.new_rows.is_empty()));
+    assert!(
+        !h.state().s.log.iter().any(|l| l.text.contains("cannot be null")),
+        "no NULL sent for defaulted columns"
+    );
+}
+
+#[test]
+fn date_cells_get_a_calendar_that_keeps_the_time() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness("main");
+    steps(&mut h, 2);
+    // Column 5 of orders is created_at (DATETIME).
+    let before = data_tab(&h)
+        .and_then(|d| d.rows.as_ref())
+        .and_then(|rs| rs.rows.first())
+        .and_then(|r| r.get(5))
+        .map(|v| v.display())
+        .unwrap_or_default();
+    start_edit(&mut h, (0, 5), "");
+    assert!(h.query_by_label("Now").is_some(), "the calendar is open");
+    // A real mouse click on the day (the field loses focus to the calendar and gets it back).
+    let day = h.get_by_label("15").rect().center();
+    click_at(&mut h, day.x, day.y);
+    let editing = data_tab(&h).and_then(|d| d.editing.clone());
+    assert!(
+        editing.as_ref().is_some_and(|(_, _, s)| s.get(7..11) == Some("-15 ")),
+        "picking a day keeps the edit open and sets the day: {editing:?} (button at {day:?})"
+    );
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    let v = data_tab(&h)
+        .and_then(|d| d.edits.get(&(0, 5)).cloned())
+        .flatten()
+        .unwrap_or_default();
+    let state = data_tab(&h).map(|d| (d.editing.clone(), d.edits.clone()));
+    assert_eq!(v.get(8..10), Some("15"), "Enter keeps the picked day: {v} {state:?}");
+    assert_eq!(v.get(..8), before.get(..8), "same month as before: {v} / {before}");
+    assert_eq!(v.get(10..), before.get(10..), "the time stays: {v} / {before}");
+}
+
+#[test]
+fn refreshing_a_database_loads_its_objects_again() {
+    let mut h = harness("main");
+    let key = (2, "shop".to_string(), String::new());
+    assert!(h.state().s.cache.objects.contains_key(&key));
+    h.state_mut().refresh_db(2, "shop");
+    assert!(!h.state().s.cache.objects.contains_key(&key));
+    steps(&mut h, 1);
+    settle(&mut h);
+    assert!(
+        h.state().s.cache.objects.contains_key(&key),
+        "the open tree node loads it again"
+    );
+}
+
+#[test]
+fn every_query_tab_has_its_own_session() {
+    let mut h = harness("main");
+    h.state_mut().open_query(2, "shop".into(), "SELECT 1".into());
+    h.state_mut().open_query(2, "shop".into(), "SELECT 2".into());
+    let sessions: Vec<u32> = h
+        .state()
+        .tabs
+        .iter()
+        .filter_map(|t| match t {
+            Tab::Query(q) => Some(q.session),
+            _ => None,
+        })
+        .collect();
+    assert!(sessions.len() >= 3 && !sessions.contains(&0), "{sessions:?}");
+    let mut unique = sessions.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), sessions.len());
+}
+
+#[test]
+fn closing_a_tab_with_an_open_transaction_asks_and_rolls_back() {
+    let mut h = harness("opentx");
+    steps(&mut h, 2);
+    assert!(
+        matches!(&h.state().dialog, Some(Dialog::OpenTransaction { targets, .. }) if targets.len() == 1),
+        "the tab must not close silently"
+    );
+    let tabs_before = h.state().tabs.len();
+    use egui_kittest::kittest::Queryable;
+    h.get_by_label("Discard changes").click();
+    steps(&mut h, 2);
+    assert!(h.state().dialog.is_none());
+    assert_eq!(h.state().tabs.len(), tabs_before - 1);
+    assert!(h.state().all_open_transactions().is_empty());
+    assert!(h.state().s.log.iter().any(|l| l.text.starts_with("ROLLBACK")));
+}
+
+#[test]
+fn a_selection_runs_on_its_own() {
+    let mut h = harness("main");
+    let text = "SELECT 1;\nSELECT id FROM orders LIMIT 3;\nSELECT 3;";
+    h.state_mut().open_query(2, "shop".into(), text.into());
+    if let Some(Tab::Query(q)) = h.state_mut().tabs.last_mut() {
+        let a = text.find("SELECT id").unwrap_or(0);
+        let b = text.find("SELECT 3").unwrap_or(0) - 1;
+        q.selection = Some((a, b));
+    }
+    h.state_mut().run("query.run");
+    settle(&mut h);
+    assert!(
+        matches!(h.state().tabs.last(), Some(Tab::Query(q)) if q.results.len() == 1 && q.results[0].rows.rows.len() == 3),
+        "only the selected statement runs"
+    );
+}
+
+#[test]
+fn ctrl_s_saves_a_query_and_the_tree_shows_it() {
+    let mut h = harness("savequery");
+    steps(&mut h, 2);
+    assert!(matches!(h.state().dialog, Some(Dialog::SaveQuery { .. })));
+    if let Some(Dialog::SaveQuery { name, .. }) = h.state_mut().dialog.as_mut() {
+        *name = "Kunden in Österreich".into();
+    }
+    use egui_kittest::kittest::Queryable;
+    h.get_by_label("Save").click();
+    steps(&mut h, 3);
+    assert!(h.state().dialog.is_none());
+    assert_eq!(h.state().s.saved.len(), 1);
+    assert!(
+        matches!(h.state().active_tab(), Some(Tab::Query(q)) if q.saved_id.is_some() && q.title == "Kunden in Österreich")
+    );
+    // The tree lists it below the connection.
+    assert!(h.query_by_label("Kunden in Österreich").is_some());
+    // A second Ctrl+S updates instead of asking again.
+    let active = h.state().active;
+    if let Some(Tab::Query(q)) = h.state_mut().tabs.get_mut(active) {
+        q.text = "SELECT 2".into();
+    }
+    h.state_mut().run("app.save");
+    steps(&mut h, 2);
+    assert!(h.state().dialog.is_none());
+    assert_eq!(h.state().s.saved.first().map(|q| q.sql.as_str()), Some("SELECT 2"));
+}
+
+#[test]
+fn completion_loads_the_columns_of_tables_in_the_text() {
+    let mut h = harness("empty");
+    h.state_mut().connect(2);
+    settle(&mut h);
+    h.state_mut().open_query(
+        2,
+        "shop".into(),
+        "SELECT em FROM products p JOIN customers c ON 1 = 1".into(),
+    );
+    settle(&mut h);
+    let app = h.state();
+    assert!(
+        app.table(&crate::app::ObjRef::new(2, "shop", "", "customers"))
+            .is_some()
+    );
+    assert!(app.table(&crate::app::ObjRef::new(2, "shop", "", "products")).is_some());
+    let names = app.completion_names();
+    assert!(names.iter().any(|(n, k)| n == "email" && *k == "column"));
 }

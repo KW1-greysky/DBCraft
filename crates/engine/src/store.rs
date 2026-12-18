@@ -83,11 +83,50 @@ pub enum PasswordStore {
     Vault,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     #[serde(default)]
     pub password_store: PasswordStore,
+    /// Keep the query history across restarts (it may contain data in SQL text).
+    #[serde(default = "yes")]
+    pub keep_history: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            password_store: PasswordStore::default(),
+            keep_history: true,
+        }
+    }
+}
+
+/// A query saved under a name, per connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedQuery {
+    pub id: u32,
+    pub conn: dbcraft_core::ConnId,
+    pub name: String,
+    #[serde(default)]
+    pub db: String,
+    pub sql: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct QueriesFile {
+    version: u32,
+    queries: Vec<SavedQuery>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct HistoryFile {
+    version: u32,
+    entries: Vec<crate::HistoryEntry>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -135,6 +174,42 @@ impl Store {
         })
         .map_err(std::io::Error::other)?;
         write_private(&self.dir.join("connections.json"), text.as_bytes())
+    }
+
+    pub fn load_queries(&self) -> Vec<SavedQuery> {
+        read(&self.dir.join("queries.json"))
+            .and_then(|t| serde_json::from_str::<QueriesFile>(&t).ok())
+            .map(|f| f.queries)
+            .unwrap_or_default()
+    }
+
+    pub fn save_queries(&self, q: &[SavedQuery]) -> std::io::Result<()> {
+        let text = serde_json::to_string_pretty(&QueriesFile {
+            version: 1,
+            queries: q.to_vec(),
+        })
+        .map_err(std::io::Error::other)?;
+        write_private(&self.dir.join("queries.json"), text.as_bytes())
+    }
+
+    pub fn load_history(&self) -> Vec<crate::HistoryEntry> {
+        read(&self.dir.join("history.json"))
+            .and_then(|t| serde_json::from_str::<HistoryFile>(&t).ok())
+            .map(|f| f.entries)
+            .unwrap_or_default()
+    }
+
+    pub fn save_history(&self, entries: &[crate::HistoryEntry]) -> std::io::Result<()> {
+        let text = serde_json::to_string(&HistoryFile {
+            version: 1,
+            entries: entries.to_vec(),
+        })
+        .map_err(std::io::Error::other)?;
+        write_private(&self.dir.join("history.json"), text.as_bytes())
+    }
+
+    pub fn delete_history(&self) {
+        let _ = std::fs::remove_file(self.dir.join("history.json"));
     }
 
     pub fn load_settings(&self) -> Settings {
@@ -192,6 +267,7 @@ mod tests {
         assert_eq!(store.load_connections()?, vec![real]);
         let s = Settings {
             password_store: PasswordStore::Vault,
+            keep_history: false,
         };
         store.save_settings(&s).map_err(|e| e.to_string())?;
         assert_eq!(store.load_settings(), s);

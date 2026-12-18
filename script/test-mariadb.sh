@@ -90,8 +90,14 @@ case "${1:-}" in
   start) start ;;
   stop) stop ;;
   test)
-    start >/dev/null
-    trap stop EXIT
+    # A server that was already running (e.g. started for trying the app) stays running;
+    # only a server started here is stopped again.
+    if [ -S "$SOCK" ]; then
+      echo "using the running test server (it keeps running)"
+    else
+      start >/dev/null
+      trap stop EXIT
+    fi
     DBCRAFT_TEST_MYSQL=$URL cargo test --workspace mysql -- --test-threads=4
     ;;
   *) echo "usage: $0 start|stop|test"; exit 2 ;;

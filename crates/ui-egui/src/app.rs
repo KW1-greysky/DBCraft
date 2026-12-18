@@ -91,6 +91,10 @@ impl Tab {
     }
 }
 
+/// A cell of a new row: `None` = not set (the server fills in its default or auto value,
+/// the column is left out of the INSERT), `Some(None)` = NULL, `Some(Some(text))` = a value.
+pub type NewCell = Option<Option<String>>;
+
 pub struct DataTab {
     pub obj: ObjRef,
     pub page: u64,
@@ -102,7 +106,8 @@ pub struct DataTab {
     pub sort: Option<(usize, bool)>,
     /// Changed cells: (row in page, column) -> new value (`None` = NULL).
     pub edits: BTreeMap<(usize, usize), Option<String>>,
-    pub new_rows: Vec<Vec<Option<String>>>,
+    /// Rows to insert, one cell per column (see [`NewCell`]).
+    pub new_rows: Vec<Vec<NewCell>>,
     /// Rows of the page marked for deletion.
     pub deleted: BTreeSet<usize>,
     /// Cell cursor in display rows (page rows first, then new rows).
@@ -189,6 +194,8 @@ pub struct Completion {
 
 pub struct QueryTab {
     pub conn: ConnId,
+    /// The tab's own server connection (engine query session).
+    pub session: u32,
     pub db: String,
     pub title: String,
     pub text: String,
@@ -205,6 +212,14 @@ pub struct QueryTab {
     /// Share of the height the editor takes.
     pub split: f32,
     pub result_cursor: Option<(u64, usize)>,
+    /// Selected text (byte range) of the last frame; Ctrl+Enter runs it.
+    pub selection: Option<(usize, usize)>,
+    /// Row limit per result.
+    pub max_rows: u64,
+    /// The saved query this tab shows (Ctrl+S updates it).
+    pub saved_id: Option<u32>,
+    /// Hash of the text whose tables were last loaded for completion.
+    pub scanned: u64,
 }
 
 impl QueryTab {
@@ -223,6 +238,11 @@ impl QueryTab {
             autocommit: true,
             split: 0.48,
             result_cursor: None,
+            session: 0,
+            selection: None,
+            max_rows: 1000,
+            saved_id: None,
+            scanned: 0,
         }
     }
 }
@@ -421,6 +441,14 @@ pub enum ExportFormat {
     Sql,
 }
 
+/// What to do after an open transaction was committed or rolled back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterTx {
+    CloseTab(usize),
+    Disconnect(ConnId),
+    Quit,
+}
+
 pub enum Dialog {
     Connection(Box<ConnForm>),
     ApplyEdits {
@@ -457,11 +485,21 @@ pub enum Dialog {
         error: Option<String>,
     },
     Settings(Box<SettingsForm>),
+    /// Transactions are open where something is about to close.
+    OpenTransaction {
+        targets: Vec<(ConnId, u32)>,
+        then: AfterTx,
+    },
+    SaveQuery {
+        tab: usize,
+        name: String,
+    },
 }
 
 /// The settings dialog's fields.
 pub struct SettingsForm {
     pub store: dbcraft_engine::store::PasswordStore,
+    pub keep_history: bool,
     pub new_master: String,
     pub repeat: String,
     pub error: Option<String>,
@@ -485,6 +523,7 @@ pub struct App {
     pub expanded: HashSet<String>,
     pub tree_sel: Option<String>,
     pub tree_filter: String,
+    pub history_filter: String,
     /// Tree data being loaded: request -> tree key; and errors per key.
     pub loading: HashMap<u64, String>,
     pub load_errors: HashMap<String, String>,
@@ -526,6 +565,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     u("query.stop", "Stop query", None),
     u("query.explain", "Explain", Some("Ctrl+E")),
     u("query.complete", "Complete name", Some("Ctrl+Space")),
+    u("query.save", "Save query…", Some("Ctrl+S")),
+    u("history.clear", "Clear query history", None),
     u("tx.commit", "Commit", None),
     u("tx.rollback", "Rollback", None),
     u("data.refresh", "Refresh", Some("F5")),
@@ -650,6 +691,7 @@ impl App {
             expanded: HashSet::new(),
             tree_sel: None,
             tree_filter: String::new(),
+            history_filter: String::new(),
             loading: HashMap::new(),
             load_errors: HashMap::new(),
             follow: HashMap::new(),
@@ -756,7 +798,8 @@ impl App {
             _ => false,
         };
         let running = matches!(tab, Some(Tab::Query(q)) if q.req.is_some());
-        let tx = matches!(tab, Some(Tab::Query(q)) if self.s.open_tx.get(&q.conn).copied().unwrap_or(false));
+        let tx =
+            matches!(tab, Some(Tab::Query(q)) if self.s.open_tx.get(&(q.conn, q.session)).copied().unwrap_or(false));
         let sel_conn = self.selected_conn();
         match id {
             "conn.edit" => sel_conn.is_some(),
@@ -765,6 +808,8 @@ impl App {
             "query.new" => !self.s.conns.is_empty(),
             "query.run" | "query.runAll" | "query.explain" | "query.complete" => query && !running,
             "query.stop" => running,
+            "query.save" => query,
+            "history.clear" => !self.s.history.is_empty(),
             "tx.commit" | "tx.rollback" => tx && !running,
             "data.refresh" | "data.filter" | "data.prevPage" | "data.nextPage" => data,
             "data.addRow" | "data.deleteRow" | "data.setNull" => editable_data,
@@ -793,6 +838,14 @@ impl App {
             }
             "conn.disconnect" => {
                 if let Some(i) = self.selected_conn() {
+                    let open: Vec<(ConnId, u32)> = self.s.open_transactions(i).into_iter().map(|s| (i, s)).collect();
+                    if !open.is_empty() {
+                        self.dialog = Some(Dialog::OpenTransaction {
+                            targets: open,
+                            then: AfterTx::Disconnect(i),
+                        });
+                        return;
+                    }
                     self.exec("conn.disconnect", json!({"conn": i}));
                     self.expanded.retain(|k| !k.starts_with(&format!("c/{i}")));
                     self.load_errors.retain(|k, _| !k.starts_with(&format!("c/{i}")));
@@ -823,9 +876,44 @@ impl App {
                 }
             }
             "query.complete" => self.open_completion(true),
+            "query.save" => {
+                let saved = match self.tabs.get(self.active) {
+                    Some(Tab::Query(q)) => Some((q.saved_id, q.title.clone(), q.conn, q.db.clone(), q.text.clone())),
+                    _ => None,
+                };
+                match saved {
+                    Some((Some(id), title, conn, db, sql)) => {
+                        let p = json!({"id": id, "conn": conn, "name": title, "db": db, "sql": sql});
+                        if self.exec("saved.save", p).is_some() {
+                            self.notify(trf("Query {name} saved", &[("name", &title)]));
+                        }
+                    }
+                    Some((None, title, ..)) => {
+                        self.dialog = Some(Dialog::SaveQuery {
+                            tab: self.active,
+                            name: title,
+                        });
+                    }
+                    None => {}
+                }
+            }
+            "app.save" => {
+                let id = match self.active_tab() {
+                    Some(Tab::Data(_)) => "data.apply",
+                    Some(Tab::Query(_)) => "query.save",
+                    Some(Tab::Design(_)) => "design.save",
+                    None => "",
+                };
+                if !id.is_empty() && self.enabled(id) {
+                    self.run(id);
+                }
+            }
+            "history.clear" => {
+                self.exec("history.clear", json!({}));
+            }
             "tx.commit" | "tx.rollback" => {
                 if let Some(Tab::Query(q)) = self.tabs.get(self.active) {
-                    let p = json!({"conn": q.conn, "db": q.db});
+                    let p = json!({"conn": q.conn, "session": q.session, "db": q.db});
                     if let Some(req) = self.exec(id, p).and_then(|r| r.get("request").and_then(Json::as_u64))
                         && let Some(Tab::Query(q)) = self.tabs.get_mut(self.active)
                     {
@@ -896,7 +984,7 @@ impl App {
                     } else if row >= d.page_rows() {
                         let n = d.page_rows();
                         if let Some(c) = d.new_rows.get_mut(row - n).and_then(|r| r.get_mut(col)) {
-                            *c = None;
+                            *c = Some(None);
                         }
                     } else {
                         d.edits.insert((row, col), None);
@@ -1054,12 +1142,23 @@ impl App {
             "app.settings" => {
                 self.dialog = Some(Dialog::Settings(Box::new(SettingsForm {
                     store: self.s.settings.password_store,
+                    keep_history: self.s.settings.keep_history,
                     new_master: String::new(),
                     repeat: String::new(),
                     error: None,
                 })))
             }
-            "app.quit" => self.quit_requested = true,
+            "app.quit" => {
+                let open = self.all_open_transactions();
+                if open.is_empty() {
+                    self.quit_requested = true;
+                } else {
+                    self.dialog = Some(Dialog::OpenTransaction {
+                        targets: open,
+                        then: AfterTx::Quit,
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -1134,14 +1233,79 @@ impl App {
         let cursor = text.len();
         let mut q = QueryTab::new(conn, db, title, text);
         q.cursor = cursor;
+        // Each query tab gets its own server connection (opened on the first run).
+        q.session = self
+            .exec("session.new", json!({"conn": conn}))
+            .and_then(|r| r.get("session").and_then(Json::as_u64))
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
         self.tabs.push(Tab::Query(q));
         self.active = self.tabs.len() - 1;
     }
 
+    /// Open a saved query in a new tab (or switch to the tab that shows it).
+    pub fn open_saved(&mut self, id: u32) {
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| matches!(t, Tab::Query(q) if q.saved_id == Some(id)))
+        {
+            self.active = i;
+            return;
+        }
+        let Some(q) = self.s.saved.iter().find(|q| q.id == id).cloned() else {
+            return;
+        };
+        let db = if q.db.is_empty() {
+            self.conn(q.conn).map(|c| c.database.clone()).unwrap_or_default()
+        } else {
+            q.db.clone()
+        };
+        self.open_query(q.conn, db, q.sql.clone());
+        if let Some(Tab::Query(t)) = self.tabs.get_mut(self.active) {
+            t.title = q.name.clone();
+            t.saved_id = Some(id);
+        }
+    }
+
+    /// Open transactions of every connection and session.
+    pub fn all_open_transactions(&self) -> Vec<(ConnId, u32)> {
+        let mut v: Vec<(ConnId, u32)> = self
+            .s
+            .open_tx
+            .iter()
+            .filter(|(_, open)| **open)
+            .map(|(k, _)| *k)
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
     pub fn close_tab(&mut self, i: usize) {
+        // A query tab with an open transaction asks first (commit or roll back).
+        if let Some(Tab::Query(q)) = self.tabs.get(i)
+            && self.s.open_tx.get(&(q.conn, q.session)).copied().unwrap_or(false)
+        {
+            self.dialog = Some(Dialog::OpenTransaction {
+                targets: vec![(q.conn, q.session)],
+                then: AfterTx::CloseTab(i),
+            });
+            return;
+        }
+        self.close_tab_now(i);
+    }
+
+    /// Close without asking; a query tab's session (server connection) closes too.
+    pub fn close_tab_now(&mut self, i: usize) {
         if i < self.tabs.len() {
             if self.tabs.get(i).is_some_and(Tab::dirty) {
                 self.notify(tr("Closed a tab with unsaved changes (asking first comes in M4)"));
+            }
+            if let Some(Tab::Query(q)) = self.tabs.get(i)
+                && q.session != 0
+            {
+                let p = json!({"conn": q.conn, "session": q.session});
+                self.exec("session.close", p);
             }
             self.tabs.remove(i);
             if self.active >= self.tabs.len() {
@@ -1191,9 +1355,9 @@ impl App {
                     .columns
                     .iter()
                     .zip(row)
-                    // Auto-increment columns left empty are filled by the server.
-                    .filter(|(c, v)| !(c.auto && v.is_none()))
-                    .map(|(c, v)| (c.name.clone(), text(v)))
+                    // Cells not set are left out: the server fills in the auto value or default
+                    // (or says which column needs a value).
+                    .filter_map(|(c, v)| v.as_ref().map(|v| (c.name.clone(), text(v))))
                     .collect();
                 Json::Object(m)
             })
@@ -1211,9 +1375,20 @@ impl App {
             return;
         };
         q.completion = None;
+        // A selection runs as it is (all its statements); else the statement at the cursor.
+        let selected = q
+            .selection
+            .filter(|(a, b)| b > a)
+            .and_then(|(a, b)| q.text.get(a..b))
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_string);
+        let (sql, all) = match selected {
+            Some(t) if !all => (t, true),
+            _ => (q.text.clone(), all),
+        };
         let p = json!({
-            "conn": q.conn, "db": q.db, "sql": q.text, "all": all, "cursor": q.cursor,
-            "explain": explain, "autocommit": q.autocommit,
+            "conn": q.conn, "session": q.session, "db": q.db, "sql": sql, "all": all, "cursor": q.cursor,
+            "explain": explain, "autocommit": q.autocommit, "maxRows": q.max_rows,
         });
         match self.s.execute("query.run", &p) {
             Ok(r) => {

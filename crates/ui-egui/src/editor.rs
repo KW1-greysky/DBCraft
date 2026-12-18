@@ -113,7 +113,7 @@ pub fn update_completion(q: &mut QueryTab, names: &[(String, &'static str)], for
 pub fn query_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
     let i = app.active;
     let Some(Tab::Query(q)) = app.tabs.get(i) else { return };
-    let (qconn, qdb, running) = (q.conn, q.db.clone(), q.req.is_some());
+    let (qconn, qdb, running, session) = (q.conn, q.db.clone(), q.req.is_some(), q.session);
     let Some(conn) = app.conn(qconn).cloned() else {
         return;
     };
@@ -125,7 +125,6 @@ pub fn query_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
             vec![qdb]
         }
     };
-    let demo = app.s.server(conn.id).is_some_and(|i| i.demo);
 
     // Toolbar.
     egui::Frame::new().inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
@@ -150,7 +149,7 @@ pub fn query_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                 icons::show(ui, Icon::Database, 14.0, t.text_muted);
                 egui::ComboBox::from_id_salt(("db", i))
                     .selected_text(q.db.clone())
-                    .width(140.0)
+                    .width(120.0)
                     .show_ui(ui, |ui| {
                         for db in &databases {
                             ui.selectable_value(&mut q.db, db.clone(), db);
@@ -163,26 +162,45 @@ pub fn query_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                 if widgets::segmented(ui, t, &mut auto, &[(true, tr("Auto-commit")), (false, tr("Manual"))]) {
                     q.autocommit = auto;
                 }
-            }
-            let tx = app.s.open_tx.get(&conn.id).copied().unwrap_or(false);
-            if tx {
                 ui.add_space(6.0);
-                widgets::badge(ui, t, tr("Transaction open"), t.warning);
-                if icons::tool(ui, t, Icon::Check, tr("Commit"), !running).clicked() {
+                let limit_label = trf("Max. {n} rows", &[("n", &crate::view::group_digits(q.max_rows))]);
+                egui::ComboBox::from_id_salt(("limit", i))
+                    .selected_text(limit_label)
+                    .width(130.0)
+                    .show_ui(ui, |ui| {
+                        for n in [100u64, 1000, 10_000, 100_000] {
+                            let label = trf("Max. {n} rows", &[("n", &crate::view::group_digits(n))]);
+                            ui.selectable_value(&mut q.max_rows, n, label);
+                        }
+                    })
+                    .response
+                    .on_hover_text(tr("Rows per result; more are cut off and marked"));
+            }
+            let tx = app.s.open_tx.get(&(conn.id, session)).copied().unwrap_or(false);
+            if tx {
+                // The status bar says "Transaction open"; here only the two actions, highlighted,
+                // as icon buttons (tooltip and accessible name carry the text) so the row fits.
+                ui.add_space(6.0);
+                if icons::button_ex(ui, t, Icon::Check, tr("Commit"), true, !running).clicked() {
                     app.run("tx.commit");
                 }
-                if icons::tool(ui, t, Icon::Undo, tr("Rollback"), !running).clicked() {
+                if icons::button_ex(ui, t, Icon::Undo, tr("Rollback"), true, !running).clicked() {
                     app.run("tx.rollback");
                 }
             }
+            // Connection name, demo notice and production warning are in the status bar too;
+            // here dialect and production badge only when there is room, never overlapping.
+            let room = if conn.production { 125.0 } else { 50.0 };
+            if ui.available_width() < room {
+                return;
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                widgets::badge(ui, t, d.name(), t.accent);
-                ui.label(widgets::muted(t, &conn.name).size(12.0));
+                widgets::badge(ui, t, d.name(), t.accent).on_hover_text(trf(
+                    "{name} · {kind}",
+                    &[("name", &conn.name), ("kind", conn.kind.label())],
+                ));
                 if conn.production {
                     widgets::badge(ui, t, tr("PRODUCTION"), t.danger);
-                }
-                if demo {
-                    widgets::badge(ui, t, tr("demo database"), t.warning);
                 }
             });
         });
@@ -277,6 +295,9 @@ pub fn query_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                     let _ = (*out.response).clone().accessible_name(tr("SQL editor"));
                     if let Some(r) = out.cursor_range {
                         q.cursor = char_to_byte(&q.text, r.primary.index.into());
+                        // Remember a selection for "run selection".
+                        let other = char_to_byte(&q.text, r.secondary.index.into());
+                        q.selection = (other != q.cursor).then(|| (q.cursor.min(other), q.cursor.max(other)));
                         if q.completion.is_some() {
                             let pos = out.galley.pos_from_cursor(r.primary);
                             popup_at = Some(out.galley_pos + pos.left_bottom().to_vec2() + vec2(0.0, 2.0));

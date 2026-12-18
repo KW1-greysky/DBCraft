@@ -116,8 +116,17 @@ pub fn update(path: &ObjectPath, d: Dialect, set: &[(&str, &Value)], keys: &[(&s
     b.done()
 }
 
+/// INSERT of the given columns; columns not listed get their server default (or auto value).
 pub fn insert(path: &ObjectPath, d: Dialect, values: &[(&str, &Value)]) -> Stmt {
     let mut b = Builder::new(d);
+    if values.is_empty() {
+        let rest = match d {
+            Dialect::MySql => "() VALUES ()",
+            Dialect::MsSql => "DEFAULT VALUES",
+        };
+        b.text(&format!("INSERT INTO {} {rest}", table_name(path, d)));
+        return b.done();
+    }
     let cols: Vec<String> = values.iter().map(|(n, _)| quote_ident(n, d)).collect();
     b.text(&format!(
         "INSERT INTO {} ({}) VALUES (",

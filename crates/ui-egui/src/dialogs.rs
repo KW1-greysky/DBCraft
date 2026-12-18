@@ -1150,7 +1150,7 @@ impl App {
     }
 
     fn structure_dialog(&mut self, ui: &mut Ui, t: &Tokens, d: &mut Dialog) -> Outcome {
-        let Dialog::Structure { op, typed } = d else {
+        let Dialog::Structure { op, typed, checked } = d else {
             return Outcome::Close;
         };
         let Some(conn) = self.conn(op.conn()).cloned() else {
@@ -1289,6 +1289,14 @@ impl App {
                 te.labelled_by(l);
             }
             ok &= *typed == target;
+        } else if conn.production {
+            // Renaming a live table breaks whatever uses it: checked by hand, like the designer.
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                widgets::badge(ui, t, tr("PRODUCTION"), t.danger);
+                ui.checkbox(checked, tr("I have checked the statements"));
+            });
+            ok &= *checked;
         }
         ui.add_space(14.0);
         let mut out = Outcome::Keep;
@@ -1310,8 +1318,8 @@ impl App {
                 }
             });
         });
-        // Enter only for changes that delete nothing.
-        if ok && !op.destructive() && ui.input(|i| i.key_pressed(Key::Enter)) {
+        // Enter only for changes that delete nothing, and never on production connections.
+        if ok && !op.destructive() && !conn.production && ui.input(|i| i.key_pressed(Key::Enter)) {
             go = true;
         }
         if go {

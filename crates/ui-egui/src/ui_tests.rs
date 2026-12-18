@@ -621,6 +621,34 @@ fn the_value_editor_protects_binary_data_and_edits_text() {
     assert!(matches!(&h.state().dialog, Some(Dialog::Value(v)) if v.text.contains('\n')));
 }
 
+/// "Refresh" in the tree (or DDL on another table) drops the table description: a data tab
+/// with pending changes describes again but keeps its page, so the changes stay on their rows.
+#[test]
+fn pending_changes_keep_their_page_when_the_schema_reloads() {
+    let mut h = harness("edits");
+    steps(&mut h, 2);
+    h.state_mut().dialog = None;
+    let before = data_tab(&h).map(|d| (d.edits.clone(), d.new_rows.len(), d.deleted.clone()));
+    let pages = |h: &Harness<'static, App>| {
+        h.state()
+            .s
+            .log
+            .iter()
+            .filter(|l| l.text.starts_with("SELECT * FROM `orders`"))
+            .count()
+    };
+    let loaded = pages(&h);
+    assert!(loaded > 0, "page loads show in the log (else this test proves nothing)");
+    h.state_mut().refresh_db(2, "shop");
+    steps(&mut h, 2);
+    settle(&mut h);
+    let orders = crate::app::ObjRef::new(2, "shop", "", "orders");
+    assert!(h.state().table(&orders).is_some(), "described again");
+    assert_eq!(pages(&h), loaded, "no new page under pending changes");
+    let after = data_tab(&h).map(|d| (d.edits.clone(), d.new_rows.len(), d.deleted.clone()));
+    assert_eq!(after, before);
+}
+
 /// Pending grid changes are kept by column position: no structure change under them.
 #[test]
 fn structure_changes_wait_for_pending_grid_changes() {
@@ -693,6 +721,38 @@ fn renaming_a_table_from_the_tree() {
             .notice
             .as_ref()
             .is_some_and(|(n, _)| n.contains("renamed to orders_2026")),
+        "{:?}",
+        h.state().notice
+    );
+}
+
+/// On a production connection a rename needs the checkbox; Enter does nothing.
+#[test]
+fn renaming_on_production_needs_the_check() {
+    let mut h = harness("main");
+    h.state_mut().structure(crate::app::StructOp::Rename {
+        obj: crate::app::ObjRef::new(1, "shop", "", "orders"),
+        name: "orders_old".into(),
+    });
+    steps(&mut h, 3);
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    assert!(
+        matches!(h.state().dialog, Some(Dialog::Structure { .. })),
+        "Enter does not rename on production"
+    );
+    use egui_kittest::kittest::Queryable;
+    h.get_by_label("I have checked the statements").click();
+    steps(&mut h, 2);
+    h.get_by_label("Rename").click();
+    steps(&mut h, 2);
+    settle(&mut h);
+    assert!(h.state().dialog.is_none());
+    assert!(
+        h.state()
+            .notice
+            .as_ref()
+            .is_some_and(|(n, _)| n.contains("renamed to orders_old")),
         "{:?}",
         h.state().notice
     );

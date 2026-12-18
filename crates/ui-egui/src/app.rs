@@ -304,7 +304,21 @@ impl DesignTab {
 
     pub fn changed(&self) -> bool {
         if self.is_new {
-            return !self.design.columns.is_empty();
+            // A new table starts with its id column only: that alone is no change yet.
+            let only_id = self.design.columns.len() == 1
+                && self
+                    .design
+                    .columns
+                    .first()
+                    .is_some_and(|c| c.column.name == "id" && c.column.pk && c.column.auto);
+            let d = &self.design;
+            let untouched = d.path.table.trim().is_empty()
+                && (d.columns.is_empty() || only_id)
+                && d.indexes.is_empty()
+                && d.foreign_keys.is_empty()
+                && d.checks.is_empty()
+                && d.comment.is_empty();
+            return !untouched;
         }
         self.original
             .as_ref()
@@ -535,6 +549,8 @@ pub enum Dialog {
         op: StructOp,
         /// The name typed to confirm (destructive changes on production connections).
         typed: String,
+        /// "I have checked the statements" (other changes on production connections).
+        checked: bool,
     },
     Export {
         obj: ObjRef,
@@ -1449,6 +1465,7 @@ impl App {
         self.dialog = Some(Dialog::Structure {
             op,
             typed: String::new(),
+            checked: false,
         });
     }
 

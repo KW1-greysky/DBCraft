@@ -231,18 +231,25 @@ impl App {
     }
 
     fn load_tabs(&mut self) {
-        // A data tab whose table description is gone (the engine drops it after DDL) loads the
-        // description and its page again.
-        let missing: Vec<usize> = self
+        // A data tab whose table description is gone (the engine drops it after DDL in the same
+        // database, "Refresh" in the tree drops it too) loads the description and its page
+        // again. With pending changes only the description: they are kept by row position, a
+        // new page would put them on other rows (its own table cannot change meanwhile).
+        let missing: Vec<(usize, ObjRef, bool)> = self
             .tabs
             .iter()
             .enumerate()
-            .filter(|(_, t)| matches!(t, Tab::Data(d) if !d.stale && d.req.is_none() && d.error.is_none()))
-            .filter(|(_, t)| matches!(t, Tab::Data(d) if self.table(&d.obj).is_none()))
-            .map(|(i, _)| i)
+            .filter_map(|(i, t)| match t {
+                Tab::Data(d) if !d.stale && d.req.is_none() && d.error.is_none() && self.table(&d.obj).is_none() => {
+                    Some((i, d.obj.clone(), d.pending() > 0))
+                }
+                _ => None,
+            })
             .collect();
-        for i in missing {
-            if let Some(Tab::Data(d)) = self.tabs.get_mut(i) {
+        for (i, obj, pending) in missing {
+            if pending {
+                self.describe(&obj);
+            } else if let Some(Tab::Data(d)) = self.tabs.get_mut(i) {
                 d.stale = true;
             }
         }
@@ -643,6 +650,9 @@ impl App {
             }
         }
         if let StructOp::DropDb { conn, name } | StructOp::NewDb { conn, name, .. } = op {
+            // The engine forgot only the database list: a database created again under the
+            // same name must not show the old objects.
+            self.refresh_db(*conn, name.trim());
             let key = format!("c/{conn}/{}", name.trim());
             self.expanded.retain(|k| !k.starts_with(&key));
             if self.tree_sel.as_deref().is_some_and(|k| k.starts_with(&key)) {
@@ -934,6 +944,7 @@ impl App {
                 self.dialog = Some(Dialog::Structure {
                     op: StructOp::DropTable(live("orders")),
                     typed: "ord".into(),
+                    checked: false,
                 });
             }
             "live" => {

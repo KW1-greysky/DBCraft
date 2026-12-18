@@ -35,6 +35,7 @@ const SCENES: &[&str] = &[
     "opentx",
     "saved",
     "savequery",
+    "newrow",
 ];
 
 fn harness(scene: &str) -> Harness<'static, App> {
@@ -281,6 +282,120 @@ fn cell_edits_end_with_enter_or_a_click_and_escape_drops_them() {
     let d = data_tab(&h);
     assert!(d.is_some_and(|d| d.editing.is_none() && !d.edits.contains_key(&(2, 2))));
     assert!(d.is_some_and(|d| d.pending() == 2));
+}
+
+fn type_and(h: &mut Harness<'static, App>, text: &str, key: Key, modifiers: Modifiers) {
+    h.event(egui::Event::Text(text.into()));
+    steps(h, 1);
+    h.key_press_modifiers(modifiers, key);
+    steps(h, 2);
+}
+
+/// Tab moves through the cells of a new row (it used to jump to the menu bar), and cells
+/// left alone stay out of the INSERT so the server fills in auto values and defaults.
+#[test]
+fn tab_walks_a_new_row_and_unset_cells_get_server_defaults() {
+    let mut h = harness("main");
+    steps(&mut h, 2);
+    h.state_mut().run("data.addRow");
+    let n = data_tab(&h).map_or(0, |d| d.page_rows());
+    start_edit(&mut h, (n, 1), "42");
+    h.key_press(Key::Tab);
+    steps(&mut h, 2);
+    assert!(
+        data_tab(&h).is_some_and(|d| d.editing.as_ref().is_some_and(|(r, c, _)| (*r, *c) == (n, 2))),
+        "Tab continues in the next cell"
+    );
+    type_and(&mut h, "new", Key::Tab, Modifiers::NONE);
+    // Shift+Tab goes back, Tab forward again; the typed values stay.
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    steps(&mut h, 2);
+    assert!(data_tab(&h).is_some_and(|d| d.editing.as_ref().is_some_and(|(_, c, s)| *c == 2 && s == "new")));
+    h.key_press(Key::Tab);
+    steps(&mut h, 2);
+    type_and(&mut h, "19.90", Key::Enter, Modifiers::NONE);
+    let row = data_tab(&h)
+        .and_then(|d| d.new_rows.first().cloned())
+        .unwrap_or_default();
+    assert_eq!(row.get(1), Some(&Some(Some("42".to_string()))));
+    assert_eq!(row.get(2), Some(&Some(Some("new".to_string()))));
+    assert_eq!(row.get(3), Some(&Some(Some("19.90".to_string()))));
+    assert_eq!(row.first(), Some(&None), "id was never typed: auto value");
+
+    let changes = h.state().pending_changes().unwrap_or_default();
+    let insert = &changes["inserts"][0];
+    assert!(insert.is_object(), "{changes}");
+    assert!(
+        insert.get("id").is_none() && insert.get("created_at").is_none(),
+        "{insert}"
+    );
+    assert_eq!(insert["customer_id"], "42");
+    // The preview shows only the set columns, and the demo database accepts the INSERT.
+    h.state_mut().run("data.apply");
+    steps(&mut h, 2);
+    assert!(
+        matches!(&h.state().dialog, Some(Dialog::ApplyEdits { sql, .. })
+            if sql.iter().any(|s| s.starts_with("INSERT INTO `orders` (`customer_id`, `status`, `total`) VALUES"))),
+        "{:?}",
+        h.state().dialog.as_ref().map(|_| "other dialog")
+    );
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    settle(&mut h);
+    assert!(data_tab(&h).is_some_and(|d| d.pending() == 0 && d.new_rows.is_empty()));
+    assert!(
+        !h.state().s.log.iter().any(|l| l.text.contains("cannot be null")),
+        "no NULL sent for defaulted columns"
+    );
+}
+
+#[test]
+fn date_cells_get_a_calendar_that_keeps_the_time() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness("main");
+    steps(&mut h, 2);
+    // Column 5 of orders is created_at (DATETIME).
+    let before = data_tab(&h)
+        .and_then(|d| d.rows.as_ref())
+        .and_then(|rs| rs.rows.first())
+        .and_then(|r| r.get(5))
+        .map(|v| v.display())
+        .unwrap_or_default();
+    start_edit(&mut h, (0, 5), "");
+    assert!(h.query_by_label("Now").is_some(), "the calendar is open");
+    // A real mouse click on the day (the field loses focus to the calendar and gets it back).
+    let day = h.get_by_label("15").rect().center();
+    click_at(&mut h, day.x, day.y);
+    let editing = data_tab(&h).and_then(|d| d.editing.clone());
+    assert!(
+        editing.as_ref().is_some_and(|(_, _, s)| s.get(7..11) == Some("-15 ")),
+        "picking a day keeps the edit open and sets the day: {editing:?} (button at {day:?})"
+    );
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    let v = data_tab(&h)
+        .and_then(|d| d.edits.get(&(0, 5)).cloned())
+        .flatten()
+        .unwrap_or_default();
+    let state = data_tab(&h).map(|d| (d.editing.clone(), d.edits.clone()));
+    assert_eq!(v.get(8..10), Some("15"), "Enter keeps the picked day: {v} {state:?}");
+    assert_eq!(v.get(..8), before.get(..8), "same month as before: {v} / {before}");
+    assert_eq!(v.get(10..), before.get(10..), "the time stays: {v} / {before}");
+}
+
+#[test]
+fn refreshing_a_database_loads_its_objects_again() {
+    let mut h = harness("main");
+    let key = (2, "shop".to_string(), String::new());
+    assert!(h.state().s.cache.objects.contains_key(&key));
+    h.state_mut().refresh_db(2, "shop");
+    assert!(!h.state().s.cache.objects.contains_key(&key));
+    steps(&mut h, 1);
+    settle(&mut h);
+    assert!(
+        h.state().s.cache.objects.contains_key(&key),
+        "the open tree node loads it again"
+    );
 }
 
 #[test]

@@ -521,6 +521,15 @@ impl App {
     }
 
     /// Clear remembered load errors of a connection (retry on the next frame).
+    /// Forget what is cached about one database; the tree loads it again while it is shown.
+    pub fn refresh_db(&mut self, conn: ConnId, db: &str) {
+        let cache = &mut self.s.cache;
+        cache.schemas.remove(&(conn, db.to_string()));
+        cache.objects.retain(|k, _| !(k.0 == conn && k.1 == db));
+        cache.tables.retain(|k, _| !(k.0 == conn && k.1.db == db));
+        self.retry_loads(conn);
+    }
+
     pub fn retry_loads(&mut self, conn: ConnId) {
         let c = format!("c/{conn}");
         let d = format!("d/t/{conn}/");
@@ -564,17 +573,34 @@ impl App {
                     d.deleted.insert(6);
                     d.new_rows.push(vec![
                         None,
-                        Some("42".into()),
-                        Some("new".into()),
-                        Some("19.90".into()),
-                        Some("EUR".into()),
-                        Some("2026-12-15 10:00:00".into()),
-                        None,
+                        Some(Some("42".into())),
+                        Some(Some("new".into())),
+                        Some(Some("19.90".into())),
+                        Some(Some("EUR".into())),
+                        Some(Some("2026-12-15 10:00:00".into())),
+                        Some(None),
                         None,
                     ]);
                     d.cursor = Some((4, 7));
                 }
                 self.run("data.apply");
+            }
+            "newrow" => {
+                // A new row half filled in, the date cell open with its calendar.
+                self.run("data.addRow");
+                if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active) {
+                    let n = d.page_rows();
+                    if let Some(row) = d.new_rows.first_mut() {
+                        for (c, v) in [(1, "42"), (2, "new"), (3, "19.90")] {
+                            if let Some(cell) = row.get_mut(c) {
+                                *cell = Some(Some(v.into()));
+                            }
+                        }
+                    }
+                    d.edits.insert((2, 2), Some("shipped".into()));
+                    d.cursor = Some((n, 5));
+                    d.editing = Some((n, 5, "2026-12-18 09:30:00".into()));
+                }
             }
             "filter" => {
                 if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active) {

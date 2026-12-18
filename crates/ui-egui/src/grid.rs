@@ -17,7 +17,10 @@ use crate::widgets;
 
 pub const ROW_H: f32 = 24.0;
 const HEADER_H: f32 = 40.0;
-const GUTTER: f32 = 56.0;
+/// Narrowest row-number column; it grows with the widest row number.
+const GUTTER_MIN: f32 = 26.0;
+/// Width of the change marker at the left edge of a changed row.
+const MARK_W: f32 = 3.0;
 
 pub struct ColSpec {
     pub name: String,
@@ -49,6 +52,8 @@ pub struct GridOut {
     pub header: Option<usize>,
     pub commit: bool,
     pub cancel: bool,
+    /// The edit ended with Tab (`true`) or Shift+Tab (`false`): continue in the next cell.
+    pub tab: Option<bool>,
     /// Chosen in the row's context menu (acts on the cursor cell or row).
     pub copy: Option<CopyKind>,
 }
@@ -182,249 +187,515 @@ pub fn grid(ui: &mut Ui, t: &Tokens, spec: &GridSpec<'_>, mut editing: Option<(u
         sort,
     } = *spec;
     let mut out = GridOut::default();
-    let total_w = GUTTER + cols.iter().map(|c| c.width).sum::<f32>();
+    // Row numbers: only as wide as the widest label (the last rows have the longest).
+    let label_font = FontId::proportional(11.0);
+    let widest = std::iter::once(0)
+        .chain(nrows.saturating_sub(64)..nrows)
+        .map(|r| {
+            ui.painter()
+                .layout_no_wrap(row_label(r), label_font.clone(), t.text_muted)
+                .size()
+                .x
+        })
+        .fold(0.0, f32::max);
+    let gutter = (widest + 16.0).max(GUTTER_MIN).ceil();
+    let total_w = gutter + cols.iter().map(|c| c.width).sum::<f32>();
     let mono = FontId::monospace(12.5);
+    let picker_key = Id::unique((id, "date-picker-rect"));
     // Focus goes to the editor once, when editing starts. Requesting it every frame would
     // take it back from Enter and from clicks elsewhere, so the edit could never end.
     let focus_key = Id::unique((id, "editing-focus"));
     let edit_pos = editing.as_ref().map(|(r, c, _)| (*r, *c));
+    // Marked as done only once the field is really drawn (it may first need scrolling to).
     let focus_now = match edit_pos {
-        Some(pos) => {
-            let last: Option<(usize, usize)> = ui.data(|d| d.get_temp(focus_key));
-            ui.data_mut(|d| d.insert_temp(focus_key, pos));
-            last != Some(pos)
-        }
+        Some(pos) => ui.data(|d| d.get_temp::<(usize, usize)>(focus_key)) != Some(pos),
         None => {
             ui.data_mut(|d| d.remove::<(usize, usize)>(focus_key));
             false
         }
     };
-    egui::ScrollArea::horizontal()
-        .id_salt((id, "h"))
-        .auto_shrink(false)
-        .show(ui, |ui| {
-            let width = total_w.max(ui.available_width());
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            // Header.
-            let (hr, _) = ui.allocate_exact_size(vec2(width, HEADER_H), Sense::hover());
-            let p = ui.painter();
-            p.rect_filled(hr, CornerRadius::ZERO, t.surface_alt);
-            p.line_segment([hr.left_bottom(), hr.right_bottom()], Stroke::new(1.0, t.border));
-            let mut x = hr.left() + GUTTER;
-            for (ci, c) in cols.iter().enumerate() {
-                let r = Rect::from_min_size(pos2(x, hr.top()), vec2(c.width, HEADER_H));
-                let resp = ui.interact(r, Id::unique((id, "hdr", ci)), Sense::click());
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColumnHeader, true, &c.name));
-                if resp.hovered() {
-                    ui.painter().rect_filled(r, CornerRadius::ZERO, t.row_hover);
-                }
-                if resp.clicked() {
-                    out.header = Some(ci);
-                }
-                let clip = ui.painter().with_clip_rect(r.shrink2(vec2(6.0, 0.0)));
-                let mut tx = r.left() + 8.0;
-                if c.pk {
-                    icons::paint(
-                        ui,
-                        Rect::from_min_size(pos2(tx, r.top() + 6.0), vec2(12.0, 12.0)),
-                        Icon::Key,
-                        t.warning,
-                    );
-                    tx += 16.0;
-                }
-                clip.text(
-                    pos2(tx, r.top() + 12.0),
-                    Align2::LEFT_CENTER,
-                    &c.name,
-                    FontId::proportional(12.5),
-                    t.text,
-                );
-                clip.text(
-                    pos2(r.left() + 8.0, r.top() + 29.0),
-                    Align2::LEFT_CENTER,
-                    &c.ty,
-                    FontId::proportional(10.5),
-                    t.text_muted,
-                );
-                if let Some((sc, asc)) = sort
-                    && sc == ci
-                {
-                    icons::paint(
-                        ui,
-                        Rect::from_center_size(pos2(r.right() - 12.0, r.top() + 12.0), vec2(11.0, 11.0)),
-                        if asc { Icon::ChevronUp } else { Icon::ChevronDown },
-                        t.accent,
-                    );
-                }
-                ui.painter()
-                    .line_segment([r.right_top(), r.right_bottom()], Stroke::new(1.0, t.border));
-                x += c.width;
+    // Keep the cursor cell in view when it moves (keyboard, Tab, new row): the offsets found
+    // in one frame are applied in the next.
+    let seen_key = Id::unique((id, "cursor-seen"));
+    let jump_key = Id::unique((id, "scroll-jump"));
+    let moved = ui.data(|d| d.get_temp::<Option<(usize, usize)>>(seen_key)) != Some(cursor);
+    ui.data_mut(|d| d.insert_temp(seen_key, cursor));
+    let (jump_v, jump_h) = ui
+        .data_mut(|d| d.remove_temp::<(Option<f32>, Option<f32>)>(jump_key))
+        .unwrap_or((None, None));
+    let mut want: (Option<f32>, Option<f32>) = (None, None);
+    let mut h_area = egui::ScrollArea::horizontal().id_salt((id, "h")).auto_shrink(false);
+    if let Some(x) = jump_h {
+        h_area = h_area.horizontal_scroll_offset(x);
+    }
+    h_area.show(ui, |ui| {
+        let width = total_w.max(ui.available_width());
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        // Header.
+        let (hr, _) = ui.allocate_exact_size(vec2(width, HEADER_H), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(hr, CornerRadius::ZERO, t.surface_alt);
+        p.line_segment([hr.left_bottom(), hr.right_bottom()], Stroke::new(1.0, t.border));
+        let mut x = hr.left() + gutter;
+        for (ci, c) in cols.iter().enumerate() {
+            let r = Rect::from_min_size(pos2(x, hr.top()), vec2(c.width, HEADER_H));
+            let resp = ui.interact(r, Id::unique((id, "hdr", ci)), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColumnHeader, true, &c.name));
+            if resp.hovered() {
+                ui.painter().rect_filled(r, CornerRadius::ZERO, t.row_hover);
             }
+            if resp.clicked() {
+                out.header = Some(ci);
+            }
+            let clip = ui.painter().with_clip_rect(r.shrink2(vec2(6.0, 0.0)));
+            let mut tx = r.left() + 8.0;
+            if c.pk {
+                icons::paint(
+                    ui,
+                    Rect::from_min_size(pos2(tx, r.top() + 6.0), vec2(12.0, 12.0)),
+                    Icon::Key,
+                    t.warning,
+                );
+                tx += 16.0;
+            }
+            clip.text(
+                pos2(tx, r.top() + 12.0),
+                Align2::LEFT_CENTER,
+                &c.name,
+                FontId::proportional(12.5),
+                t.text,
+            );
+            clip.text(
+                pos2(r.left() + 8.0, r.top() + 29.0),
+                Align2::LEFT_CENTER,
+                &c.ty,
+                FontId::proportional(10.5),
+                t.text_muted,
+            );
+            if let Some((sc, asc)) = sort
+                && sc == ci
+            {
+                icons::paint(
+                    ui,
+                    Rect::from_center_size(pos2(r.right() - 12.0, r.top() + 12.0), vec2(11.0, 11.0)),
+                    if asc { Icon::ChevronUp } else { Icon::ChevronDown },
+                    t.accent,
+                );
+            }
+            ui.painter()
+                .line_segment([r.right_top(), r.right_bottom()], Stroke::new(1.0, t.border));
+            x += c.width;
+        }
 
-            if nrows == 0 {
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(GUTTER);
-                    ui.label(widgets::muted(t, tr("No rows")));
-                });
-                return;
+        if nrows == 0 {
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                ui.add_space(gutter);
+                ui.label(widgets::muted(t, tr("No rows")));
+            });
+            return;
+        }
+        let mut v_area = egui::ScrollArea::vertical().id_salt((id, "v")).auto_shrink(false);
+        if let Some(y) = jump_v {
+            v_area = v_area.vertical_scroll_offset(y);
+        }
+        v_area.show_rows(ui, ROW_H, nrows, |ui, range| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            let clip_x = ui.clip_rect().x_range();
+            if moved && let Some((cr, cc)) = cursor {
+                // Rows (the first and last in range may be cut off): above → to the top,
+                // below → fully into view (`range` counts cut-off rows, hence the margin of 3).
+                let visible = range.len().max(4);
+                if cr <= range.start && cr > 0 {
+                    want.0 = Some(cr as f32 * ROW_H);
+                } else if cr + 1 >= range.end {
+                    want.0 = Some(cr.saturating_sub(visible - 3) as f32 * ROW_H);
+                }
+                // Columns: content x of the cell against the visible part right of the
+                // row numbers.
+                let left = gutter + cols.iter().take(cc).map(|c| c.width).sum::<f32>();
+                let right = left + cols.get(cc).map_or(0.0, |c| c.width);
+                let origin = ui.max_rect().left();
+                let offset = clip_x.min - origin;
+                let view = clip_x.max - clip_x.min;
+                if left < offset + gutter {
+                    want.1 = Some((left - gutter).max(0.0));
+                } else if right > offset + view {
+                    want.1 = Some(right - view);
+                }
             }
-            egui::ScrollArea::vertical()
-                .id_salt((id, "v"))
-                .auto_shrink(false)
-                .show_rows(ui, ROW_H, nrows, |ui, range| {
-                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                    let clip_x = ui.clip_rect().x_range();
-                    for r in range {
-                        let (rr, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
-                        let m = mark(r);
-                        let label = row_label(r);
-                        resp.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::Role::Row, true, trf("Row {n}", &[("n", &label)]))
-                        });
-                        let bg = match m {
-                            RowMark::Deleted => Some(t.danger.gamma_multiply(0.10)),
-                            RowMark::New => Some(t.success.gamma_multiply(0.10)),
-                            _ if cursor.is_some_and(|(cr, _)| cr == r) => Some(t.row_selected.gamma_multiply(0.5)),
-                            _ if resp.hovered() => Some(t.row_hover),
-                            _ => None,
+            for r in range {
+                let (rr, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
+                let m = mark(r);
+                let label = row_label(r);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Row, true, trf("Row {n}", &[("n", &label)])));
+                // Unsaved changes stand out: tinted row, coloured bar at the left edge,
+                // and a coloured row number (new rows are numbered "*", deleted ones
+                // are struck through).
+                let mark_col = match m {
+                    RowMark::Edited => Some(t.warning),
+                    RowMark::New => Some(t.success),
+                    RowMark::Deleted => Some(t.danger),
+                    RowMark::None => None,
+                };
+                let bg = match m {
+                    RowMark::Deleted => Some(t.danger.gamma_multiply(0.20)),
+                    RowMark::New => Some(t.success.gamma_multiply(0.20)),
+                    RowMark::Edited => Some(t.warning.gamma_multiply(0.09)),
+                    _ if cursor.is_some_and(|(cr, _)| cr == r) => Some(t.row_selected.gamma_multiply(0.5)),
+                    _ if resp.hovered() => Some(t.row_hover),
+                    _ => None,
+                };
+                if let Some(bg) = bg {
+                    ui.painter().rect_filled(rr, CornerRadius::ZERO, bg);
+                }
+                ui.painter().line_segment(
+                    [rr.left_bottom(), rr.right_bottom()],
+                    Stroke::new(1.0, t.border.gamma_multiply(0.6)),
+                );
+                if let Some(c) = mark_col {
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(rr.left_top(), vec2(MARK_W, ROW_H)),
+                        CornerRadius::ZERO,
+                        c,
+                    );
+                }
+                ui.painter().text(
+                    pos2(rr.left() + gutter - 8.0, rr.center().y),
+                    Align2::RIGHT_CENTER,
+                    &label,
+                    label_font.clone(),
+                    mark_col.unwrap_or(t.text_muted),
+                );
+                let mut x = rr.left() + gutter;
+                let mut hit = None;
+                let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+                for (ci, c) in cols.iter().enumerate() {
+                    let cr = Rect::from_min_size(pos2(x, rr.top()), vec2(c.width, ROW_H));
+                    x += c.width;
+                    if pointer.is_some_and(|p| cr.x_range().contains(p.x)) {
+                        hit = Some(ci);
+                    }
+                    if cr.right() < clip_x.min || cr.left() > clip_x.max {
+                        continue;
+                    }
+                    if let Some((er, ec, buf)) = editing.as_mut()
+                        && *er == r
+                        && *ec == ci
+                    {
+                        // lock_focus: Tab moves to the next cell instead of leaving the grid.
+                        let te = ui
+                            .put(
+                                cr.shrink(1.0),
+                                TextEdit::singleline(&mut **buf)
+                                    .font(mono.clone())
+                                    .margin(Margin::symmetric(6, 3))
+                                    .desired_width(cr.width())
+                                    .lock_focus(true),
+                            )
+                            .labelled_by(resp.id);
+                        // Date and time columns get a calendar below the cell. A click in
+                        // it keeps the edit going (the field gets its focus back).
+                        let picker =
+                            date_kind(&c.ty).map(|with_time| date_picker(ui, t, (id, r, ci), cr, buf, with_time));
+                        let picked = picker.is_some_and(|(_, used)| used);
+                        let picker = picker.map(|(rect, _)| rect);
+                        let over_picker = |ui: &Ui| {
+                            let last: Option<Rect> = ui.data(|d| d.get_temp(picker_key));
+                            let pos = ui.input(|i| i.pointer.latest_pos());
+                            last.or(picker).zip(pos).is_some_and(|(r, p)| r.contains(p))
                         };
-                        if let Some(bg) = bg {
-                            ui.painter().rect_filled(rr, CornerRadius::ZERO, bg);
-                        }
-                        ui.painter().line_segment(
-                            [rr.left_bottom(), rr.right_bottom()],
-                            Stroke::new(1.0, t.border.gamma_multiply(0.6)),
-                        );
-                        // Gutter: row number and the change marker (symbol and colour).
-                        let (sym, scol) = match m {
-                            RowMark::Edited => (Some(Icon::Design), t.warning),
-                            RowMark::New => (Some(Icon::Plus), t.success),
-                            RowMark::Deleted => (Some(Icon::Minus), t.danger),
-                            RowMark::None => (None, t.text_muted),
-                        };
-                        if let Some(icon) = sym {
-                            icons::paint(
-                                ui,
-                                Rect::from_center_size(pos2(rr.left() + 11.0, rr.center().y), vec2(11.0, 11.0)),
-                                icon,
-                                scol,
-                            );
-                        }
-                        ui.painter().text(
-                            pos2(rr.left() + GUTTER - 8.0, rr.center().y),
-                            Align2::RIGHT_CENTER,
-                            &label,
-                            FontId::proportional(11.0),
-                            t.text_muted,
-                        );
-                        let mut x = rr.left() + GUTTER;
-                        let mut hit = None;
-                        let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
-                        for (ci, c) in cols.iter().enumerate() {
-                            let cr = Rect::from_min_size(pos2(x, rr.top()), vec2(c.width, ROW_H));
-                            x += c.width;
-                            if pointer.is_some_and(|p| cr.x_range().contains(p.x)) {
-                                hit = Some(ci);
-                            }
-                            if cr.right() < clip_x.min || cr.left() > clip_x.max {
-                                continue;
-                            }
-                            if let Some((er, ec, buf)) = editing.as_mut()
-                                && *er == r
-                                && *ec == ci
-                            {
-                                let te = ui
-                                    .put(
-                                        cr.shrink(1.0),
-                                        TextEdit::singleline(&mut **buf)
-                                            .font(mono.clone())
-                                            .margin(Margin::symmetric(6, 3))
-                                            .desired_width(cr.width()),
-                                    )
-                                    .labelled_by(resp.id);
-                                if focus_now {
-                                    te.request_focus();
-                                }
-                                // Enter or leaving the field keeps the value, Escape drops it.
-                                let active = te.has_focus() || te.lost_focus();
-                                if active && ui.input(|i| i.key_pressed(Key::Escape)) {
-                                    out.cancel = true;
-                                } else if (active && ui.input(|i| i.key_pressed(Key::Enter))) || te.lost_focus() {
-                                    out.commit = true;
-                                }
-                                continue;
-                            }
-                            let (text, style) = cell(r, ci);
-                            if style == CellStyle::Edited {
-                                ui.painter().rect_filled(
-                                    cr.shrink(1.0),
-                                    CornerRadius::same(3),
-                                    t.warning.gamma_multiply(0.16),
-                                );
-                            }
-                            let col = match style {
-                                CellStyle::Null => t.text_muted,
-                                _ if m == RowMark::Deleted => t.text_muted,
-                                _ => t.text,
-                            };
-                            let text = text.lines().next().unwrap_or("").to_string();
-                            let clip = ui.painter().with_clip_rect(cr.shrink2(vec2(6.0, 0.0)));
-                            let font = if style == CellStyle::Null {
-                                FontId::proportional(11.5)
+                        ui.data_mut(|d| {
+                            if let Some(rect) = picker {
+                                d.insert_temp(picker_key, rect);
                             } else {
-                                mono.clone()
-                            };
-                            let (pos, align) = if style == CellStyle::Numeric {
-                                (pos2(cr.right() - 8.0, cr.center().y), Align2::RIGHT_CENTER)
-                            } else {
-                                (pos2(cr.left() + 8.0, cr.center().y), Align2::LEFT_CENTER)
-                            };
-                            let tr_rect = clip.text(pos, align, &text, font, col);
-                            if m == RowMark::Deleted {
-                                clip.line_segment(
-                                    [tr_rect.left_center(), tr_rect.right_center()],
-                                    Stroke::new(1.0, t.danger),
-                                );
-                            }
-                            if cursor == Some((r, ci)) {
-                                ui.painter().rect_stroke(
-                                    cr.shrink(1.0),
-                                    CornerRadius::same(3),
-                                    Stroke::new(1.5, t.accent),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                            ui.painter().line_segment(
-                                [cr.right_top(), cr.right_bottom()],
-                                Stroke::new(1.0, t.border.gamma_multiply(0.5)),
-                            );
-                        }
-                        if let Some(ci) = hit {
-                            if resp.double_clicked() {
-                                out.double = Some((r, ci));
-                            } else if resp.clicked() || resp.secondary_clicked() {
-                                out.clicked = Some((r, ci));
-                            }
-                        }
-                        resp.context_menu(|ui| {
-                            ui.set_min_width(200.0);
-                            for (kind, label) in [
-                                (CopyKind::Value, tr("Copy value")),
-                                (CopyKind::Row, tr("Copy row (tab-separated)")),
-                                (CopyKind::AllCsv, tr("Copy all as CSV")),
-                                (CopyKind::AllJson, tr("Copy all as JSON")),
-                            ] {
-                                if ui.button(label).clicked() {
-                                    out.copy = Some(kind);
-                                    ui.close();
-                                }
+                                d.remove::<Rect>(picker_key);
                             }
                         });
+                        // Keys first: Enter or Tab keeps the value, Escape drops it.
+                        let active = te.has_focus() || te.lost_focus();
+                        let (esc, enter, tab, shift) = ui.input(|i| {
+                            (
+                                i.key_pressed(Key::Escape),
+                                i.key_pressed(Key::Enter),
+                                i.key_pressed(Key::Tab),
+                                i.modifiers.shift,
+                            )
+                        });
+                        if active && esc {
+                            out.cancel = true;
+                        } else if active && tab {
+                            out.commit = true;
+                            out.tab = Some(!shift);
+                        } else if active && enter {
+                            out.commit = true;
+                        } else if focus_now || picked || (te.lost_focus() && over_picker(ui)) {
+                            // Editing starts, or the calendar was used or clicked: the field
+                            // (re)takes the keyboard focus. A clicked calendar button takes the
+                            // focus later in this frame, so then ask again in the next one.
+                            te.request_focus();
+                            ui.data_mut(|d| {
+                                if picked {
+                                    d.remove::<(usize, usize)>(focus_key);
+                                } else {
+                                    d.insert_temp(focus_key, (r, ci));
+                                }
+                            });
+                        } else if te.lost_focus() {
+                            // Clicked somewhere else: keep the value.
+                            out.commit = true;
+                        }
+                        continue;
+                    }
+                    let (text, style) = cell(r, ci);
+                    if style == CellStyle::Edited {
+                        ui.painter()
+                            .rect_filled(cr.shrink(1.0), CornerRadius::same(3), t.warning.gamma_multiply(0.30));
+                    }
+                    let col = match style {
+                        CellStyle::Null => t.text_muted,
+                        _ if m == RowMark::Deleted => t.text_muted,
+                        _ => t.text,
+                    };
+                    let text = text.lines().next().unwrap_or("").to_string();
+                    let clip = ui.painter().with_clip_rect(cr.shrink2(vec2(6.0, 0.0)));
+                    let font = if style == CellStyle::Null {
+                        FontId::proportional(11.5)
+                    } else {
+                        mono.clone()
+                    };
+                    let (pos, align) = if style == CellStyle::Numeric {
+                        (pos2(cr.right() - 8.0, cr.center().y), Align2::RIGHT_CENTER)
+                    } else {
+                        (pos2(cr.left() + 8.0, cr.center().y), Align2::LEFT_CENTER)
+                    };
+                    let tr_rect = clip.text(pos, align, &text, font, col);
+                    if m == RowMark::Deleted {
+                        clip.line_segment(
+                            [tr_rect.left_center(), tr_rect.right_center()],
+                            Stroke::new(1.0, t.danger),
+                        );
+                    }
+                    if cursor == Some((r, ci)) {
+                        ui.painter().rect_stroke(
+                            cr.shrink(1.0),
+                            CornerRadius::same(3),
+                            Stroke::new(1.5, t.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    ui.painter().line_segment(
+                        [cr.right_top(), cr.right_bottom()],
+                        Stroke::new(1.0, t.border.gamma_multiply(0.5)),
+                    );
+                }
+                if let Some(ci) = hit {
+                    if resp.double_clicked() {
+                        out.double = Some((r, ci));
+                    } else if resp.clicked() || resp.secondary_clicked() {
+                        out.clicked = Some((r, ci));
+                    }
+                }
+                resp.context_menu(|ui| {
+                    ui.set_min_width(200.0);
+                    for (kind, label) in [
+                        (CopyKind::Value, tr("Copy value")),
+                        (CopyKind::Row, tr("Copy row (tab-separated)")),
+                        (CopyKind::AllCsv, tr("Copy all as CSV")),
+                        (CopyKind::AllJson, tr("Copy all as JSON")),
+                    ] {
+                        if ui.button(label).clicked() {
+                            out.copy = Some(kind);
+                            ui.close();
+                        }
                     }
                 });
+            }
         });
+    });
+    if want != (None, None) {
+        ui.data_mut(|d| d.insert_temp(jump_key, want));
+        ui.ctx().request_repaint();
+    }
     out
+}
+
+/// What a new row's cell shows before it is set.
+fn not_set_text(col: Option<&dbcraft_core::ColumnInfo>) -> String {
+    match col {
+        Some(c) if c.auto => tr("(auto)").into(),
+        Some(c) if !c.default.is_empty() && !c.default.eq_ignore_ascii_case("NULL") => {
+            trf("(default: {value})", &[("value", &c.default)])
+        }
+        Some(c) if c.nullable => "NULL".into(),
+        _ => String::new(),
+    }
+}
+
+// ---- date picker --------------------------------------------------------------------------
+
+/// `Some(with_time)` for date and date-time columns.
+pub fn date_kind(ty: &str) -> Option<bool> {
+    let t = ty.trim().to_ascii_lowercase();
+    if t == "date" {
+        Some(false)
+    } else if t.starts_with("datetime") || t.starts_with("smalldatetime") || t.starts_with("timestamp") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Date part and the rest (time) of a cell text like `2026-12-15 10:00:00`.
+fn split_date(text: &str) -> (Option<jiff::civil::Date>, String) {
+    let s = text.trim();
+    let (d, rest) = match s.find([' ', 'T']) {
+        Some(i) => (s.get(..i).unwrap_or(""), s.get(i + 1..).unwrap_or("").trim()),
+        None => (s, ""),
+    };
+    (d.parse::<jiff::civil::Date>().ok(), rest.to_string())
+}
+
+/// The text for a picked day; the time already typed is kept.
+pub fn with_date(text: &str, day: jiff::civil::Date, with_time: bool) -> String {
+    if !with_time {
+        return day.to_string();
+    }
+    let (_, time) = split_date(text);
+    let time = if time.is_empty() { "00:00:00".to_string() } else { time };
+    format!("{day} {time}")
+}
+
+fn month_name(m: i8) -> &'static str {
+    match m {
+        1 => tr("January"),
+        2 => tr("February"),
+        3 => tr("March"),
+        4 => tr("April"),
+        5 => tr("May"),
+        6 => tr("June"),
+        7 => tr("July"),
+        8 => tr("August"),
+        9 => tr("September"),
+        10 => tr("October"),
+        11 => tr("November"),
+        _ => tr("December"),
+    }
+}
+
+/// Calendar below an edited date cell. Picking a day writes it into `buf` (the time typed in
+/// the field stays). Returns the calendar's rect, so a click in it does not end the edit, and
+/// whether one of its buttons was used (the field then takes the keyboard focus back).
+fn date_picker(
+    ui: &Ui,
+    t: &Tokens,
+    salt: (&str, usize, usize),
+    cell: Rect,
+    buf: &mut String,
+    with_time: bool,
+) -> (Rect, bool) {
+    let base = Id::unique((salt, "date-picker"));
+    let mut used = false;
+    let (picked, _) = split_date(buf);
+    let today = jiff::ZonedDateTime::now().date();
+    let start = picked.unwrap_or(today);
+    let (mut year, mut month): (i16, i8) = ui.data(|d| d.get_temp(base)).unwrap_or((start.year(), start.month()));
+    // Below the cell, or above it when the window ends first (height from the last frame).
+    let last_h = ui.data(|d| d.get_temp::<f32>(base.with("h"))).unwrap_or(300.0);
+    let below = cell.bottom() + 2.0 + last_h <= ui.ctx().content_rect().bottom();
+    let (pivot, pos) = if below {
+        (Align2::LEFT_TOP, cell.left_bottom() + vec2(0.0, 2.0))
+    } else {
+        (Align2::LEFT_BOTTOM, cell.left_top() - vec2(0.0, 2.0))
+    };
+    let area = egui::Area::new(base.with("area"))
+        .order(egui::Order::Foreground)
+        .pivot(pivot)
+        .fixed_pos(pos)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                ui.horizontal(|ui| {
+                    if icons::button(ui, t, Icon::ChevronLeft, tr("Previous month")).clicked() {
+                        (year, month) = if month == 1 { (year - 1, 12) } else { (year, month - 1) };
+                        used = true;
+                    }
+                    ui.add_sized(
+                        [150.0, 28.0],
+                        egui::Label::new(RichText::new(format!("{} {year}", month_name(month))).strong()),
+                    );
+                    if icons::button(ui, t, Icon::ChevronRight, tr("Next month")).clicked() {
+                        (year, month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+                        used = true;
+                    }
+                });
+                let Ok(first) = jiff::civil::Date::new(year, month, 1) else {
+                    return;
+                };
+                let offset = i32::from(first.weekday().to_monday_zero_offset());
+                let days = i32::from(first.days_in_month());
+                egui::Grid::new(base.with("days"))
+                    .spacing(vec2(2.0, 2.0))
+                    .show(ui, |ui| {
+                        for wd in [
+                            tr("Mon"),
+                            tr("Tue"),
+                            tr("Wed"),
+                            tr("Thu"),
+                            tr("Fri"),
+                            tr("Sat"),
+                            tr("Sun"),
+                        ] {
+                            ui.add_sized([28.0, 18.0], egui::Label::new(widgets::muted(t, wd).size(11.0)));
+                        }
+                        ui.end_row();
+                        for cell in 0..42 {
+                            let day = cell - offset + 1;
+                            match i8::try_from(day).ok().filter(|d| (1..=days).contains(&i32::from(*d))) {
+                                Some(d) => {
+                                    let Ok(date) = jiff::civil::Date::new(year, month, d) else {
+                                        continue;
+                                    };
+                                    let mut text = RichText::new(d.to_string());
+                                    if date == today {
+                                        text = text.strong().color(t.accent);
+                                    }
+                                    let b = ui
+                                        .add_sized([28.0, 24.0], egui::Button::selectable(picked == Some(date), text))
+                                        .on_hover_text(date.to_string());
+                                    if b.clicked() {
+                                        *buf = with_date(buf, date, with_time);
+                                        used = true;
+                                    }
+                                }
+                                None => {
+                                    ui.label("");
+                                }
+                            }
+                            if cell % 7 == 6 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    if with_time {
+                        if ui.button(tr("Now")).clicked() {
+                            *buf = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S").to_string();
+                            used = true;
+                        }
+                        ui.label(widgets::muted(t, tr("Type the time in the field")).size(11.0));
+                    } else if ui.button(tr("Today")).clicked() {
+                        *buf = today.to_string();
+                        used = true;
+                    }
+                });
+            });
+        });
+    ui.data_mut(|d| {
+        d.insert_temp(base, (year, month));
+        d.insert_temp(base.with("h"), area.response.rect.height());
+    });
+    (area.response.rect, used)
 }
 
 // ---- data tab ---------------------------------------------------------------------------
@@ -648,8 +919,10 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                         }
                     } else {
                         match new_rows.get(r - n_existing).and_then(|row| row.get(c)) {
-                            Some(Some(v)) => (v.clone(), CellStyle::Normal),
-                            _ => ("NULL".into(), CellStyle::Null),
+                            Some(Some(Some(v))) => (v.clone(), CellStyle::Normal),
+                            Some(Some(None)) => ("NULL".into(), CellStyle::Null),
+                            // Not set: say what the server will put there.
+                            _ => (not_set_text(table.columns.get(c)), CellStyle::Null),
                         }
                     }
                 },
@@ -689,6 +962,7 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                 .and_then(|row| row.get(c))
                 .cloned()
                 .flatten()
+                .flatten()
                 .unwrap_or_default()
         }
     };
@@ -702,7 +976,10 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
     if commit && let Some((r, c, buf)) = d.editing.take() {
         if r >= n_existing {
             if let Some(cell) = d.new_rows.get_mut(r - n_existing).and_then(|row| row.get_mut(c)) {
-                *cell = Some(buf);
+                // Passing through a cell without typing leaves it to the server's default.
+                if !(cell.is_none() && buf.is_empty()) {
+                    *cell = Some(Some(buf));
+                }
             }
         } else {
             let orig = rs.rows.get(r).and_then(|row| row.get(c));
@@ -715,6 +992,27 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
     }
     if out.cancel {
         d.editing = None;
+    }
+    // Tab / Shift+Tab: on to the next (previous) cell, wrapping into the next (previous) row.
+    if let (Some(forward), Some((r, c))) = (out.tab, editing_pos)
+        && !cols.is_empty()
+    {
+        let last = cols.len() - 1;
+        let next = match (forward, c) {
+            (true, c) if c < last => Some((r, c + 1)),
+            (true, _) => (r + 1 < nrows).then_some((r + 1, 0)),
+            (false, 0) => r.checked_sub(1).map(|r| (r, last)),
+            (false, c) => Some((r, c - 1)),
+        };
+        if let Some((nr, nc)) = next {
+            d.cursor = Some((nr, nc));
+            if !d.deleted.contains(&nr) {
+                let v = current(d, nr, nc);
+                d.editing = Some((nr, nc, v));
+            }
+        } else {
+            d.cursor = Some((r, c));
+        }
     }
     if let Some(kind) = out.copy
         && let Some(text) = copy_text(kind, &rs.columns, &rs.rows, out.clicked.or(d.cursor))

@@ -51,6 +51,8 @@ enum RowKind {
     /// Loading, connecting or an error line.
     Status,
     Container,
+    /// A database of an open connection.
+    Database(ConnId, String),
     Table(ObjRef),
     Object,
     /// A saved query (by id).
@@ -64,6 +66,12 @@ enum TreeAction {
     OpenSaved(u32),
     DeleteSaved(u32),
     Run(&'static str, String),
+    /// New query tab on this database.
+    QueryIn(ConnId, String),
+    /// Load the objects of this database again.
+    Refresh(ConnId, String),
+    /// Open the table's CREATE statement.
+    ShowDdl(ObjRef),
 }
 
 impl App {
@@ -543,7 +551,7 @@ impl App {
                         expandable: true,
                         expanded: dopen,
                         muted: false,
-                        kind: RowKind::Container,
+                        kind: RowKind::Database(c.id, db.clone()),
                     });
                     if !dopen {
                         continue;
@@ -730,6 +738,15 @@ impl App {
                         self.tree_sel = Some(key);
                         self.run(id);
                     }
+                    TreeAction::QueryIn(conn, db) => self.open_query(conn, db, String::new()),
+                    TreeAction::Refresh(conn, db) => self.refresh_db(conn, &db),
+                    TreeAction::ShowDdl(obj) => {
+                        self.tree_sel = Some(App::table_key(&obj));
+                        self.open_design(obj);
+                        if let Some(Tab::Design(d)) = self.tabs.get_mut(self.active) {
+                            d.section = crate::app::DesignSection::Ddl;
+                        }
+                    }
                 }
             }
         });
@@ -883,8 +900,42 @@ impl App {
                         }
                     }
                     ui.separator();
+                    if ui.button(tr("Show CREATE statement")).clicked() {
+                        actions.push(TreeAction::ShowDdl(obj.clone()));
+                        ui.close();
+                    }
                     if ui.button(tr("Copy name")).clicked() {
                         ui.ctx().copy_text(obj.table.clone());
+                        ui.close();
+                    }
+                });
+            }
+            RowKind::Database(conn, db) => {
+                let (conn, db) = (*conn, db.clone());
+                resp.context_menu(|ui| {
+                    ui.set_min_width(220.0);
+                    if ui.button(tr("New query")).clicked() {
+                        actions.push(TreeAction::QueryIn(conn, db.clone()));
+                        ui.close();
+                    }
+                    if ui.button(tr("Refresh")).clicked() {
+                        actions.push(TreeAction::Refresh(conn, db.clone()));
+                        ui.close();
+                    }
+                    ui.separator();
+                    // Not built yet: shown, but disabled and saying when they come.
+                    for (label, when) in [
+                        (tr("New table…"), tr("Comes with the table designer (M4)")),
+                        (tr("New database…"), tr("Comes with the table designer (M4)")),
+                        (tr("Drop database…"), tr("Comes with the table designer (M4)")),
+                        (tr("SQL dump…"), tr("Comes with import and export (M7)")),
+                    ] {
+                        ui.add_enabled(false, egui::Button::new(label))
+                            .on_disabled_hover_text(when);
+                    }
+                    ui.separator();
+                    if ui.button(tr("Copy name")).clicked() {
+                        ui.ctx().copy_text(db.clone());
                         ui.close();
                     }
                 });

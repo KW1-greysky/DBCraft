@@ -36,6 +36,13 @@ mod generators {
             s.display,
             "INSERT INTO [dbo].[orders] ([a], [b]) VALUES (NULL, 'it''s')"
         );
+        // Nothing set: every column gets its default.
+        assert_eq!(
+            insert(&p, Dialect::MsSql, &[]).sql,
+            "INSERT INTO [dbo].[orders] DEFAULT VALUES"
+        );
+        let m = ObjectPath::new("shop", "", "orders");
+        assert_eq!(insert(&m, Dialect::MySql, &[]).sql, "INSERT INTO `orders` () VALUES ()");
     }
 
     #[test]

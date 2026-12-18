@@ -91,6 +91,10 @@ impl Tab {
     }
 }
 
+/// A cell of a new row: `None` = not set (the server fills in its default or auto value,
+/// the column is left out of the INSERT), `Some(None)` = NULL, `Some(Some(text))` = a value.
+pub type NewCell = Option<Option<String>>;
+
 pub struct DataTab {
     pub obj: ObjRef,
     pub page: u64,
@@ -102,7 +106,8 @@ pub struct DataTab {
     pub sort: Option<(usize, bool)>,
     /// Changed cells: (row in page, column) -> new value (`None` = NULL).
     pub edits: BTreeMap<(usize, usize), Option<String>>,
-    pub new_rows: Vec<Vec<Option<String>>>,
+    /// Rows to insert, one cell per column (see [`NewCell`]).
+    pub new_rows: Vec<Vec<NewCell>>,
     /// Rows of the page marked for deletion.
     pub deleted: BTreeSet<usize>,
     /// Cell cursor in display rows (page rows first, then new rows).
@@ -979,7 +984,7 @@ impl App {
                     } else if row >= d.page_rows() {
                         let n = d.page_rows();
                         if let Some(c) = d.new_rows.get_mut(row - n).and_then(|r| r.get_mut(col)) {
-                            *c = None;
+                            *c = Some(None);
                         }
                     } else {
                         d.edits.insert((row, col), None);
@@ -1350,9 +1355,9 @@ impl App {
                     .columns
                     .iter()
                     .zip(row)
-                    // Auto-increment columns left empty are filled by the server.
-                    .filter(|(c, v)| !(c.auto && v.is_none()))
-                    .map(|(c, v)| (c.name.clone(), text(v)))
+                    // Cells not set are left out: the server fills in the auto value or default
+                    // (or says which column needs a value).
+                    .filter_map(|(c, v)| v.as_ref().map(|v| (c.name.clone(), text(v))))
                     .collect();
                 Json::Object(m)
             })

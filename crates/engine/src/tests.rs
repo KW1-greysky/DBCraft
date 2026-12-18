@@ -599,6 +599,34 @@ fn mysql_engine_end_to_end() -> T {
         matches!(&check[..], [st] if matches!(&st.outcome, Ok(Outcome::Rows(r)) if r.rows == vec![vec![Value::Dec("7.77".into())]]))
     );
     run(&mut s, "data.apply", change("0.00"))?;
+
+    // A new row with only the required columns: id (AUTO_INCREMENT), balance and created_at
+    // (defaults) come from the server.
+    let email = "new-row@example.org";
+    let insert = json!({"conn": 1, "db": db, "table": "customers",
+        "changes": {"inserts": [{"email": email, "name": "Neu"}]}});
+    let list = statements(run(&mut s, "data.apply", insert)?)?;
+    assert!(list.iter().all(|st| st.outcome.is_ok()), "{list:?}");
+    let check = statements(run(
+        &mut s,
+        "query.run",
+        json!({"conn": 1, "db": db,
+               "sql": format!("SELECT id > 0, balance, created_at IS NOT NULL FROM customers WHERE email = '{email}'")}),
+    )?)?;
+    let row = match check.first().map(|st| &st.outcome) {
+        Some(Ok(Outcome::Rows(r))) => r.rows.first().cloned().unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    assert_eq!(
+        row,
+        vec![Value::Int(1), Value::Dec("0.00".into()), Value::Int(1)],
+        "{check:?}"
+    );
+    run(
+        &mut s,
+        "query.run",
+        json!({"conn": 1, "db": db, "sql": format!("DELETE FROM customers WHERE email = '{email}'")}),
+    )?;
     Ok(())
 }
 

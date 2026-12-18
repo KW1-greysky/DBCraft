@@ -1,0 +1,625 @@
+//! DDL for the table designer and the object tree: CREATE / ALTER / RENAME / TRUNCATE / DROP
+//! of tables, CREATE / DROP of databases. Statements come without a trailing `;`.
+//!
+//! The designer's columns know their name on the server ([`DesignColumn::was`]), so a renamed
+//! or moved column is never mistaken for a dropped plus a new one (that would lose its data).
+//!
+//! MySQL/MariaDB: one `ALTER TABLE` with all column, key, index and check changes, foreign
+//! keys dropped before and added after it, the table renamed last. DDL is not transactional
+//! there: each statement takes effect on its own.
+//! T-SQL: one statement per change. Column defaults, identity and column order cannot be
+//! changed with `ALTER COLUMN`; M5 checks this part against a real SQL Server.
+
+use std::collections::{BTreeSet, HashMap};
+
+use dbcraft_core::{CheckInfo, ColumnInfo, ForeignKeyInfo, IndexInfo, ObjectPath, TableDesign, TableInfo};
+
+use crate::generate::table_name;
+use crate::{Dialect, quote_ident};
+
+/// Something in a design that the server would refuse (or that would lose data).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Problem {
+    NoTableName,
+    NoColumns,
+    /// 1-based position of the column without a name.
+    ColumnWithoutName(usize),
+    DuplicateColumn(String),
+    ColumnWithoutType(String),
+    /// MySQL: an auto-increment column must be the first column of a key.
+    AutoNeedsKey(String),
+    TwoAutoColumns,
+    IndexWithoutName,
+    DuplicateIndex(String),
+    IndexWithoutColumns(String),
+    /// An index, key or check names a column the table does not have.
+    UnknownColumn {
+        owner: String,
+        column: String,
+    },
+    ForeignKeyIncomplete(String),
+    CheckWithoutExpr(String),
+}
+
+/// What is wrong with a design; empty = fine to generate.
+pub fn problems(t: &TableDesign) -> Vec<Problem> {
+    let mut out = Vec::new();
+    if t.path.table.trim().is_empty() {
+        out.push(Problem::NoTableName);
+    }
+    if t.columns.is_empty() {
+        out.push(Problem::NoColumns);
+    }
+    let mut seen = BTreeSet::new();
+    for (i, c) in t.columns.iter().map(|c| &c.column).enumerate() {
+        let name = c.name.trim();
+        if name.is_empty() {
+            out.push(Problem::ColumnWithoutName(i + 1));
+            continue;
+        }
+        if !seen.insert(name.to_lowercase()) {
+            out.push(Problem::DuplicateColumn(name.into()));
+        }
+        if c.ty.trim().is_empty() {
+            out.push(Problem::ColumnWithoutType(name.into()));
+        }
+    }
+    let has = |n: &str| t.columns.iter().any(|c| c.column.name.eq_ignore_ascii_case(n));
+    let autos: Vec<&ColumnInfo> = t.columns.iter().map(|c| &c.column).filter(|c| c.auto).collect();
+    if autos.len() > 1 {
+        out.push(Problem::TwoAutoColumns);
+    }
+    for a in autos {
+        let first_of_pk = t
+            .columns
+            .iter()
+            .find(|c| c.column.pk)
+            .is_some_and(|c| c.column.name == a.name);
+        let first_of_index = t
+            .indexes
+            .iter()
+            .any(|i| i.columns.first().is_some_and(|c| *c == a.name));
+        if !(first_of_pk || first_of_index) {
+            out.push(Problem::AutoNeedsKey(a.name.clone()));
+        }
+    }
+    let mut ix_names = BTreeSet::new();
+    for ix in &t.indexes {
+        if ix.name.trim().is_empty() {
+            out.push(Problem::IndexWithoutName);
+        } else if !ix_names.insert(ix.name.to_lowercase()) {
+            out.push(Problem::DuplicateIndex(ix.name.clone()));
+        }
+        if ix.columns.is_empty() {
+            out.push(Problem::IndexWithoutColumns(ix.name.clone()));
+        }
+        for c in ix.columns.iter().filter(|c| !has(c)) {
+            out.push(Problem::UnknownColumn {
+                owner: ix.name.clone(),
+                column: c.clone(),
+            });
+        }
+    }
+    for fk in &t.foreign_keys {
+        if fk.name.trim().is_empty()
+            || fk.columns.is_empty()
+            || fk.ref_table.trim().is_empty()
+            || fk.columns.len() != fk.ref_columns.len()
+            || fk.ref_columns.iter().any(|c| c.trim().is_empty())
+        {
+            out.push(Problem::ForeignKeyIncomplete(fk.name.clone()));
+        }
+        for c in fk.columns.iter().filter(|c| !has(c)) {
+            out.push(Problem::UnknownColumn {
+                owner: fk.name.clone(),
+                column: c.clone(),
+            });
+        }
+    }
+    for ck in &t.checks {
+        if ck.expr.trim().is_empty() {
+            out.push(Problem::CheckWithoutExpr(ck.name.clone()));
+        }
+    }
+    out
+}
+
+/// A string literal: `''` doubles quotes; MySQL also escapes backslashes (default SQL mode).
+pub fn string_literal(s: &str, d: Dialect) -> String {
+    match d {
+        Dialect::MySql => format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''")),
+        Dialect::MsSql => format!("N'{}'", s.replace('\'', "''")),
+    }
+}
+
+/// Collation, charset and similar names go into SQL bare: only plain identifiers pass.
+fn plain_name(s: &str) -> Option<&str> {
+    let s = s.trim();
+    (!s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(s)
+}
+
+/// `name type …` as used in CREATE TABLE and ALTER TABLE.
+pub fn column_def(c: &ColumnInfo, d: Dialect) -> String {
+    let q = |s: &str| quote_ident(s, d);
+    let mut s = format!("{} {}", q(c.name.trim()), c.ty.trim());
+    if let Some(coll) = plain_name(&c.collation) {
+        s.push_str(&format!(" COLLATE {coll}"));
+    }
+    match d {
+        Dialect::MySql => {
+            if !c.generated.trim().is_empty() {
+                s.push_str(&format!(
+                    " GENERATED ALWAYS AS ({}) {}",
+                    c.generated.trim(),
+                    if c.stored { "STORED" } else { "VIRTUAL" }
+                ));
+            } else {
+                s.push_str(if c.nullable { " NULL" } else { " NOT NULL" });
+                if c.auto {
+                    s.push_str(" AUTO_INCREMENT");
+                }
+                let default = c.default.trim();
+                if !default.is_empty() && !(c.nullable && default.eq_ignore_ascii_case("NULL")) {
+                    s.push_str(&format!(" DEFAULT {default}"));
+                }
+                if !c.on_update.trim().is_empty() {
+                    s.push_str(&format!(" ON UPDATE {}", c.on_update.trim()));
+                }
+            }
+            if !c.comment.is_empty() {
+                s.push_str(&format!(" COMMENT {}", string_literal(&c.comment, d)));
+            }
+        }
+        Dialect::MsSql => {
+            if !c.generated.trim().is_empty() {
+                return format!(
+                    "{} AS ({}){}",
+                    q(c.name.trim()),
+                    c.generated.trim(),
+                    if c.stored { " PERSISTED" } else { "" }
+                );
+            }
+            if c.auto {
+                s.push_str(" IDENTITY(1,1)");
+            }
+            s.push_str(if c.nullable { " NULL" } else { " NOT NULL" });
+            let default = c.default.trim();
+            if !default.is_empty() && !(c.nullable && default.eq_ignore_ascii_case("NULL")) {
+                s.push_str(&format!(" DEFAULT {default}"));
+            }
+        }
+    }
+    s
+}
+
+fn cols(list: &[String], d: Dialect) -> String {
+    list.iter().map(|c| quote_ident(c, d)).collect::<Vec<_>>().join(", ")
+}
+
+/// Only the referential actions SQL knows; T-SQL has no RESTRICT (NO ACTION behaves alike).
+fn fk_action(s: &str, d: Dialect) -> Option<&'static str> {
+    let a = match s.trim().to_uppercase().as_str() {
+        "CASCADE" => "CASCADE",
+        "SET NULL" => "SET NULL",
+        "SET DEFAULT" => "SET DEFAULT",
+        "NO ACTION" => "NO ACTION",
+        "RESTRICT" => "RESTRICT",
+        _ => return None,
+    };
+    Some(if d == Dialect::MsSql && a == "RESTRICT" {
+        "NO ACTION"
+    } else {
+        a
+    })
+}
+
+fn fk_def(fk: &ForeignKeyInfo, d: Dialect) -> String {
+    let mut s = format!(
+        "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+        quote_ident(&fk.name, d),
+        cols(&fk.columns, d),
+        quote_ident(&fk.ref_table, d),
+        cols(&fk.ref_columns, d)
+    );
+    if let Some(a) = fk_action(&fk.on_delete, d) {
+        s.push_str(&format!(" ON DELETE {a}"));
+    }
+    if let Some(a) = fk_action(&fk.on_update, d) {
+        s.push_str(&format!(" ON UPDATE {a}"));
+    }
+    s
+}
+
+fn check_def(c: &CheckInfo, d: Dialect) -> String {
+    format!("CONSTRAINT {} CHECK ({})", quote_ident(&c.name, d), c.expr.trim())
+}
+
+/// MySQL index clause inside CREATE/ALTER TABLE: `[UNIQUE|FULLTEXT|SPATIAL] INDEX name (cols)`.
+fn mysql_index(ix: &IndexInfo) -> String {
+    let kind = match ix.kind.to_uppercase().as_str() {
+        "FULLTEXT" => "FULLTEXT ",
+        "SPATIAL" => "SPATIAL ",
+        _ if ix.unique => "UNIQUE ",
+        _ => "",
+    };
+    format!(
+        "{kind}INDEX {} ({})",
+        quote_ident(&ix.name, Dialect::MySql),
+        cols(&ix.columns, Dialect::MySql)
+    )
+}
+
+fn mssql_index(ix: &IndexInfo, table: &str) -> String {
+    format!(
+        "CREATE {}INDEX {} ON {table} ({})",
+        if ix.unique { "UNIQUE " } else { "" },
+        quote_ident(&ix.name, Dialect::MsSql),
+        cols(&ix.columns, Dialect::MsSql)
+    )
+}
+
+/// Primary key columns: the primary index (its order), else the columns marked `pk`.
+fn primary_key(t: &TableInfo) -> Vec<String> {
+    match t.indexes.iter().find(|i| i.primary) {
+        Some(ix) => ix.columns.clone(),
+        None => t.columns.iter().filter(|c| c.pk).map(|c| c.name.clone()).collect(),
+    }
+}
+
+fn pk_name(t: &TableInfo) -> String {
+    t.indexes
+        .iter()
+        .find(|i| i.primary && i.name != "PRIMARY")
+        .map_or_else(|| format!("PK_{}", t.path.table), |i| i.name.clone())
+}
+
+/// CREATE TABLE plus (T-SQL) the statements for its indexes.
+pub fn create_statements(t: &TableInfo, d: Dialect) -> Vec<String> {
+    let name = table_name(&t.path, d);
+    let mut lines: Vec<String> = t.columns.iter().map(|c| format!("  {}", column_def(c, d))).collect();
+    let pk = primary_key(t);
+    if !pk.is_empty() {
+        lines.push(match d {
+            Dialect::MySql => format!("  PRIMARY KEY ({})", cols(&pk, d)),
+            Dialect::MsSql => format!(
+                "  CONSTRAINT {} PRIMARY KEY ({})",
+                quote_ident(&pk_name(t), d),
+                cols(&pk, d)
+            ),
+        });
+    }
+    if d == Dialect::MySql {
+        for ix in t.indexes.iter().filter(|i| !i.primary) {
+            lines.push(format!("  {}", mysql_index(ix)));
+        }
+    }
+    for fk in &t.foreign_keys {
+        lines.push(format!("  {}", fk_def(fk, d)));
+    }
+    for ck in &t.checks {
+        lines.push(format!("  {}", check_def(ck, d)));
+    }
+    let mut create = format!("CREATE TABLE {name} (\n{}\n)", lines.join(",\n"));
+    let mut out = Vec::new();
+    match d {
+        Dialect::MySql => {
+            create.push_str(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+            if !t.comment.is_empty() {
+                create.push_str(&format!(" COMMENT={}", string_literal(&t.comment, d)));
+            }
+            out.push(create);
+        }
+        Dialect::MsSql => {
+            out.push(create);
+            for ix in t.indexes.iter().filter(|i| !i.primary) {
+                out.push(mssql_index(ix, &name));
+            }
+        }
+    }
+    out
+}
+
+/// CREATE TABLE as one text (DDL view, demo database).
+pub fn create_table(t: &TableInfo, d: Dialect) -> String {
+    let mut s = create_statements(t, d).join(";\n\n");
+    s.push(';');
+    s
+}
+
+/// Statements that create a designed new table.
+pub fn create_design(t: &TableDesign, d: Dialect) -> Vec<String> {
+    create_statements(&t.to_table(), d)
+}
+
+/// Same definition, ignoring the name and the key flag (keys are compared on their own).
+fn same_def(a: &ColumnInfo, b: &ColumnInfo) -> bool {
+    let norm = |c: &ColumnInfo| ColumnInfo {
+        name: String::new(),
+        pk: false,
+        ..c.clone()
+    };
+    norm(a) == norm(b)
+}
+
+/// Statements that turn the table `old` (as described by the server) into `new`.
+/// Empty when nothing changed.
+pub fn alter(old: &TableInfo, new: &TableDesign, d: Dialect) -> Vec<String> {
+    // Old name -> new name for every column that stays.
+    let renames: HashMap<&str, &str> = new
+        .columns
+        .iter()
+        .filter_map(|c| c.was.as_deref().map(|w| (w, c.column.name.as_str())))
+        .filter(|(w, _)| old.columns.iter().any(|o| o.name == *w))
+        .collect();
+    let mapped = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .map(|c| renames.get(c.as_str()).map_or_else(|| c.clone(), |n| (*n).to_string()))
+            .collect()
+    };
+    let dropped: Vec<&ColumnInfo> = old
+        .columns
+        .iter()
+        .filter(|o| !renames.contains_key(o.name.as_str()))
+        .collect();
+
+    // Keys, indexes, foreign keys and checks: matched by name, compared after renames.
+    let old_pk = primary_key(old);
+    let new_pk: Vec<String> = new
+        .columns
+        .iter()
+        .filter(|c| c.column.pk)
+        .map(|c| c.column.name.clone())
+        .collect();
+    let as_set = |v: &[String]| v.iter().cloned().collect::<BTreeSet<String>>();
+    let pk_changed = as_set(&mapped(&old_pk)) != as_set(&new_pk);
+
+    let old_ix: Vec<IndexInfo> = old.indexes.iter().filter(|i| !i.primary).cloned().collect();
+    let new_ix: Vec<&IndexInfo> = new.indexes.iter().filter(|i| !i.primary).collect();
+    let ix_same = |o: &IndexInfo, n: &IndexInfo| {
+        mapped(&o.columns) == n.columns && o.unique == n.unique && o.kind.eq_ignore_ascii_case(&n.kind)
+    };
+    let ix_drop: Vec<&IndexInfo> = old_ix
+        .iter()
+        .filter(|o| !new_ix.iter().any(|n| n.name == o.name && ix_same(o, n)))
+        .collect();
+    let ix_add: Vec<&IndexInfo> = new_ix
+        .iter()
+        .copied()
+        .filter(|n| !old_ix.iter().any(|o| o.name == n.name && ix_same(o, n)))
+        .collect();
+
+    let fk_same = |o: &ForeignKeyInfo, n: &ForeignKeyInfo| {
+        mapped(&o.columns) == n.columns
+            && o.ref_table == n.ref_table
+            && o.ref_columns == n.ref_columns
+            && fk_action(&o.on_delete, d) == fk_action(&n.on_delete, d)
+            && fk_action(&o.on_update, d) == fk_action(&n.on_update, d)
+    };
+    let fk_drop: Vec<&ForeignKeyInfo> = old
+        .foreign_keys
+        .iter()
+        .filter(|o| !new.foreign_keys.iter().any(|n| n.name == o.name && fk_same(o, n)))
+        .collect();
+    let fk_add: Vec<&ForeignKeyInfo> = new
+        .foreign_keys
+        .iter()
+        .filter(|n| !old.foreign_keys.iter().any(|o| o.name == n.name && fk_same(o, n)))
+        .collect();
+
+    let ck_same = |o: &CheckInfo, n: &CheckInfo| o.expr.trim() == n.expr.trim();
+    let ck_drop: Vec<&CheckInfo> = old
+        .checks
+        .iter()
+        .filter(|o| !new.checks.iter().any(|n| n.name == o.name && ck_same(o, n)))
+        .collect();
+    let ck_add: Vec<&CheckInfo> = new
+        .checks
+        .iter()
+        .filter(|n| !old.checks.iter().any(|o| o.name == n.name && ck_same(o, n)))
+        .collect();
+
+    let table = table_name(&old.path, d);
+    let q = |s: &str| quote_ident(s, d);
+    let renamed_table = new.path.table.trim() != old.path.table;
+    let mut out = Vec::new();
+
+    match d {
+        Dialect::MySql => {
+            if !fk_drop.is_empty() {
+                let clauses: Vec<String> = fk_drop
+                    .iter()
+                    .map(|f| format!("DROP FOREIGN KEY {}", q(&f.name)))
+                    .collect();
+                out.push(format!("ALTER TABLE {table}\n  {}", clauses.join(",\n  ")));
+            }
+            let mut clauses: Vec<String> = Vec::new();
+            clauses.extend(ck_drop.iter().map(|c| format!("DROP CONSTRAINT {}", q(&c.name))));
+            clauses.extend(ix_drop.iter().map(|i| format!("DROP INDEX {}", q(&i.name))));
+            if pk_changed && !old_pk.is_empty() {
+                clauses.push("DROP PRIMARY KEY".into());
+            }
+            clauses.extend(dropped.iter().map(|c| format!("DROP COLUMN {}", q(&c.name))));
+
+            // Order: kept columns whose order changed get a position from the first change on;
+            // new columns get one unless they only follow at the end.
+            let kept_old: Vec<&str> = old
+                .columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .filter(|n| renames.contains_key(n))
+                .collect();
+            let kept_new: Vec<&str> = new
+                .columns
+                .iter()
+                .filter_map(|c| c.was.as_deref())
+                .filter(|w| renames.contains_key(w))
+                .collect();
+            let first_move = kept_old.iter().zip(&kept_new).position(|(a, b)| a != b);
+            let last_kept = new
+                .columns
+                .iter()
+                .rposition(|c| c.was.as_deref().is_some_and(|w| renames.contains_key(w)));
+            let mut kept_seen = 0;
+            for (i, c) in new.columns.iter().enumerate() {
+                let pos = match i.checked_sub(1).and_then(|p| new.columns.get(p)) {
+                    Some(prev) => format!(" AFTER {}", q(prev.column.name.trim())),
+                    None => " FIRST".to_string(),
+                };
+                match c.was.as_deref().and_then(|w| old.columns.iter().find(|o| o.name == w)) {
+                    Some(o) => {
+                        let moved = first_move.is_some_and(|f| kept_seen >= f);
+                        kept_seen += 1;
+                        let renamed = o.name != c.column.name.trim();
+                        if renamed || moved || !same_def(o, &c.column) {
+                            clauses.push(format!(
+                                "CHANGE COLUMN {} {}{}",
+                                q(&o.name),
+                                column_def(&c.column, d),
+                                if moved { pos.as_str() } else { "" }
+                            ));
+                        }
+                    }
+                    None => {
+                        let at_end = last_kept.is_none_or(|l| i > l);
+                        clauses.push(format!(
+                            "ADD COLUMN {}{}",
+                            column_def(&c.column, d),
+                            if at_end { "" } else { pos.as_str() }
+                        ));
+                    }
+                }
+            }
+            if pk_changed && !new_pk.is_empty() {
+                clauses.push(format!("ADD PRIMARY KEY ({})", cols(&new_pk, d)));
+            }
+            clauses.extend(ix_add.iter().map(|i| format!("ADD {}", mysql_index(i))));
+            clauses.extend(ck_add.iter().map(|c| format!("ADD {}", check_def(c, d))));
+            if new.comment != old.comment {
+                clauses.push(format!("COMMENT = {}", string_literal(&new.comment, d)));
+            }
+            if !clauses.is_empty() {
+                out.push(format!("ALTER TABLE {table}\n  {}", clauses.join(",\n  ")));
+            }
+            if !fk_add.is_empty() {
+                let clauses: Vec<String> = fk_add.iter().map(|f| format!("ADD {}", fk_def(f, d))).collect();
+                out.push(format!("ALTER TABLE {table}\n  {}", clauses.join(",\n  ")));
+            }
+            if renamed_table {
+                out.push(rename_table(&old.path, &new.path.table, d));
+            }
+        }
+        Dialect::MsSql => {
+            for f in &fk_drop {
+                out.push(format!("ALTER TABLE {table} DROP CONSTRAINT {}", q(&f.name)));
+            }
+            for c in &ck_drop {
+                out.push(format!("ALTER TABLE {table} DROP CONSTRAINT {}", q(&c.name)));
+            }
+            for i in &ix_drop {
+                out.push(format!("DROP INDEX {} ON {table}", q(&i.name)));
+            }
+            if pk_changed && !old_pk.is_empty() {
+                out.push(format!("ALTER TABLE {table} DROP CONSTRAINT {}", q(&pk_name(old))));
+            }
+            for c in &dropped {
+                out.push(format!("ALTER TABLE {table} DROP COLUMN {}", q(&c.name)));
+            }
+            for c in &new.columns {
+                match c.was.as_deref().and_then(|w| old.columns.iter().find(|o| o.name == w)) {
+                    Some(o) => {
+                        let name = c.column.name.trim();
+                        if o.name != name {
+                            let obj = if old.path.schema.is_empty() {
+                                format!("{}.{}", old.path.table, o.name)
+                            } else {
+                                format!("{}.{}.{}", old.path.schema, old.path.table, o.name)
+                            };
+                            out.push(format!(
+                                "EXEC sp_rename {}, {}, N'COLUMN'",
+                                string_literal(&obj, d),
+                                string_literal(name, d)
+                            ));
+                        }
+                        let (a, b) = (o, &c.column);
+                        if (a.ty.trim(), a.nullable, a.collation.as_str())
+                            != (b.ty.trim(), b.nullable, b.collation.as_str())
+                        {
+                            let mut s = format!("ALTER TABLE {table} ALTER COLUMN {} {}", q(name), b.ty.trim());
+                            if let Some(coll) = plain_name(&b.collation) {
+                                s.push_str(&format!(" COLLATE {coll}"));
+                            }
+                            s.push_str(if b.nullable { " NULL" } else { " NOT NULL" });
+                            out.push(s);
+                        }
+                    }
+                    None => out.push(format!("ALTER TABLE {table} ADD {}", column_def(&c.column, d))),
+                }
+            }
+            if pk_changed && !new_pk.is_empty() {
+                out.push(format!(
+                    "ALTER TABLE {table} ADD CONSTRAINT {} PRIMARY KEY ({})",
+                    q(&format!("PK_{}", new.path.table.trim())),
+                    cols(&new_pk, d)
+                ));
+            }
+            for i in &ix_add {
+                out.push(mssql_index(i, &table));
+            }
+            for f in &fk_add {
+                out.push(format!("ALTER TABLE {table} ADD {}", fk_def(f, d)));
+            }
+            for c in &ck_add {
+                out.push(format!("ALTER TABLE {table} ADD {}", check_def(c, d)));
+            }
+            if renamed_table {
+                out.push(rename_table(&old.path, &new.path.table, d));
+            }
+        }
+    }
+    out
+}
+
+pub fn rename_table(old: &ObjectPath, new_name: &str, d: Dialect) -> String {
+    let new_name = new_name.trim();
+    match d {
+        Dialect::MySql => format!("RENAME TABLE {} TO {}", table_name(old, d), quote_ident(new_name, d)),
+        Dialect::MsSql => {
+            let obj = if old.schema.is_empty() {
+                old.table.clone()
+            } else {
+                format!("{}.{}", old.schema, old.table)
+            };
+            format!(
+                "EXEC sp_rename {}, {}",
+                string_literal(&obj, d),
+                string_literal(new_name, d)
+            )
+        }
+    }
+}
+
+pub fn truncate_table(p: &ObjectPath, d: Dialect) -> String {
+    format!("TRUNCATE TABLE {}", table_name(p, d))
+}
+
+pub fn drop_table(p: &ObjectPath, d: Dialect) -> String {
+    format!("DROP TABLE {}", table_name(p, d))
+}
+
+/// CREATE DATABASE; `charset` and `collation` are optional (MySQL) and must be plain names.
+pub fn create_database(name: &str, charset: &str, collation: &str, d: Dialect) -> String {
+    let mut s = format!("CREATE DATABASE {}", quote_ident(name.trim(), d));
+    if d == Dialect::MySql
+        && let Some(cs) = plain_name(charset)
+    {
+        s.push_str(&format!(" CHARACTER SET {cs}"));
+    }
+    if let Some(coll) = plain_name(collation) {
+        s.push_str(&format!(" COLLATE {coll}"));
+    }
+    s
+}
+
+pub fn drop_database(name: &str, d: Dialect) -> String {
+    format!("DROP DATABASE {}", quote_ident(name.trim(), d))
+}

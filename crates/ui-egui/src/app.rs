@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use dbcraft_core::{
-    AgentAccess, ColumnInfo, ConnConfig, ConnId, DbKind, Mark, ObjectPath, ResultSet, SshAuth, SshConfig, TableInfo,
-    TlsMode,
+    AgentAccess, ColumnInfo, ConnConfig, ConnId, DbKind, Mark, ObjectPath, ResultSet, SshAuth, SshConfig, TableDesign,
+    TableInfo, TlsMode,
 };
 use dbcraft_engine::Session;
 use dbcraft_i18n::{Lang, tr, trf};
@@ -78,6 +78,14 @@ impl Tab {
         match self {
             Self::Data(d) => d.obj.table.clone(),
             Self::Query(q) => q.title.clone(),
+            Self::Design(d) if d.is_new => {
+                let name = d.design.path.table.trim();
+                if name.is_empty() {
+                    tr("New table").to_string()
+                } else {
+                    trf("{table} (new)", &[("table", name)])
+                }
+            }
             Self::Design(d) => trf("{table} (design)", &[("table", &d.obj.table)]),
         }
     }
@@ -252,15 +260,22 @@ pub enum DesignSection {
     Columns,
     Indexes,
     ForeignKeys,
+    Checks,
+    Options,
     Ddl,
 }
 
 pub struct DesignTab {
+    /// The table on the server (for a new table: where it is created).
     pub obj: ObjRef,
-    /// The table as described by the server (None while loading).
+    /// The table as described by the server (None while loading, and for a new table).
     pub original: Option<TableInfo>,
-    pub columns: Vec<ColumnInfo>,
+    /// Not on the server yet: saving runs CREATE TABLE.
+    pub is_new: bool,
+    /// What is being edited; compared with `original` for the ALTER statements.
+    pub design: TableDesign,
     pub section: DesignSection,
+    /// Selected row of the current section (column, index, foreign key or check).
     pub selected: Option<usize>,
     pub ddl: Option<String>,
     pub ddl_req: Option<u64>,
@@ -268,8 +283,52 @@ pub struct DesignTab {
 }
 
 impl DesignTab {
+    /// Designer for an existing table (loads it) or a new one.
+    pub fn new(obj: ObjRef, original: Option<TableInfo>, is_new: bool) -> Self {
+        let design = match &original {
+            Some(t) => TableDesign::from_table(t),
+            None => TableDesign::new_table(obj.path()),
+        };
+        Self {
+            obj,
+            original,
+            is_new,
+            design,
+            section: DesignSection::Columns,
+            selected: None,
+            ddl: None,
+            ddl_req: None,
+            apply_req: None,
+        }
+    }
+
     pub fn changed(&self) -> bool {
-        self.original.as_ref().is_some_and(|o| o.columns != self.columns)
+        if self.is_new {
+            return !self.design.columns.is_empty();
+        }
+        self.original
+            .as_ref()
+            .is_some_and(|o| TableDesign::from_table(o) != self.design)
+    }
+
+    /// Back to what the server has (or an empty new table).
+    pub fn discard(&mut self) {
+        self.design = match &self.original {
+            Some(t) => TableDesign::from_table(t),
+            None => TableDesign::new_table(self.obj.path()),
+        };
+        self.selected = None;
+    }
+
+    /// Number of rows in the current section.
+    pub fn rows(&self) -> usize {
+        match self.section {
+            DesignSection::Columns => self.design.columns.len(),
+            DesignSection::Indexes => self.design.indexes.len(),
+            DesignSection::ForeignKeys => self.design.foreign_keys.len(),
+            DesignSection::Checks => self.design.checks.len(),
+            DesignSection::Options | DesignSection::Ddl => 0,
+        }
     }
 }
 
@@ -461,8 +520,10 @@ pub enum Dialog {
         sql: Vec<String>,
         confirmed: bool,
     },
-    Drop {
-        obj: ObjRef,
+    /// Drop, empty or rename a table, create or drop a database.
+    Structure {
+        op: StructOp,
+        /// The name typed to confirm (destructive changes on production connections).
         typed: String,
     },
     Export {
@@ -507,7 +568,76 @@ pub struct SettingsForm {
 
 /// What to do when a request outside the tabs finishes.
 pub enum Follow {
-    Drop(ObjRef),
+    /// A structure change from the tree; the tabs follow it when it worked.
+    Structure(StructOp),
+}
+
+/// Structure changes started from the tree (the designer has its own tab).
+#[derive(Clone, Debug, PartialEq)]
+pub enum StructOp {
+    DropTable(ObjRef),
+    Truncate(ObjRef),
+    Rename {
+        obj: ObjRef,
+        name: String,
+    },
+    NewDb {
+        conn: ConnId,
+        name: String,
+        charset: String,
+        collation: String,
+    },
+    DropDb {
+        conn: ConnId,
+        name: String,
+    },
+}
+
+impl StructOp {
+    pub fn conn(&self) -> ConnId {
+        match self {
+            Self::DropTable(o) | Self::Truncate(o) | Self::Rename { obj: o, .. } => o.conn,
+            Self::NewDb { conn, .. } | Self::DropDb { conn, .. } => *conn,
+        }
+    }
+
+    /// Deletes data: the button is red, production needs the name typed.
+    pub fn destructive(&self) -> bool {
+        matches!(self, Self::DropTable(_) | Self::Truncate(_) | Self::DropDb { .. })
+    }
+
+    /// The name to type on production connections.
+    pub fn target(&self) -> &str {
+        match self {
+            Self::DropTable(o) | Self::Truncate(o) | Self::Rename { obj: o, .. } => &o.table,
+            Self::NewDb { name, .. } | Self::DropDb { name, .. } => name,
+        }
+    }
+
+    /// Engine command and parameters (`confirmed` is added when the user confirmed).
+    pub fn command(&self, preview: bool) -> (&'static str, Json) {
+        let (cmd, mut p) = match self {
+            Self::DropTable(o) => ("table.drop", o.params()),
+            Self::Truncate(o) => ("table.truncate", o.params()),
+            Self::Rename { obj, name } => {
+                let mut p = obj.params();
+                p["name"] = json!(name);
+                ("table.rename", p)
+            }
+            Self::NewDb {
+                conn,
+                name,
+                charset,
+                collation,
+            } => (
+                "db.create",
+                json!({"conn": conn, "name": name, "charset": charset, "collation": collation}),
+            ),
+            Self::DropDb { conn, name } => ("db.drop", json!({"conn": conn, "name": name})),
+        };
+        p["preview"] = json!(preview);
+        (cmd, p)
+    }
 }
 
 pub struct Palette {
@@ -585,8 +715,15 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     u("table.import", "Import CSV…", None),
     u("table.dump", "SQL dump…", None),
     u("table.drop", "Drop table…", None),
-    u("design.addColumn", "Add column", None),
-    u("design.removeColumn", "Remove column", None),
+    u("design.add", "Add (column, index, key or check)", None),
+    u("design.remove", "Remove the selected row", None),
+    u("design.moveUp", "Move up", None),
+    u("design.moveDown", "Move down", None),
+    u("table.new", "New table…", None),
+    u("table.rename", "Rename table…", None),
+    u("table.truncate", "Empty table…", None),
+    u("db.new", "New database…", None),
+    u("db.drop", "Drop database…", None),
     u("design.save", "Save design…", None),
     u("design.discard", "Discard design changes", None),
     u("tab.close", "Close tab", Some("Ctrl+W")),
@@ -758,8 +895,31 @@ impl App {
         }
         match self.active_tab()? {
             Tab::Data(d) => Some(d.obj.clone()),
-            Tab::Design(d) => Some(d.obj.clone()),
-            Tab::Query(_) => None,
+            Tab::Design(d) if !d.is_new => Some(d.obj.clone()),
+            Tab::Design(_) | Tab::Query(_) => None,
+        }
+    }
+
+    /// The database the user means `(conn, db, schema)`: the tree node selected (a database,
+    /// schema or anything below it), else the one of the active tab.
+    pub fn selected_db(&self) -> Option<(ConnId, String, String)> {
+        if let Some(key) = &self.tree_sel {
+            if let Some(obj) = Self::obj_from_key(key) {
+                return Some((obj.conn, obj.db, obj.schema));
+            }
+            let parts: Vec<&str> = key.split('/').collect();
+            if parts.first() == Some(&"c")
+                && let (Some(conn), Some(db)) = (parts.get(1).and_then(|c| c.parse().ok()), parts.get(2))
+                && !db.is_empty()
+            {
+                let schema = parts.get(3).copied().unwrap_or_default();
+                return Some((conn, (*db).to_string(), schema.to_string()));
+            }
+        }
+        match self.active_tab()? {
+            Tab::Data(d) => Some((d.obj.conn, d.obj.db.clone(), d.obj.schema.clone())),
+            Tab::Design(d) => Some((d.obj.conn, d.obj.db.clone(), d.obj.schema.clone())),
+            Tab::Query(q) => Some((q.conn, q.db.clone(), String::new())),
         }
     }
 
@@ -788,7 +948,6 @@ impl App {
         let tab = self.active_tab();
         let data = matches!(tab, Some(Tab::Data(_)));
         let query = matches!(tab, Some(Tab::Query(_)));
-        let design = matches!(tab, Some(Tab::Design(_)));
         let editable_data = match tab {
             Some(Tab::Data(d)) => self.table(&d.obj).is_some_and(|t| !t.key_columns().is_empty()) && d.rows.is_some(),
             _ => false,
@@ -815,8 +974,15 @@ impl App {
             "data.addRow" | "data.deleteRow" | "data.setNull" => editable_data,
             "data.apply" | "data.discard" => pending,
             "table.open" | "table.design" | "table.newQuery" | "table.export" | "table.import" | "table.dump"
-            | "table.drop" => self.current_table().is_some(),
-            "design.addColumn" | "design.removeColumn" => design,
+            | "table.drop" | "table.truncate" | "table.rename" => self.current_table().is_some(),
+            "table.new" | "db.drop" => self.selected_db().is_some_and(|(c, _, _)| self.s.is_open(c)),
+            "db.new" => sel_conn.is_some_and(|c| self.s.is_open(c)),
+            "design.add" => {
+                matches!(tab, Some(Tab::Design(d)) if !matches!(d.section, DesignSection::Options | DesignSection::Ddl))
+            }
+            "design.remove" | "design.moveUp" | "design.moveDown" => {
+                matches!(tab, Some(Tab::Design(d)) if d.selected.is_some_and(|s| s < d.rows()))
+            }
             "design.save" | "design.discard" => matches!(tab, Some(Tab::Design(d)) if d.changed()),
             "tab.close" | "tab.next" => !self.tabs.is_empty(),
             _ => true,
@@ -1054,60 +1220,64 @@ impl App {
                 }
             }
             "table.import" | "table.dump" => self.notify(tr("Not built in yet (planned for M7)")),
-            "table.drop" => {
+            "table.drop" | "table.truncate" | "table.rename" => {
                 if let Some(obj) = self.current_table() {
-                    self.dialog = Some(Dialog::Drop {
-                        obj,
-                        typed: String::new(),
+                    let op = match id {
+                        "table.drop" => StructOp::DropTable(obj),
+                        "table.truncate" => StructOp::Truncate(obj),
+                        _ => StructOp::Rename {
+                            name: obj.table.clone(),
+                            obj,
+                        },
+                    };
+                    self.structure(op);
+                }
+            }
+            "table.new" => {
+                if let Some((conn, db, schema)) = self.selected_db() {
+                    self.new_table(conn, &db, &schema);
+                }
+            }
+            "db.new" => {
+                if let Some(conn) = self.selected_conn().filter(|c| self.s.is_open(*c)) {
+                    let mysql = self.dialect(conn) == Dialect::MySql;
+                    self.structure(StructOp::NewDb {
+                        conn,
+                        name: String::new(),
+                        charset: if mysql { "utf8mb4".into() } else { String::new() },
+                        collation: if mysql {
+                            "utf8mb4_unicode_ci".into()
+                        } else {
+                            String::new()
+                        },
                     });
                 }
             }
-            "design.addColumn" => {
+            "db.drop" => {
+                if let Some((conn, name, _)) = self.selected_db() {
+                    self.structure(StructOp::DropDb { conn, name });
+                }
+            }
+            "design.add" => {
+                let dialect = self.active_conn().map_or(Dialect::MySql, |c| self.dialect(c));
                 if let Some(Tab::Design(d)) = self.tabs.get_mut(self.active) {
-                    let n = d.columns.len() + 1;
-                    d.columns.push(ColumnInfo {
-                        name: format!("new_column_{n}"),
-                        ty: "varchar(100)".into(),
-                        nullable: true,
-                        default: "NULL".into(),
-                        pk: false,
-                        auto: false,
-                        comment: String::new(),
-                    });
-                    d.selected = Some(d.columns.len() - 1);
+                    crate::design::add_row(d, dialect);
                 }
             }
-            "design.removeColumn" => {
-                if let Some(Tab::Design(d)) = self.tabs.get_mut(self.active)
-                    && let Some(i) = d.selected
-                    && i < d.columns.len()
-                {
-                    d.columns.remove(i);
-                    d.selected = None;
+            "design.remove" => {
+                if let Some(Tab::Design(d)) = self.tabs.get_mut(self.active) {
+                    crate::design::remove_row(d);
                 }
             }
-            "design.save" => {
-                if let Some(Tab::Design(d)) = self.tabs.get(self.active)
-                    && let Some(o) = &d.original
-                {
-                    let sql = dbcraft_sql::generate::alter_columns(
-                        &d.obj.path(),
-                        self.dialect(d.obj.conn),
-                        &o.columns,
-                        &d.columns,
-                    );
-                    self.dialog = Some(Dialog::ApplyDesign {
-                        tab: self.active,
-                        sql,
-                        confirmed: false,
-                    });
+            "design.moveUp" | "design.moveDown" => {
+                if let Some(Tab::Design(d)) = self.tabs.get_mut(self.active) {
+                    crate::design::move_row(d, id == "design.moveUp");
                 }
             }
+            "design.save" => self.save_design(),
             "design.discard" => {
-                if let Some(Tab::Design(d)) = self.tabs.get_mut(self.active)
-                    && let Some(o) = &d.original
-                {
-                    d.columns = o.columns.clone();
+                if let Some(Tab::Design(d)) = self.tabs.get_mut(self.active) {
+                    d.discard();
                 }
             }
             "tab.close" => self.close_tab(self.active),
@@ -1214,17 +1384,67 @@ impl App {
             return;
         }
         let original = self.table(&obj).cloned();
-        self.tabs.push(Tab::Design(DesignTab {
-            columns: original.as_ref().map(|t| t.columns.clone()).unwrap_or_default(),
-            original,
-            obj,
-            section: DesignSection::Columns,
-            selected: None,
-            ddl: None,
-            ddl_req: None,
-            apply_req: None,
-        }));
+        self.tabs.push(Tab::Design(DesignTab::new(obj, original, false)));
         self.active = self.tabs.len() - 1;
+    }
+
+    /// The designer for a new table in `db` (schema for T-SQL), starting with an id column.
+    pub fn new_table(&mut self, conn: ConnId, db: &str, schema: &str) {
+        let schema = if schema.is_empty() && self.dialect(conn) == Dialect::MsSql {
+            "dbo"
+        } else {
+            schema
+        };
+        let mut d = DesignTab::new(ObjRef::new(conn, db, schema, ""), None, true);
+        crate::design::add_row(&mut d, self.dialect(conn));
+        if let Some(c) = d.design.columns.first_mut() {
+            c.column = crate::design::id_column(self.dialect(conn));
+        }
+        d.selected = None;
+        self.tabs.push(Tab::Design(d));
+        self.active = self.tabs.len() - 1;
+    }
+
+    /// Open the dialog for a structure change from the tree.
+    pub fn structure(&mut self, op: StructOp) {
+        self.dialog = Some(Dialog::Structure {
+            op,
+            typed: String::new(),
+        });
+    }
+
+    /// Preview the designer's statements through the engine and ask for confirmation.
+    fn save_design(&mut self) {
+        let Some(Tab::Design(d)) = self.tabs.get(self.active) else {
+            return;
+        };
+        let (cmd, p) = crate::design::save_params(d, true);
+        let Some(r) = self.exec(cmd, p) else {
+            return;
+        };
+        let problems: Vec<String> = r
+            .get("problems")
+            .and_then(Json::as_array)
+            .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        if let Some(first) = problems.first() {
+            self.notify(first.clone());
+            return;
+        }
+        let sql: Vec<String> = r
+            .get("statements")
+            .and_then(Json::as_array)
+            .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        if sql.is_empty() {
+            self.notify(tr("No changes"));
+            return;
+        }
+        self.dialog = Some(Dialog::ApplyDesign {
+            tab: self.active,
+            sql,
+            confirmed: false,
+        });
     }
 
     pub fn open_query(&mut self, conn: ConnId, db: String, text: String) {

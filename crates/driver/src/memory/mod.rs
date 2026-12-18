@@ -101,7 +101,7 @@ impl Connection for MemoryDb {
 
     fn ddl(&mut self, path: &ObjectPath) -> Result<String> {
         let t = self.describe(path)?;
-        Ok(dbcraft_sql::generate::create_table(&t, self.dialect()))
+        Ok(dbcraft_sql::ddl::create_table(&t, self.dialect()))
     }
 
     fn execute(
@@ -113,12 +113,21 @@ impl Connection for MemoryDb {
         cancel: &CancelToken,
     ) -> Result<Outcome> {
         cancel.check()?;
-        self.database(db)?;
         let up: String = sql
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
             .to_ascii_uppercase();
+        // Without a database (like a server connection with none selected) only statements
+        // about databases work; the demo accepts them and changes nothing.
+        if db.is_empty() {
+            return if up.starts_with("CREATE DATABASE") || up.starts_with("DROP DATABASE") || up.starts_with("SET ") {
+                Ok(Outcome::Ok)
+            } else {
+                Err(DriverError::new(ErrorKind::NotFound, "No database selected"))
+            };
+        }
+        self.database(db)?;
         if self.kind == DbKind::MsSql && up.starts_with("SET SHOWPLAN_ALL") {
             self.showplan = up.trim_end_matches(';').ends_with(" ON");
             return Ok(Outcome::Ok);

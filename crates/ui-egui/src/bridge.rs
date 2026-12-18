@@ -6,14 +6,14 @@
 
 use std::time::Duration;
 
-use dbcraft_core::{ColumnInfo, ConnId, Mark, Outcome};
+use dbcraft_core::{ColumnInfo, ConnId, DesignColumn, IndexInfo, Mark, Outcome, TableDesign};
 use dbcraft_engine::{ConnState, Event, Reply, ReqState, StmtResult};
 use dbcraft_i18n::{tr, trf};
 use serde_json::{Value as Json, json};
 
 use crate::app::{
     App, BottomTab, ConnForm, ConnSection, DesignSection, Dialog, Follow, Job, JobState, MsgKind, ObjRef, Palette,
-    QResult, Tab,
+    QResult, StructOp, Tab,
 };
 
 impl App {
@@ -226,7 +226,7 @@ impl App {
         }
     }
 
-    fn describe(&mut self, obj: &ObjRef) {
+    pub(crate) fn describe(&mut self, obj: &ObjRef) {
         self.ensure(format!("d/{}", App::table_key(obj)), "table.describe", obj.params());
     }
 
@@ -234,7 +234,7 @@ impl App {
         for i in 0..self.tabs.len() {
             let (obj, needs_table) = match self.tabs.get(i) {
                 Some(Tab::Data(d)) if d.stale && d.req.is_none() => (d.obj.clone(), true),
-                Some(Tab::Design(d)) if d.original.is_none() => (d.obj.clone(), true),
+                Some(Tab::Design(d)) if d.original.is_none() && !d.is_new => (d.obj.clone(), true),
                 _ => continue,
             };
             if needs_table && self.table(&obj).is_none() {
@@ -273,8 +273,9 @@ impl App {
                 }
                 Some(Tab::Design(d)) => {
                     if let Some(t) = table {
-                        d.columns = t.columns.clone();
+                        d.design = TableDesign::from_table(&t);
                         d.original = Some(t);
+                        d.selected = None;
                     }
                 }
                 _ => {}
@@ -285,7 +286,7 @@ impl App {
             let Some(Tab::Design(d)) = self.tabs.get(i) else {
                 continue;
             };
-            if d.section != DesignSection::Ddl || d.ddl.is_some() || d.ddl_req.is_some() {
+            if d.section != DesignSection::Ddl || d.is_new || d.ddl.is_some() || d.ddl_req.is_some() {
                 continue;
             }
             let p = d.obj.params();
@@ -342,7 +343,7 @@ impl App {
             }
             return;
         }
-        if let Some(Follow::Drop(obj)) = self.follow.remove(&req) {
+        if let Some(Follow::Structure(op)) = self.follow.remove(&req) {
             let ok =
                 matches!(&state, ReqState::Done(Reply::Statements(list)) if list.iter().all(|s| s.outcome.is_ok()));
             let error = match &state {
@@ -353,14 +354,25 @@ impl App {
                     .unwrap_or_default(),
                 _ => String::new(),
             };
-            let msg = match (ok, self.demo(obj.conn)) {
-                (true, true) => trf(
-                    "Table {table} dropped (demo database: nothing was changed)",
-                    &[("table", &obj.table)],
+            if !ok {
+                self.notify(trf("Not done: {error}", &[("error", &error)]));
+                return;
+            }
+            let mut msg = match &op {
+                StructOp::DropTable(o) => trf("Table {table} dropped", &[("table", &o.table)]),
+                StructOp::Truncate(o) => trf("Table {table} emptied", &[("table", &o.table)]),
+                StructOp::Rename { obj, name } => trf(
+                    "Table {table} renamed to {name}",
+                    &[("table", &obj.table), ("name", name.trim())],
                 ),
-                (true, false) => trf("Table {table} dropped", &[("table", &obj.table)]),
-                (false, _) => trf("Not dropped: {error}", &[("error", &error)]),
+                StructOp::NewDb { name, .. } => trf("Database {db} created", &[("db", name.trim())]),
+                StructOp::DropDb { name, .. } => trf("Database {db} dropped", &[("db", name)]),
             };
+            if self.demo(op.conn()) {
+                msg = format!("{msg} {}", tr("(demo database: nothing was changed)"));
+            } else {
+                self.follow_structure(&op);
+            }
             self.notify(msg);
             return;
         }
@@ -493,22 +505,41 @@ impl App {
                         } else {
                             tr("Design saved").to_string()
                         });
+                        // The table now has the designed name (new or renamed).
+                        d.obj.table = d.design.path.table.trim().to_string();
+                        d.is_new = false;
+                        d.ddl = None;
                         if demo {
-                            // The demo table did not change: keep the edits visible as saved.
-                            if let Some(o) = d.original.as_mut() {
-                                o.columns = d.columns.clone();
-                            }
+                            // The demo database does not change: keep the edits visible as saved.
+                            let mut t = d.design.to_table();
+                            t.path = d.obj.path();
+                            d.design = TableDesign::from_table(&t);
+                            d.original = Some(t);
                         } else {
+                            // Load what the server has now.
                             d.original = None;
-                            d.ddl = None;
                         }
                     }
                     Ok(list) => {
+                        let failed = list.iter().position(|s| s.outcome.is_err()).unwrap_or(0);
                         let e = list
                             .iter()
                             .find_map(|s| s.outcome.as_ref().err().map(|e| e.message.clone()))
                             .unwrap_or_default();
-                        notice = Some(trf("Not saved: {error}", &[("error", &e)]));
+                        if failed == 0 {
+                            notice = Some(trf("Not saved: {error}", &[("error", &e)]));
+                        } else {
+                            // DDL is not transactional: the statements before the error took
+                            // effect. Show the server's state again.
+                            notice = Some(trf(
+                                "Saved only in part ({n} statements ran), then: {error}",
+                                &[("n", &failed.to_string()), ("error", &e)],
+                            ));
+                            if !d.is_new {
+                                d.original = None;
+                                d.ddl = None;
+                            }
+                        }
                     }
                     Err(e) => notice = Some(trf("Not saved: {error}", &[("error", &e)])),
                 }
@@ -520,7 +551,60 @@ impl App {
         }
     }
 
-    /// Clear remembered load errors of a connection (retry on the next frame).
+    /// Tabs follow a structure change that worked: tabs of a dropped table or database close,
+    /// tabs of a renamed table take the new name, emptied tables reload.
+    fn follow_structure(&mut self, op: &StructOp) {
+        let gone = |tab: &Tab| -> bool {
+            let obj = match tab {
+                Tab::Data(d) => &d.obj,
+                Tab::Design(d) if !d.is_new => &d.obj,
+                _ => return false,
+            };
+            match op {
+                StructOp::DropTable(o) => obj == o,
+                StructOp::DropDb { conn, name } => obj.conn == *conn && obj.db == *name,
+                _ => false,
+            }
+        };
+        let before = self.tabs.len();
+        let active_gone = self.tabs.get(self.active).is_some_and(gone);
+        self.tabs.retain(|t| !gone(t));
+        if self.tabs.len() != before {
+            self.active = if active_gone {
+                self.tabs.len().saturating_sub(1)
+            } else {
+                self.active.min(self.tabs.len().saturating_sub(1))
+            };
+        }
+        for tab in &mut self.tabs {
+            match (tab, op) {
+                (Tab::Data(d), StructOp::Rename { obj, name }) if d.obj == *obj => {
+                    d.obj.table = name.trim().to_string();
+                    d.clear_changes();
+                    d.reload();
+                }
+                (Tab::Design(d), StructOp::Rename { obj, name }) if d.obj == *obj => {
+                    d.obj.table = name.trim().to_string();
+                    d.original = None;
+                    d.ddl = None;
+                }
+                (Tab::Data(d), StructOp::Truncate(obj)) if d.obj == *obj => {
+                    d.clear_changes();
+                    d.page = 0;
+                    d.reload();
+                }
+                _ => {}
+            }
+        }
+        if let StructOp::DropDb { conn, name } | StructOp::NewDb { conn, name, .. } = op {
+            let key = format!("c/{conn}/{}", name.trim());
+            self.expanded.retain(|k| !k.starts_with(&key));
+            if self.tree_sel.as_deref().is_some_and(|k| k.starts_with(&key)) {
+                self.tree_sel = Some(format!("c/{conn}"));
+            }
+        }
+    }
+
     /// Forget what is cached about one database; the tree loads it again while it is shown.
     pub fn refresh_db(&mut self, conn: ConnId, db: &str) {
         let cache = &mut self.s.cache;
@@ -530,6 +614,7 @@ impl App {
         self.retry_loads(conn);
     }
 
+    /// Clear remembered load errors of a connection (retry on the next frame).
     pub fn retry_loads(&mut self, conn: ConnId) {
         let c = format!("c/{conn}");
         let d = format!("d/t/{conn}/");
@@ -658,24 +743,90 @@ impl App {
                 self.run("query.explain");
                 self.pump();
             }
-            "design" => {
+            "design" | "designix" | "designfk" => {
                 self.open_design(staging_orders.clone());
                 self.pump();
                 if let Some(Tab::Design(d)) = self.tabs.get_mut(self.active) {
-                    if let Some(c) = d.columns.get_mut(7) {
-                        c.ty = "varchar(500)".into();
-                        c.comment = "Customer note shown on the packing slip".into();
+                    // note: longer and with a comment; tracking_code: new, after shipped_at.
+                    if let Some(c) = d.design.columns.iter_mut().find(|c| c.column.name == "note") {
+                        c.column.ty = "varchar(500)".into();
+                        c.column.comment = "Customer note shown on the packing slip".into();
                     }
-                    d.columns.push(ColumnInfo {
-                        name: "tracking_code".into(),
-                        ty: "varchar(64)".into(),
-                        nullable: true,
-                        default: "NULL".into(),
-                        pk: false,
-                        auto: false,
-                        comment: String::new(),
+                    let at = d
+                        .design
+                        .columns
+                        .iter()
+                        .position(|c| c.column.name == "shipped_at")
+                        .map_or(d.design.columns.len(), |p| p + 1);
+                    d.design.columns.insert(
+                        at,
+                        DesignColumn {
+                            was: None,
+                            column: ColumnInfo {
+                                name: "tracking_code".into(),
+                                ty: "varchar(64)".into(),
+                                nullable: true,
+                                ..ColumnInfo::default()
+                            },
+                        },
+                    );
+                    d.design.indexes.push(IndexInfo {
+                        name: "uq_orders_tracking".into(),
+                        columns: vec!["tracking_code".into()],
+                        unique: true,
+                        ..IndexInfo::default()
                     });
-                    d.selected = Some(8);
+                    d.selected = Some(at);
+                    match scene {
+                        "designix" => {
+                            d.section = DesignSection::Indexes;
+                            d.selected = Some(d.design.indexes.len() - 1);
+                        }
+                        "designfk" => {
+                            d.section = DesignSection::ForeignKeys;
+                            d.selected = Some(0);
+                        }
+                        _ => {}
+                    }
+                }
+                self.pump();
+            }
+            "newdb" => {
+                self.structure(StructOp::NewDb {
+                    conn: 2,
+                    name: "shop_archive_2026".into(),
+                    charset: "utf8mb4".into(),
+                    collation: "utf8mb4_unicode_ci".into(),
+                });
+            }
+            "rename" => {
+                self.structure(StructOp::Rename {
+                    obj: staging_orders.clone(),
+                    name: "orders_2026".into(),
+                });
+            }
+            "newtable" => {
+                self.new_table(2, "shop", "");
+                if let Some(Tab::Design(d)) = self.tabs.get_mut(self.active) {
+                    d.design.path.table = "tags".into();
+                    for (name, ty, nullable) in [("label", "varchar(50)", false), ("color", "char(7)", true)] {
+                        d.design.columns.push(DesignColumn {
+                            was: None,
+                            column: ColumnInfo {
+                                name: name.into(),
+                                ty: ty.into(),
+                                nullable,
+                                ..ColumnInfo::default()
+                            },
+                        });
+                    }
+                    d.design.indexes.push(IndexInfo {
+                        name: "uq_tags_label".into(),
+                        columns: vec!["label".into()],
+                        unique: true,
+                        ..IndexInfo::default()
+                    });
+                    d.selected = Some(1);
                 }
             }
             "ddl" => {
@@ -713,8 +864,8 @@ impl App {
                 self.open_data(live("orders"));
                 self.tree_sel = Some(App::table_key(&live("orders")));
                 self.pump();
-                self.dialog = Some(Dialog::Drop {
-                    obj: live("orders"),
+                self.dialog = Some(Dialog::Structure {
+                    op: StructOp::DropTable(live("orders")),
                     typed: "ord".into(),
                 });
             }

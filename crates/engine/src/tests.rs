@@ -480,6 +480,199 @@ fn a_damaged_connection_file_is_never_overwritten() -> T {
     Ok(())
 }
 
+#[test]
+fn designer_previews_checks_and_needs_confirmation_for_destructive_ddl() -> T {
+    let mut s = demo::session();
+    exec(&mut s, "conn.connect", json!({"conn": 2}))?;
+    s.settle(WAIT);
+    let table = json!({"conn": 2, "db": "shop", "table": "customers"});
+    run(&mut s, "table.describe", table.clone())?;
+    let t = s
+        .table(2, &ObjectPath::new("shop", "", "customers"))
+        .cloned()
+        .ok_or("described")?;
+    let mut design = dbcraft_core::TableDesign::from_table(&t);
+    if let Some(c) = design.columns.iter_mut().find(|c| c.column.name == "first_name") {
+        c.column.name = "given_name".into();
+    }
+    let mut p = table.clone();
+    p["design"] = serde_json::to_value(&design).map_err(|e| e.to_string())?;
+    p["preview"] = json!(true);
+    let r = exec(&mut s, "table.alter", p.clone())?;
+    let sql = r["statements"][0].as_str().unwrap_or_default();
+    assert!(sql.contains("CHANGE COLUMN `first_name` `given_name`"), "{r}");
+    assert_eq!(r["problems"], json!([]));
+
+    // A design the server would refuse: no run, problems in words.
+    design.columns.clear();
+    p["design"] = serde_json::to_value(&design).map_err(|e| e.to_string())?;
+    p["preview"] = json!(false);
+    let e = exec(&mut s, "table.alter", p).err().unwrap_or_default();
+    assert!(e.contains("at least one column"), "{e}");
+
+    // Dropping and emptying always need confirmed: true; then they run and the cache reloads.
+    assert!(exec(&mut s, "table.drop", table.clone()).is_err_and(|e| e.contains("confirmed")));
+    assert!(exec(&mut s, "db.drop", json!({"conn": 2, "name": "shop"})).is_err_and(|e| e.contains("confirmed")));
+    let mut ok = table.clone();
+    ok["confirmed"] = json!(true);
+    let list = statements(run(&mut s, "table.truncate", ok)?)?;
+    assert_eq!(
+        list.first().map(|st| st.sql.as_str()),
+        Some("TRUNCATE TABLE `customers`")
+    );
+    assert!(
+        s.table(2, &ObjectPath::new("shop", "", "customers")).is_none(),
+        "schema cache dropped after DDL"
+    );
+    Ok(())
+}
+
+/// Create, change, rename, empty and drop a table on a real server; the design survives a
+/// round trip through describe.
+#[test]
+fn mysql_designer_round_trip() -> T {
+    let Some((cfg, pass, db)) = mysql_target()? else {
+        return Ok(());
+    };
+    use dbcraft_core::{CheckInfo, ColumnInfo, DesignColumn, ForeignKeyInfo, IndexInfo, TableDesign};
+    let mut s = Session::new();
+    exec(&mut s, "conn.save", json!({"config": cfg, "password": pass}))?;
+    exec(&mut s, "conn.connect", json!({"conn": 1}))?;
+    s.settle(WAIT);
+    let sql = |s: &mut Session, q: &str| run(s, "query.run", json!({"conn": 1, "db": db, "sql": q}));
+    let _ = sql(&mut s, "DROP TABLE IF EXISTS dbc_tags, dbc_labels");
+    let col = |name: &str, ty: &str| DesignColumn {
+        was: None,
+        column: ColumnInfo {
+            name: name.into(),
+            ty: ty.into(),
+            nullable: true,
+            ..ColumnInfo::default()
+        },
+    };
+    let mut design = TableDesign::new_table(ObjectPath::new(&db, "", "dbc_tags"));
+    design.columns = vec![
+        DesignColumn {
+            column: ColumnInfo {
+                nullable: false,
+                pk: true,
+                auto: true,
+                ..col("id", "int unsigned").column
+            },
+            ..col("id", "")
+        },
+        col("label", "varchar(50)"),
+        col("note", "text"),
+        col("customer_id", "int unsigned"),
+    ];
+    design.comment = "Tags – test".into();
+    let create = json!({"conn": 1, "design": design});
+    let r = statements(run(&mut s, "table.create", create)?)?;
+    assert!(r.iter().all(|st| st.outcome.is_ok()), "{r:?}");
+
+    let table = json!({"conn": 1, "db": db, "table": "dbc_tags"});
+    run(&mut s, "table.describe", table.clone())?;
+    let t = s
+        .table(1, &ObjectPath::new(&db, "", "dbc_tags"))
+        .cloned()
+        .ok_or("described")?;
+    assert_eq!(t.comment, "Tags – test");
+
+    // Drop the middle column, rename one, add one in between, a unique index, a foreign key
+    // and a check, all in one go.
+    let mut d = TableDesign::from_table(&t);
+    d.columns.retain(|c| c.column.name != "note");
+    if let Some(c) = d.columns.iter_mut().find(|c| c.column.name == "label") {
+        c.column.name = "title".into();
+        c.column.nullable = false;
+        c.column.default = "''".into();
+    }
+    d.columns.insert(1, col("rank", "smallint"));
+    d.indexes.push(IndexInfo {
+        name: "uq_title".into(),
+        columns: vec!["title".into()],
+        unique: true,
+        ..IndexInfo::default()
+    });
+    d.foreign_keys.push(ForeignKeyInfo {
+        name: "fk_tags_customer".into(),
+        columns: vec!["customer_id".into()],
+        ref_table: "customers".into(),
+        ref_columns: vec!["id".into()],
+        on_delete: "SET NULL".into(),
+        on_update: "CASCADE".into(),
+    });
+    d.checks.push(CheckInfo {
+        name: "chk_rank".into(),
+        expr: "`rank` >= 0".into(),
+    });
+    let mut p = table.clone();
+    p["design"] = serde_json::to_value(&d).map_err(|e| e.to_string())?;
+    let r = statements(run(&mut s, "table.alter", p)?)?;
+    assert!(r.iter().all(|st| st.outcome.is_ok()), "{r:?}");
+    run(&mut s, "table.describe", table.clone())?;
+    let t2 = s
+        .table(1, &ObjectPath::new(&db, "", "dbc_tags"))
+        .cloned()
+        .ok_or("described again")?;
+    let names: Vec<&str> = t2.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "rank", "title", "customer_id"]);
+    assert!(t2.indexes.iter().any(|i| i.name == "uq_title" && i.unique));
+    assert!(
+        t2.foreign_keys
+            .iter()
+            .any(|f| f.name == "fk_tags_customer" && f.on_delete == "SET NULL" && f.on_update == "CASCADE"),
+        "{:?}",
+        t2.foreign_keys
+    );
+    assert!(t2.checks.iter().any(|c| c.name == "chk_rank"), "{:?}", t2.checks);
+    // What was just applied is what the server now has: no further changes.
+    let again = dbcraft_sql::ddl::alter(&t2, &TableDesign::from_table(&t2), dbcraft_sql::Dialect::MySql);
+    assert!(again.is_empty(), "{again:?}");
+
+    // Rename, empty, drop; each needs the right confirmation.
+    let mut p = table.clone();
+    p["name"] = json!("dbc_labels");
+    statements(run(&mut s, "table.rename", p)?)?;
+    let labels = json!({"conn": 1, "db": db, "table": "dbc_labels", "confirmed": true});
+    let r = statements(run(&mut s, "table.truncate", labels.clone())?)?;
+    assert!(r.iter().all(|st| st.outcome.is_ok()), "{r:?}");
+    let r = statements(run(&mut s, "table.drop", labels)?)?;
+    assert!(r.iter().all(|st| st.outcome.is_ok()), "{r:?}");
+    let left = rows_of(sql(
+        &mut s,
+        "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_NAME IN ('dbc_tags', 'dbc_labels')",
+    )?)?;
+    assert_eq!(left, vec![vec![Value::Int(0)]]);
+
+    // Databases (the test user may create dbcraft_scratch).
+    let _ = run(
+        &mut s,
+        "db.drop",
+        json!({"conn": 1, "name": "dbcraft_scratch", "confirmed": true}),
+    );
+    let r = statements(run(
+        &mut s,
+        "db.create",
+        json!({"conn": 1, "name": "dbcraft_scratch", "charset": "utf8mb4", "collation": "utf8mb4_unicode_ci"}),
+    )?)?;
+    assert!(r.iter().all(|st| st.outcome.is_ok()), "{r:?}");
+    run(&mut s, "schema.databases", json!({"conn": 1}))?;
+    assert!(
+        s.cache
+            .databases
+            .get(&1)
+            .is_some_and(|d| d.iter().any(|x| x == "dbcraft_scratch"))
+    );
+    let r = statements(run(
+        &mut s,
+        "db.drop",
+        json!({"conn": 1, "name": "dbcraft_scratch", "confirmed": true}),
+    )?)?;
+    assert!(r.iter().all(|st| st.outcome.is_ok()), "{r:?}");
+    Ok(())
+}
+
 /// Connection settings and password from `DBCRAFT_TEST_MYSQL` (see `script/test-mariadb.sh`).
 fn mysql_target() -> Result<Option<(dbcraft_core::ConnConfig, String, String)>, String> {
     let Some(url) = std::env::var("DBCRAFT_TEST_MYSQL").ok() else {

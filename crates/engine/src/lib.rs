@@ -72,6 +72,9 @@ pub enum Purpose {
     Query,
     Page,
     Apply,
+    /// Structure changes (designer, tree): afterwards the cached schema of the connection is
+    /// stale and loaded again.
+    Ddl,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -698,6 +701,10 @@ impl Session {
                 }
                 if *purpose == Purpose::Query {
                     self.history_dirty = true;
+                }
+                // DDL is not transactional: even after an error, earlier statements took effect.
+                if *purpose == Purpose::Ddl {
+                    self.cache.forget(conn);
                 }
             }
             _ => {}

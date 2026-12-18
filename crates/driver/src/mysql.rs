@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dbcraft_core::{
-    ColumnInfo, ConnConfig, DbKind, ForeignKeyInfo, IndexInfo, Limits, ObjectList, ObjectPath, Outcome, ResultSet,
-    ServerInfo, TableInfo, TlsMode, Value,
+    CheckInfo, ColumnInfo, ConnConfig, DbKind, ForeignKeyInfo, IndexInfo, Limits, ObjectList, ObjectPath, Outcome,
+    ResultSet, ServerInfo, TableInfo, TlsMode, Value,
 };
 use dbcraft_sql::{Dialect, quote_ident};
 use mysql_async::consts::{ColumnFlags, ColumnType};
@@ -511,7 +511,8 @@ impl Connection for MySqlConn {
         let mariadb = self.info.version.starts_with("MariaDB");
         let mut columns = Vec::new();
         for r in self.rows(
-            "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, EXTRA, COLUMN_COMMENT, DATA_TYPE \
+            "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, EXTRA, COLUMN_COMMENT, DATA_TYPE, \
+                    COLLATION_NAME, GENERATION_EXPRESSION \
              FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
             p(),
         )? {
@@ -532,24 +533,44 @@ impl Connection for MySqlConn {
                     format!("'{}'", d.replace('\'', "''"))
                 }
             };
+            // EXTRA: "auto_increment", "on update current_timestamp()", "DEFAULT_GENERATED on update …",
+            // "VIRTUAL GENERATED" / "STORED GENERATED".
+            let raw_extra = text(&r, 5);
+            let on_update = raw_extra
+                .to_lowercase()
+                .find("on update ")
+                .and_then(|i| raw_extra.get(i + "on update ".len()..))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let generated = if extra.contains("generated") && !extra.contains("default_generated") {
+                text(&r, 9)
+            } else {
+                String::new()
+            };
             columns.push(ColumnInfo {
                 name: text(&r, 0),
                 ty: text(&r, 1),
                 nullable,
-                default,
+                // A generated column has no default of its own.
+                default: if generated.is_empty() { default } else { String::new() },
                 pk: text(&r, 4) == "PRI",
                 auto: extra.contains("auto_increment"),
                 comment: text(&r, 6),
+                on_update,
+                stored: !generated.is_empty() && extra.contains("stored"),
+                generated,
+                collation: text(&r, 8),
             });
         }
         let mut indexes: Vec<IndexInfo> = Vec::new();
         for r in self.rows(
-            "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME FROM information_schema.STATISTICS \
+            "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE FROM information_schema.STATISTICS \
              WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY INDEX_NAME = 'PRIMARY' DESC, INDEX_NAME, SEQ_IN_INDEX",
             p(),
         )? {
             let name = text(&r, 0);
             let col = text(&r, 2);
+            let kind = text(&r, 3).to_uppercase();
             match indexes.iter_mut().find(|i| i.name == name) {
                 Some(ix) => ix.columns.push(col),
                 None => indexes.push(IndexInfo {
@@ -557,12 +578,19 @@ impl Connection for MySqlConn {
                     unique: number(&r, 1) == 0,
                     name,
                     columns: vec![col],
+                    kind: if kind == "FULLTEXT" || kind == "SPATIAL" {
+                        kind
+                    } else {
+                        String::new()
+                    },
                 }),
             }
         }
-        let mut foreign_keys = Vec::new();
+        // Foreign keys, one row per column (several columns share the constraint name).
+        let mut foreign_keys: Vec<ForeignKeyInfo> = Vec::new();
         for r in self.rows(
-            "SELECT k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME, rc.DELETE_RULE \
+            "SELECT k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME, \
+                    rc.DELETE_RULE, rc.UPDATE_RULE \
              FROM information_schema.KEY_COLUMN_USAGE k \
              JOIN information_schema.REFERENTIAL_CONSTRAINTS rc \
                ON rc.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND rc.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
@@ -571,20 +599,49 @@ impl Connection for MySqlConn {
              ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION",
             p(),
         )? {
-            foreign_keys.push(ForeignKeyInfo {
-                name: text(&r, 0),
-                column: text(&r, 1),
-                ref_table: text(&r, 2),
-                ref_column: text(&r, 3),
-                on_delete: text(&r, 4),
-            });
+            let name = text(&r, 0);
+            match foreign_keys.iter_mut().find(|f| f.name == name) {
+                Some(f) => {
+                    f.columns.push(text(&r, 1));
+                    f.ref_columns.push(text(&r, 3));
+                }
+                None => foreign_keys.push(ForeignKeyInfo {
+                    name,
+                    columns: vec![text(&r, 1)],
+                    ref_table: text(&r, 2),
+                    ref_columns: vec![text(&r, 3)],
+                    on_delete: text(&r, 4),
+                    on_update: text(&r, 5),
+                }),
+            }
         }
+        // CHECK constraints (MySQL ≥ 8.0.16, MariaDB ≥ 10.2). MariaDB adds one per JSON column
+        // (`json_valid`); those come back with the column and are kept as they are.
+        let checks = self
+            .rows(
+                "SELECT cc.CONSTRAINT_NAME, cc.CHECK_CLAUSE \
+                 FROM information_schema.TABLE_CONSTRAINTS tc \
+                 JOIN information_schema.CHECK_CONSTRAINTS cc \
+                   ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME \
+                 WHERE tc.TABLE_SCHEMA = ? AND tc.TABLE_NAME = ? AND tc.CONSTRAINT_TYPE = 'CHECK' \
+                 ORDER BY cc.CONSTRAINT_NAME",
+                p(),
+            )
+            // Older servers have no CHECK_CONSTRAINTS table: no checks then.
+            .unwrap_or_default()
+            .iter()
+            .map(|r| CheckInfo {
+                name: text(r, 0),
+                expr: text(r, 1),
+            })
+            .collect();
         Ok(TableInfo {
             path: path.clone(),
             rows_estimate,
             columns,
             indexes,
             foreign_keys,
+            checks,
             comment,
         })
     }

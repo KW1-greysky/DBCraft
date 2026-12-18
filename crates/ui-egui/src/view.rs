@@ -888,6 +888,8 @@ impl App {
                         "table.export",
                         "table.import",
                         "-",
+                        "table.rename",
+                        "table.truncate",
                         "table.drop",
                     ] {
                         if id == "-" {
@@ -923,16 +925,20 @@ impl App {
                         ui.close();
                     }
                     ui.separator();
-                    // Not built yet: shown, but disabled and saying when they come.
-                    for (label, when) in [
-                        (tr("New table…"), tr("Comes with the table designer (M4)")),
-                        (tr("New database…"), tr("Comes with the table designer (M4)")),
-                        (tr("Drop database…"), tr("Comes with the table designer (M4)")),
-                        (tr("SQL dump…"), tr("Comes with import and export (M7)")),
-                    ] {
-                        ui.add_enabled(false, egui::Button::new(label))
-                            .on_disabled_hover_text(when);
+                    for id in ["table.new", "db.new", "-", "db.drop"] {
+                        if id == "-" {
+                            ui.separator();
+                        } else if let Some((label, _)) = command_meta(id)
+                            && ui.button(tr(label)).clicked()
+                        {
+                            actions.push(TreeAction::Run(id, key.clone()));
+                            ui.close();
+                        }
                     }
+                    ui.separator();
+                    // Not built yet: shown, but disabled and saying when it comes.
+                    ui.add_enabled(false, egui::Button::new(tr("SQL dump…")))
+                        .on_disabled_hover_text(tr("Comes with import and export (M7)"));
                     ui.separator();
                     if ui.button(tr("Copy name")).clicked() {
                         ui.ctx().copy_text(db.clone());
@@ -945,7 +951,7 @@ impl App {
                 resp.context_menu(|ui| {
                     ui.set_min_width(220.0);
                     let ids: &[&'static str] = if online {
-                        &["query.new", "-", "conn.edit", "conn.disconnect"]
+                        &["query.new", "db.new", "-", "conn.edit", "conn.disconnect"]
                     } else {
                         &["conn.connect", "-", "conn.edit"]
                     };

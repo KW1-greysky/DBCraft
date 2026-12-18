@@ -36,6 +36,11 @@ const SCENES: &[&str] = &[
     "saved",
     "savequery",
     "newrow",
+    "designix",
+    "designfk",
+    "newtable",
+    "newdb",
+    "rename",
 ];
 
 fn harness(scene: &str) -> Harness<'static, App> {
@@ -145,10 +150,10 @@ fn dropping_a_production_table_needs_its_name() {
     let mut h = harness("drop");
     steps(&mut h, 2);
     // The scene has typed only "ord": the button stays disabled, the dialog stays open.
-    assert!(matches!(h.state().dialog, Some(Dialog::Drop { .. })));
+    assert!(matches!(h.state().dialog, Some(Dialog::Structure { .. })));
     h.key_press(Key::Enter);
     steps(&mut h, 2);
-    assert!(matches!(h.state().dialog, Some(Dialog::Drop { .. })));
+    assert!(matches!(h.state().dialog, Some(Dialog::Structure { .. })));
 }
 
 #[test]
@@ -395,6 +400,150 @@ fn refreshing_a_database_loads_its_objects_again() {
     assert!(
         h.state().s.cache.objects.contains_key(&key),
         "the open tree node loads it again"
+    );
+}
+
+fn design_tab<'a>(h: &'a Harness<'static, App>) -> Option<&'a crate::app::DesignTab> {
+    match h.state().active_tab() {
+        Some(Tab::Design(d)) => Some(d),
+        _ => None,
+    }
+}
+
+fn design_sql(h: &Harness<'static, App>) -> Vec<String> {
+    match &h.state().dialog {
+        Some(Dialog::ApplyDesign { sql, .. }) => sql.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// The designer changes only what was edited: a new column in the middle and a unique index,
+/// previewed, confirmed and saved through the engine.
+#[test]
+fn the_designer_saves_only_what_changed() {
+    let mut h = harness("design");
+    steps(&mut h, 2);
+    h.state_mut().run("design.save");
+    steps(&mut h, 1);
+    let sql = design_sql(&h);
+    let alter = sql.first().cloned().unwrap_or_default();
+    assert!(
+        alter.contains("ADD COLUMN `tracking_code` varchar(64) NULL AFTER `shipped_at`"),
+        "{sql:?}"
+    );
+    assert!(alter.contains("CHANGE COLUMN `note` `note` varchar(500)"), "{sql:?}");
+    assert!(alter.contains("ADD UNIQUE INDEX `uq_orders_tracking` (`tracking_code`)"));
+    // Nothing else is touched.
+    assert_eq!(alter.matches("CHANGE COLUMN").count(), 1, "{alter}");
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    settle(&mut h);
+    assert!(h.state().dialog.is_none());
+    assert!(design_tab(&h).is_some_and(|d| !d.changed() && d.apply_req.is_none()));
+}
+
+/// Removing a column in the middle drops only that column (it used to rename all after it).
+#[test]
+fn removing_a_middle_column_drops_only_that_column() {
+    let mut h = harness("main");
+    h.state_mut()
+        .open_design(crate::app::ObjRef::new(2, "shop", "", "orders"));
+    settle(&mut h);
+    let active = h.state().active;
+    if let Some(Tab::Design(d)) = h.state_mut().tabs.get_mut(active) {
+        d.selected = d.design.columns.iter().position(|c| c.column.name == "currency");
+    }
+    h.state_mut().run("design.remove");
+    h.state_mut().run("design.save");
+    steps(&mut h, 1);
+    let sql = design_sql(&h);
+    assert_eq!(sql, vec!["ALTER TABLE `orders`\n  DROP COLUMN `currency`".to_string()]);
+}
+
+#[test]
+fn a_new_table_is_created_with_its_key_and_index() {
+    let mut h = harness("newtable");
+    steps(&mut h, 2);
+    assert!(design_tab(&h).is_some_and(|d| d.is_new && d.changed()));
+    h.state_mut().run("design.save");
+    steps(&mut h, 1);
+    let sql = design_sql(&h).join("\n");
+    assert!(
+        sql.starts_with("CREATE TABLE `tags` (\n  `id` int unsigned NOT NULL AUTO_INCREMENT"),
+        "{sql}"
+    );
+    assert!(sql.contains("PRIMARY KEY (`id`)") && sql.contains("UNIQUE INDEX `uq_tags_label` (`label`)"));
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    settle(&mut h);
+    assert!(
+        design_tab(&h).is_some_and(|d| !d.is_new && d.obj.table == "tags"),
+        "the tab now shows the created table"
+    );
+}
+
+#[test]
+fn designer_problems_stop_saving() {
+    let mut h = harness("newtable");
+    let active = h.state().active;
+    if let Some(Tab::Design(d)) = h.state_mut().tabs.get_mut(active) {
+        d.design.columns[1].column.name = "ID".into(); // duplicate of id
+    }
+    h.state_mut().run("design.save");
+    steps(&mut h, 1);
+    assert!(
+        h.state().dialog.is_none(),
+        "no preview for a design the server would refuse"
+    );
+    assert!(h.state().notice.as_ref().is_some_and(|(n, _)| n.contains("twice")));
+}
+
+/// Rename from the tree: preview through the engine, Enter runs it, the data tab follows.
+#[test]
+fn renaming_a_table_from_the_tree() {
+    let mut h = harness("rename");
+    steps(&mut h, 2);
+    use egui_kittest::kittest::Queryable;
+    assert!(h.query_by_label("Rename").is_some());
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    settle(&mut h);
+    assert!(h.state().dialog.is_none());
+    assert!(
+        h.state()
+            .notice
+            .as_ref()
+            .is_some_and(|(n, _)| n.contains("renamed to orders_2026")),
+        "{:?}",
+        h.state().notice
+    );
+}
+
+#[test]
+fn dropping_a_database_needs_a_click_not_enter() {
+    let mut h = harness("main");
+    h.state_mut().tree_sel = Some("c/2/shop".into());
+    h.state_mut().run("db.drop");
+    steps(&mut h, 2);
+    assert!(matches!(
+        &h.state().dialog,
+        Some(Dialog::Structure { op: crate::app::StructOp::DropDb { name, .. }, .. }) if name == "shop"
+    ));
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    assert!(h.state().dialog.is_some(), "Enter does not drop a database");
+    use egui_kittest::kittest::Queryable;
+    h.get_by_label("Drop database").click();
+    steps(&mut h, 2);
+    settle(&mut h);
+    assert!(h.state().dialog.is_none());
+    assert!(
+        h.state()
+            .notice
+            .as_ref()
+            .is_some_and(|(n, _)| n.contains("Database shop dropped")),
+        "{:?}",
+        h.state().notice
     );
 }
 

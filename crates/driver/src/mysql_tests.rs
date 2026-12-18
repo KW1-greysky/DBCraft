@@ -147,7 +147,7 @@ fn mysql_schema_browsing() -> T {
     assert!(
         o.foreign_keys
             .iter()
-            .any(|f| f.column == "customer_id" && f.ref_table == "customers" && f.on_delete == "RESTRICT")
+            .any(|f| f.columns == ["customer_id"] && f.ref_table == "customers" && f.on_delete == "RESTRICT")
     );
     let k = c
         .describe(&ObjectPath::new("dbcraft_test", "", "log_no_key"))

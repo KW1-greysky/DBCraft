@@ -49,6 +49,85 @@ pub struct GridOut {
     pub header: Option<usize>,
     pub commit: bool,
     pub cancel: bool,
+    /// Chosen in the row's context menu (acts on the cursor cell or row).
+    pub copy: Option<CopyKind>,
+}
+
+/// What to copy from a grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyKind {
+    Value,
+    /// The row, tab-separated (pastes into spreadsheets).
+    Row,
+    AllCsv,
+    AllJson,
+}
+
+fn plain(v: &Value) -> String {
+    if v.is_null() { String::new() } else { v.display() }
+}
+
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// JSON value of a cell. Exact numbers (DECIMAL) stay strings, never through f64.
+fn json_value(v: &Value) -> serde_json::Value {
+    match v {
+        Value::Null => serde_json::Value::Null,
+        Value::Int(i) => (*i).into(),
+        Value::UInt(u) => (*u).into(),
+        Value::Float(f) => serde_json::Number::from_f64(*f).map_or(serde_json::Value::Null, serde_json::Value::Number),
+        Value::Bool(b) => (*b).into(),
+        other => other.display().into(),
+    }
+}
+
+/// Text for the clipboard.
+pub fn copy_text(
+    kind: CopyKind,
+    columns: &[String],
+    rows: &[Vec<Value>],
+    cursor: Option<(usize, usize)>,
+) -> Option<String> {
+    match kind {
+        CopyKind::Value => {
+            let (r, c) = cursor?;
+            rows.get(r).and_then(|row| row.get(c)).map(plain)
+        }
+        CopyKind::Row => {
+            let (r, _) = cursor?;
+            rows.get(r).map(|row| {
+                row.iter()
+                    .map(|v| plain(v).replace(['\t', '\n', '\r'], " "))
+                    .collect::<Vec<_>>()
+                    .join("\t")
+            })
+        }
+        CopyKind::AllCsv => {
+            let mut out = columns.iter().map(|c| csv_field(c)).collect::<Vec<_>>().join(",");
+            for row in rows {
+                out.push('\n');
+                out.push_str(&row.iter().map(|v| csv_field(&plain(v))).collect::<Vec<_>>().join(","));
+            }
+            Some(out)
+        }
+        CopyKind::AllJson => {
+            let list: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|row| {
+                    let obj: serde_json::Map<String, serde_json::Value> =
+                        columns.iter().cloned().zip(row.iter().map(json_value)).collect();
+                    serde_json::Value::Object(obj)
+                })
+                .collect();
+            serde_json::to_string_pretty(&list).ok()
+        }
+    }
 }
 
 /// Column width from the SQL type: numbers narrow, dates medium, text wide.
@@ -307,10 +386,24 @@ pub fn grid(ui: &mut Ui, t: &Tokens, spec: &GridSpec<'_>, mut editing: Option<(u
                         if let Some(ci) = hit {
                             if resp.double_clicked() {
                                 out.double = Some((r, ci));
-                            } else if resp.clicked() {
+                            } else if resp.clicked() || resp.secondary_clicked() {
                                 out.clicked = Some((r, ci));
                             }
                         }
+                        resp.context_menu(|ui| {
+                            ui.set_min_width(200.0);
+                            for (kind, label) in [
+                                (CopyKind::Value, tr("Copy value")),
+                                (CopyKind::Row, tr("Copy row (tab-separated)")),
+                                (CopyKind::AllCsv, tr("Copy all as CSV")),
+                                (CopyKind::AllJson, tr("Copy all as JSON")),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    out.copy = Some(kind);
+                                    ui.close();
+                                }
+                            }
+                        });
                     }
                 });
         });
@@ -604,6 +697,11 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
     if out.cancel {
         d.editing = None;
     }
+    if let Some(kind) = out.copy
+        && let Some(text) = copy_text(kind, &rs.columns, &rs.rows, out.clicked.or(d.cursor))
+    {
+        ui.ctx().copy_text(text);
+    }
     if let Some((r, c)) = out.clicked {
         d.cursor = Some((r, c));
         if d.editing.as_ref().is_some_and(|(er, ec, _)| (*er, *ec) != (r, c)) {
@@ -766,5 +864,50 @@ pub fn result_grid(ui: &mut Ui, t: &Tokens, id: &str, rs: &ResultSet, cursor: &m
     let out = grid(ui, t, &spec, None);
     if let Some((r, c)) = out.clicked.or(out.double) {
         *cursor = Some((r as u64, c));
+    }
+    let cur = cursor.map(|(r, c)| (r as usize, c));
+    if let Some(kind) = out.copy
+        && let Some(text) = copy_text(kind, &rs.columns, &rs.rows, cur)
+    {
+        ui.ctx().copy_text(text);
+    }
+    // Ctrl+C copies the value under the cursor (unless someone types).
+    if !ui.ctx().text_edit_focused()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::C))
+        && let Some(text) = copy_text(CopyKind::Value, &rs.columns, &rs.rows, cur)
+    {
+        ui.ctx().copy_text(text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_keep_exact_values_and_escape_csv() {
+        let cols = vec!["id".to_string(), "note".to_string(), "total".to_string()];
+        let rows = vec![
+            vec![Value::Int(1), Value::Text("a, \"b\"".into()), Value::Dec("0.10".into())],
+            vec![Value::Int(2), Value::Null, Value::Dec("19.90".into())],
+        ];
+        assert_eq!(
+            copy_text(CopyKind::Value, &cols, &rows, Some((0, 2))).as_deref(),
+            Some("0.10")
+        );
+        assert_eq!(
+            copy_text(CopyKind::Row, &cols, &rows, Some((1, 0))).as_deref(),
+            Some("2\t\t19.90")
+        );
+        assert_eq!(
+            copy_text(CopyKind::AllCsv, &cols, &rows, None).as_deref(),
+            Some("id,note,total\n1,\"a, \"\"b\"\"\",0.10\n2,,19.90")
+        );
+        let json = copy_text(CopyKind::AllJson, &cols, &rows, None).unwrap_or_default();
+        assert!(
+            json.contains("\"total\": \"0.10\"") && json.contains("\"note\": null"),
+            "{json}"
+        );
+        assert_eq!(copy_text(CopyKind::Value, &cols, &rows, None), None);
     }
 }

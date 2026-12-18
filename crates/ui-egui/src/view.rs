@@ -53,12 +53,16 @@ enum RowKind {
     Container,
     Table(ObjRef),
     Object,
+    /// A saved query (by id).
+    Saved(u32),
 }
 
 enum TreeAction {
     Toggle(String, Option<ConnId>),
     Select(String),
     Open(ObjRef),
+    OpenSaved(u32),
+    DeleteSaved(u32),
     Run(&'static str, String),
 }
 
@@ -155,6 +159,19 @@ impl App {
         self.dialogs(ui, &t);
         self.notice_toast(ui, &t);
 
+        // Closing the window with open transactions asks first (commit or roll back).
+        if ui.ctx().input(|i| i.viewport().close_requested()) && !self.quit_requested {
+            let open = self.all_open_transactions();
+            if !open.is_empty() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if self.dialog.is_none() {
+                    self.dialog = Some(crate::app::Dialog::OpenTransaction {
+                        targets: open,
+                        then: crate::app::AfterTx::Quit,
+                    });
+                }
+            }
+        }
         if self.quit_requested {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -182,7 +199,7 @@ impl App {
             (Modifiers::CTRL, Key::Tab, "tab.next"),
             (cmd, Key::B, "view.toggleSidebar"),
             (cmd, Key::J, "view.toggleBottom"),
-            (cmd, Key::S, "data.apply"),
+            (cmd, Key::S, "app.save"),
             (cmd, Key::I, "data.addRow"),
             (cmd, Key::Delete, "data.deleteRow"),
             (cmd, Key::F, "data.filter"),
@@ -436,6 +453,45 @@ impl App {
                 if !self.expanded.contains(&ckey) {
                     continue;
                 }
+                // Saved queries of this connection (also while it is offline).
+                let saved: Vec<&dbcraft_engine::store::SavedQuery> = self
+                    .s
+                    .saved
+                    .iter()
+                    .filter(|q| q.conn == c.id && (!filtering || q.name.to_lowercase().contains(&filter)))
+                    .collect();
+                if !saved.is_empty() {
+                    let qkey = format!("q/{}", c.id);
+                    let qopen = filtering || self.expanded.contains(&qkey);
+                    rows.push(TreeRow {
+                        key: qkey.clone(),
+                        depth: base + 1,
+                        label: tr("Saved queries").into(),
+                        hint: saved.len().to_string(),
+                        icon: Icon::Query,
+                        icon_color: t.text_muted,
+                        expandable: true,
+                        expanded: qopen,
+                        muted: false,
+                        kind: RowKind::Container,
+                    });
+                    if qopen {
+                        for q in saved {
+                            rows.push(TreeRow {
+                                key: format!("{qkey}/{}", q.id),
+                                depth: base + 2,
+                                label: q.name.clone(),
+                                hint: q.db.clone(),
+                                icon: Icon::Query,
+                                icon_color: t.accent,
+                                expandable: false,
+                                expanded: false,
+                                muted: false,
+                                kind: RowKind::Saved(q.id),
+                            });
+                        }
+                    }
+                }
                 match state {
                     ConnState::Connecting => {
                         rows.push(TreeRow {
@@ -658,6 +714,18 @@ impl App {
                         self.tree_sel = Some(App::table_key(&obj));
                         self.open_data(obj);
                     }
+                    TreeAction::OpenSaved(id) => self.open_saved(id),
+                    TreeAction::DeleteSaved(id) => {
+                        if self.exec("saved.delete", serde_json::json!({"id": id})).is_some() {
+                            for tab in &mut self.tabs {
+                                if let Tab::Query(q) = tab
+                                    && q.saved_id == Some(id)
+                                {
+                                    q.saved_id = None;
+                                }
+                            }
+                        }
+                    }
                     TreeAction::Run(id, key) => {
                         self.tree_sel = Some(key);
                         self.run(id);
@@ -754,7 +822,9 @@ impl App {
         };
         if resp.clicked() {
             match &row.kind {
-                RowKind::Table(_) | RowKind::Object => actions.push(TreeAction::Select(row.key.clone())),
+                RowKind::Table(_) | RowKind::Object | RowKind::Saved(_) => {
+                    actions.push(TreeAction::Select(row.key.clone()))
+                }
                 _ => {
                     actions.push(TreeAction::Select(row.key.clone()));
                     if row.expandable {
@@ -763,13 +833,29 @@ impl App {
                 }
             }
         }
-        if resp.double_clicked()
-            && let RowKind::Table(obj) = &row.kind
-        {
-            actions.push(TreeAction::Open(obj.clone()));
+        if resp.double_clicked() {
+            match &row.kind {
+                RowKind::Table(obj) => actions.push(TreeAction::Open(obj.clone())),
+                RowKind::Saved(id) => actions.push(TreeAction::OpenSaved(*id)),
+                _ => {}
+            }
         }
         let key = row.key.clone();
         match &row.kind {
+            RowKind::Saved(id) => {
+                let id = *id;
+                resp.context_menu(|ui| {
+                    ui.set_min_width(200.0);
+                    if ui.button(tr("Open")).clicked() {
+                        actions.push(TreeAction::OpenSaved(id));
+                        ui.close();
+                    }
+                    if ui.button(tr("Delete")).clicked() {
+                        actions.push(TreeAction::DeleteSaved(id));
+                        ui.close();
+                    }
+                });
+            }
             RowKind::Table(obj) => {
                 let obj = obj.clone();
                 resp.context_menu(|ui| {
@@ -1046,7 +1132,7 @@ impl App {
                         .inner_margin(Margin::symmetric(12, 4))
                         .show(ui, |ui| match self.bottom_tab {
                             BottomTab::Jobs => self.jobs_list(ui, t),
-                            BottomTab::History => history_list(ui, t, self),
+                            BottomTab::History => self.history_panel(ui, t),
                             BottomTab::Log => log_list(ui, t, self),
                         });
                 });
@@ -1095,6 +1181,89 @@ impl App {
         }
         if let Some(i) = remove {
             self.jobs.remove(i);
+        }
+    }
+
+    /// History: search, double-click opens the statement in a query tab of its connection.
+    fn history_panel(&mut self, ui: &mut Ui, t: &Tokens) {
+        if self.s.history.is_empty() {
+            ui.label(widgets::muted(
+                t,
+                tr("No queries yet. Every statement you run appears here."),
+            ));
+            return;
+        }
+        let mut clear = false;
+        ui.horizontal(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut self.history_filter)
+                    .hint_text(tr("Search the history …"))
+                    .desired_width(320.0),
+            )
+            .accessible_name(tr("Search the history"));
+            if ui.button(tr("Clear history")).clicked() {
+                clear = true;
+            }
+            let kept = if self.s.settings.keep_history && self.s.store.is_some() {
+                tr("kept after closing")
+            } else {
+                tr("only for this session")
+            };
+            ui.label(widgets::muted(t, kept).size(12.0));
+        });
+        ui.add_space(4.0);
+        let filter = self.history_filter.trim().to_lowercase();
+        let mut open = None;
+        egui::Grid::new("history")
+            .num_columns(5)
+            .spacing(vec2(16.0, 6.0))
+            .show(ui, |ui| {
+                for h in [
+                    tr("Time"),
+                    tr("Connection"),
+                    tr("Statement"),
+                    tr("Duration"),
+                    tr("Result"),
+                ] {
+                    ui.label(widgets::muted(t, h).size(11.5).strong());
+                }
+                ui.end_row();
+                let entries = self
+                    .s
+                    .history
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(_, h)| filter.is_empty() || h.sql.to_lowercase().contains(&filter))
+                    .take(200);
+                for (i, h) in entries {
+                    let conn = self.conn(h.conn).map(|c| c.name.clone()).unwrap_or_default();
+                    let sql: String = h.sql.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let sql = if sql.chars().count() > 90 {
+                        format!("{}…", sql.chars().take(89).collect::<String>())
+                    } else {
+                        sql
+                    };
+                    ui.label(widgets::muted(t, dbcraft_i18n::fmt_datetime(&h.at)).monospace());
+                    ui.label(conn);
+                    let r = ui
+                        .add(egui::Label::new(RichText::new(sql).monospace().size(12.0)).sense(Sense::click()))
+                        .on_hover_text(tr("Double-click opens the statement in a new query tab"));
+                    if r.double_clicked() {
+                        open = Some(i);
+                    }
+                    ui.label(widgets::muted(t, format!("{} ms", h.ms)));
+                    ui.label(widgets::muted(t, &h.result));
+                    ui.end_row();
+                }
+            });
+        if clear {
+            self.run("history.clear");
+        }
+        if let Some(h) = open.and_then(|i| self.s.history.get(i)).cloned()
+            && self.conn(h.conn).is_some()
+        {
+            self.open_query(h.conn, h.db, h.sql);
         }
     }
 
@@ -1162,7 +1331,7 @@ impl App {
                     widgets::badge(ui, t, tr("Demo database: nothing reaches a real server"), t.warning);
                 }
                 if let Some(Tab::Query(q)) = self.active_tab() {
-                    if self.s.open_tx.get(&q.conn).copied().unwrap_or(false) {
+                    if self.s.open_tx.get(&(q.conn, q.session)).copied().unwrap_or(false) {
                         widgets::badge(ui, t, tr("Transaction open"), t.warning);
                     } else if q.autocommit {
                         ui.label(widgets::muted(t, tr("Auto-commit")).size(12.0));
@@ -1369,46 +1538,6 @@ impl App {
                     });
             });
     }
-}
-
-fn history_list(ui: &mut Ui, t: &Tokens, app: &App) {
-    if app.s.history.is_empty() {
-        ui.label(widgets::muted(
-            t,
-            tr("No queries yet. Every statement you run appears here."),
-        ));
-        return;
-    }
-    egui::Grid::new("history")
-        .num_columns(5)
-        .spacing(vec2(16.0, 6.0))
-        .show(ui, |ui| {
-            for h in [
-                tr("Time"),
-                tr("Connection"),
-                tr("Statement"),
-                tr("Duration"),
-                tr("Result"),
-            ] {
-                ui.label(widgets::muted(t, h).size(11.5).strong());
-            }
-            ui.end_row();
-            for h in app.s.history.iter().rev().take(200) {
-                let conn = app.conn(h.conn).map(|c| c.name.clone()).unwrap_or_default();
-                let sql: String = h.sql.split_whitespace().collect::<Vec<_>>().join(" ");
-                let sql = if sql.chars().count() > 90 {
-                    format!("{}…", sql.chars().take(89).collect::<String>())
-                } else {
-                    sql
-                };
-                ui.label(widgets::muted(t, dbcraft_i18n::fmt_time(&h.at)).monospace());
-                ui.label(conn);
-                ui.label(RichText::new(sql).monospace().size(12.0));
-                ui.label(widgets::muted(t, format!("{} ms", h.ms)));
-                ui.label(widgets::muted(t, &h.result));
-                ui.end_row();
-            }
-        });
 }
 
 fn log_list(ui: &mut Ui, t: &Tokens, app: &App) {

@@ -8,8 +8,33 @@ use crate::theme::ThemeMode;
 use dbcraft_i18n::Lang;
 
 const SCENES: &[&str] = &[
-    "empty", "main", "edits", "filter", "readonly", "live", "query", "complete", "mssql", "explain", "design", "ddl",
-    "connect", "ssh", "agents", "drop", "export", "palette", "jobs", "history", "log", "password", "settings", "tls",
+    "empty",
+    "main",
+    "edits",
+    "filter",
+    "readonly",
+    "live",
+    "query",
+    "complete",
+    "mssql",
+    "explain",
+    "design",
+    "ddl",
+    "connect",
+    "ssh",
+    "agents",
+    "drop",
+    "export",
+    "palette",
+    "jobs",
+    "history",
+    "log",
+    "password",
+    "settings",
+    "tls",
+    "opentx",
+    "saved",
+    "savequery",
 ];
 
 fn harness(scene: &str) -> Harness<'static, App> {
@@ -182,4 +207,111 @@ fn saving_a_connection_goes_through_the_engine() {
     steps(&mut h, 2);
     assert_eq!(h.state().s.conns.len(), before + 1);
     assert!(h.state().dialog.is_none());
+}
+
+#[test]
+fn every_query_tab_has_its_own_session() {
+    let mut h = harness("main");
+    h.state_mut().open_query(2, "shop".into(), "SELECT 1".into());
+    h.state_mut().open_query(2, "shop".into(), "SELECT 2".into());
+    let sessions: Vec<u32> = h
+        .state()
+        .tabs
+        .iter()
+        .filter_map(|t| match t {
+            Tab::Query(q) => Some(q.session),
+            _ => None,
+        })
+        .collect();
+    assert!(sessions.len() >= 3 && !sessions.contains(&0), "{sessions:?}");
+    let mut unique = sessions.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), sessions.len());
+}
+
+#[test]
+fn closing_a_tab_with_an_open_transaction_asks_and_rolls_back() {
+    let mut h = harness("opentx");
+    steps(&mut h, 2);
+    assert!(
+        matches!(&h.state().dialog, Some(Dialog::OpenTransaction { targets, .. }) if targets.len() == 1),
+        "the tab must not close silently"
+    );
+    let tabs_before = h.state().tabs.len();
+    use egui_kittest::kittest::Queryable;
+    h.get_by_label("Discard changes").click();
+    steps(&mut h, 2);
+    assert!(h.state().dialog.is_none());
+    assert_eq!(h.state().tabs.len(), tabs_before - 1);
+    assert!(h.state().all_open_transactions().is_empty());
+    assert!(h.state().s.log.iter().any(|l| l.text.starts_with("ROLLBACK")));
+}
+
+#[test]
+fn a_selection_runs_on_its_own() {
+    let mut h = harness("main");
+    let text = "SELECT 1;\nSELECT id FROM orders LIMIT 3;\nSELECT 3;";
+    h.state_mut().open_query(2, "shop".into(), text.into());
+    if let Some(Tab::Query(q)) = h.state_mut().tabs.last_mut() {
+        let a = text.find("SELECT id").unwrap_or(0);
+        let b = text.find("SELECT 3").unwrap_or(0) - 1;
+        q.selection = Some((a, b));
+    }
+    h.state_mut().run("query.run");
+    settle(&mut h);
+    assert!(
+        matches!(h.state().tabs.last(), Some(Tab::Query(q)) if q.results.len() == 1 && q.results[0].rows.rows.len() == 3),
+        "only the selected statement runs"
+    );
+}
+
+#[test]
+fn ctrl_s_saves_a_query_and_the_tree_shows_it() {
+    let mut h = harness("savequery");
+    steps(&mut h, 2);
+    assert!(matches!(h.state().dialog, Some(Dialog::SaveQuery { .. })));
+    if let Some(Dialog::SaveQuery { name, .. }) = h.state_mut().dialog.as_mut() {
+        *name = "Kunden in Österreich".into();
+    }
+    use egui_kittest::kittest::Queryable;
+    h.get_by_label("Save").click();
+    steps(&mut h, 3);
+    assert!(h.state().dialog.is_none());
+    assert_eq!(h.state().s.saved.len(), 1);
+    assert!(
+        matches!(h.state().active_tab(), Some(Tab::Query(q)) if q.saved_id.is_some() && q.title == "Kunden in Österreich")
+    );
+    // The tree lists it below the connection.
+    assert!(h.query_by_label("Kunden in Österreich").is_some());
+    // A second Ctrl+S updates instead of asking again.
+    let active = h.state().active;
+    if let Some(Tab::Query(q)) = h.state_mut().tabs.get_mut(active) {
+        q.text = "SELECT 2".into();
+    }
+    h.state_mut().run("app.save");
+    steps(&mut h, 2);
+    assert!(h.state().dialog.is_none());
+    assert_eq!(h.state().s.saved.first().map(|q| q.sql.as_str()), Some("SELECT 2"));
+}
+
+#[test]
+fn completion_loads_the_columns_of_tables_in_the_text() {
+    let mut h = harness("empty");
+    h.state_mut().connect(2);
+    settle(&mut h);
+    h.state_mut().open_query(
+        2,
+        "shop".into(),
+        "SELECT em FROM products p JOIN customers c ON 1 = 1".into(),
+    );
+    settle(&mut h);
+    let app = h.state();
+    assert!(
+        app.table(&crate::app::ObjRef::new(2, "shop", "", "customers"))
+            .is_some()
+    );
+    assert!(app.table(&crate::app::ObjRef::new(2, "shop", "", "products")).is_some());
+    let names = app.completion_names();
+    assert!(names.iter().any(|(n, k)| n == "email" && *k == "column"));
 }

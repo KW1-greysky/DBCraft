@@ -7,7 +7,7 @@ use egui::{Align, Color32, Id, Key, Layout, Margin, RichText, TextEdit, Ui, vec2
 use dbcraft_core::{AgentAccess, Mark, SshAuth, TlsMode};
 use serde_json::{Value as Json, json};
 
-use crate::app::{App, ConnForm, ConnSection, Dialog, ExportFormat, Follow, Job, JobState, Tab};
+use crate::app::{AfterTx, App, ConnForm, ConnSection, Dialog, ExportFormat, Follow, Job, JobState, Tab};
 use crate::editor::sql_view;
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
@@ -87,6 +87,10 @@ impl App {
                 self.vault_unlock_dialog(ui, t, &mut d)
             } else if let Dialog::Settings(f) = &mut d {
                 self.settings_dialog(ui, t, f)
+            } else if matches!(d, Dialog::OpenTransaction { .. }) {
+                self.open_tx_dialog(ui, t, &d)
+            } else if matches!(d, Dialog::SaveQuery { .. }) {
+                self.save_query_dialog(ui, t, &mut d)
             } else {
                 self.apply_dialog(ui, t, &mut d)
             };
@@ -479,6 +483,134 @@ impl App {
         true
     }
 
+    fn open_tx_dialog(&mut self, ui: &mut Ui, t: &Tokens, d: &Dialog) -> Outcome {
+        let Dialog::OpenTransaction { targets, then } = d else {
+            return Outcome::Close;
+        };
+        ui.set_width(W_MEDIUM);
+        header(ui, t, Icon::Warning, t.warning, tr("Transaction still open"));
+        let names: Vec<String> = targets
+            .iter()
+            .map(|(c, _)| self.conn(*c).map(|c| c.name.clone()).unwrap_or_default())
+            .collect();
+        ui.label(trf(
+            "Changes on {conns} are not committed yet. Commit or roll back?",
+            &[("conns", &names.join(", "))],
+        ));
+        ui.add_space(14.0);
+        let mut out = Outcome::Keep;
+        let mut decision = None;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::primary(ui, t, tr("Commit changes")).clicked() {
+                    decision = Some("tx.commit");
+                }
+                if widgets::secondary(ui, t, tr("Discard changes")).clicked() {
+                    decision = Some("tx.rollback");
+                }
+                if widgets::secondary(ui, t, tr("Cancel")).clicked() {
+                    out = Outcome::Close;
+                }
+            });
+        });
+        if let Some(cmd) = decision {
+            let mut failed = None;
+            for (conn, session) in targets.clone() {
+                let db = self
+                    .tabs
+                    .iter()
+                    .find_map(|t| match t {
+                        Tab::Query(q) if q.conn == conn && q.session == session => Some(q.db.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let p = json!({"conn": conn, "session": session, "db": db});
+                // Wait for the answer: the connection may close right after this.
+                let done = match self.s.execute(cmd, &p) {
+                    Ok(r) => match r.get("request").and_then(Json::as_u64) {
+                        Some(req) => match self.s.wait(req, std::time::Duration::from_secs(15)) {
+                            Ok(dbcraft_engine::ReqState::Done(dbcraft_engine::Reply::Statements(list))) => list
+                                .iter()
+                                .find_map(|s| s.outcome.as_ref().err().map(|e| e.message.clone())),
+                            Ok(dbcraft_engine::ReqState::Failed(e)) => Some(e.clone()),
+                            Ok(_) => None,
+                            Err(e) => Some(e.0),
+                        },
+                        None => None,
+                    },
+                    Err(e) => Some(e.0),
+                };
+                if done.is_some() {
+                    failed = done;
+                }
+            }
+            if let Some(e) = failed {
+                // Nothing closes when the transaction could not be ended.
+                self.notify(trf("The transaction could not be ended: {error}", &[("error", &e)]));
+                return Outcome::Close;
+            }
+            match *then {
+                AfterTx::CloseTab(i) => self.close_tab_now(i),
+                AfterTx::Disconnect(c) => {
+                    self.tree_sel = Some(format!("c/{c}"));
+                    self.run("conn.disconnect");
+                }
+                AfterTx::Quit => self.run("app.quit"),
+            }
+            out = Outcome::Close;
+        }
+        out
+    }
+
+    fn save_query_dialog(&mut self, ui: &mut Ui, t: &Tokens, d: &mut Dialog) -> Outcome {
+        let Dialog::SaveQuery { tab, name } = d else {
+            return Outcome::Close;
+        };
+        let tab = *tab;
+        ui.set_width(W_MEDIUM);
+        header(ui, t, Icon::Query, t.accent, tr("Save query"));
+        let l = ui.label(tr("Name")).id;
+        let r = ui
+            .add(TextEdit::singleline(name).desired_width(f32::INFINITY))
+            .labelled_by(l);
+        r.request_focus();
+        ui.label(widgets::muted(
+            t,
+            tr("Saved queries appear in the tree below their connection."),
+        ));
+        ui.add_space(14.0);
+        let mut out = Outcome::Keep;
+        let mut go = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::primary(ui, t, tr("Save")).clicked() {
+                    go = true;
+                }
+                if widgets::secondary(ui, t, tr("Cancel")).clicked() {
+                    out = Outcome::Close;
+                }
+            });
+        });
+        if go && let Some(Tab::Query(q)) = self.tabs.get(tab) {
+            let p = json!({"conn": q.conn, "name": name.trim(), "db": q.db, "sql": q.text});
+            if let Some(id) = self
+                .exec("saved.save", p)
+                .and_then(|r| r.get("id").and_then(Json::as_u64))
+                .and_then(|v| u32::try_from(v).ok())
+            {
+                let title = name.trim().to_string();
+                if let Some(Tab::Query(q)) = self.tabs.get_mut(tab) {
+                    q.saved_id = Some(id);
+                    q.title = title.clone();
+                    self.expanded.insert(format!("q/{}", q.conn));
+                }
+                self.notify(trf("Query {name} saved", &[("name", &title)]));
+                out = Outcome::Close;
+            }
+        }
+        out
+    }
+
     fn password_dialog(&mut self, ui: &mut Ui, t: &Tokens, d: &mut Dialog) -> Outcome {
         let Dialog::Password { conn, password, save } = d else {
             return Outcome::Close;
@@ -643,6 +775,12 @@ impl App {
             t,
             tr("Saved passwords are not moved when you switch; DBCraft asks again where one is missing."),
         ));
+        ui.add_space(8.0);
+        widgets::section_label(ui, t, tr("Query history"));
+        ui.checkbox(
+            &mut f.keep_history,
+            tr("Keep the query history after closing (it may contain data)"),
+        );
         if self.s.store.is_none() {
             ui.label(RichText::new(tr("Demo: settings are not saved.")).color(t.warning));
         }
@@ -675,7 +813,10 @@ impl App {
             }
             f.new_master.clear();
             f.repeat.clear();
-            match self.s.execute("settings.set", &json!({"passwordStore": f.store})) {
+            match self.s.execute(
+                "settings.set",
+                &json!({"passwordStore": f.store, "keepHistory": f.keep_history}),
+            ) {
                 Ok(_) => {
                     self.notify(tr("Settings saved"));
                     out = Outcome::Close;

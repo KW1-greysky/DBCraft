@@ -244,10 +244,81 @@ fn manual_transactions_open_and_close() -> T {
         json!({"conn": 3, "sql": "UPDATE dbo.orders SET note = 'x' WHERE id = 1", "autocommit": false}),
     )?)?;
     assert_eq!(list.first().map(|st| st.sql.as_str()), Some("BEGIN TRANSACTION"));
-    assert_eq!(s.open_tx.get(&3), Some(&true));
+    assert_eq!(s.open_tx.get(&(3, 0)), Some(&true));
     run(&mut s, "tx.rollback", json!({"conn": 3}))?;
-    assert_eq!(s.open_tx.get(&3), Some(&false));
+    assert_eq!(s.open_tx.get(&(3, 0)), Some(&false));
     assert!(exec(&mut s, "tx.commit", json!({"conn": 3})).is_err());
+    Ok(())
+}
+
+#[test]
+fn query_sessions_have_their_own_transactions_and_close_cleanly() -> T {
+    let mut s = demo::session();
+    let a = exec(&mut s, "session.new", json!({"conn": 3}))?;
+    let b = exec(&mut s, "session.new", json!({"conn": 3}))?;
+    let (a, b) = (a["session"].as_u64().unwrap_or(0), b["session"].as_u64().unwrap_or(0));
+    assert!(a != 0 && b != 0 && a != b);
+    run(
+        &mut s,
+        "query.run",
+        json!({"conn": 3, "session": a, "sql": "UPDATE dbo.orders SET note = 'x' WHERE id = 1", "autocommit": false}),
+    )?;
+    assert_eq!(s.open_transactions(3), vec![a as u32]);
+    // Session b and the main connection are not in that transaction.
+    assert!(exec(&mut s, "tx.commit", json!({"conn": 3, "session": b})).is_err());
+    assert!(exec(&mut s, "tx.commit", json!({"conn": 3})).is_err());
+    run(&mut s, "tx.commit", json!({"conn": 3, "session": a}))?;
+    assert!(s.open_transactions(3).is_empty());
+    // The main connection keeps working while a session is closed.
+    exec(&mut s, "session.close", json!({"conn": 3, "session": a}))?;
+    run(&mut s, "schema.databases", json!({"conn": 3}))?;
+    assert!(exec(&mut s, "session.close", json!({"conn": 3, "session": 0})).is_err());
+    Ok(())
+}
+
+#[test]
+fn history_and_saved_queries_survive_a_restart() -> T {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let store = || crate::store::Store::new(dir.path().to_path_buf());
+    let mut s = Session::load_from(store());
+    let mut cfg = demo::connections().remove(1);
+    cfg.demo = None;
+    cfg.id = 0;
+    exec(&mut s, "conn.save", json!({"config": cfg}))?;
+    // A demo-backed connection with the same id answers queries in this test.
+    if let Some(c) = s.conns.first_mut() {
+        c.demo = Some("shop_staging".into());
+    }
+    run(&mut s, "query.run", json!({"conn": 1, "db": "shop", "sql": "SELECT 1"}))?;
+    let r = exec(
+        &mut s,
+        "saved.save",
+        json!({"conn": 1, "name": "Umsatz", "db": "shop", "sql": "SELECT SUM(total) FROM orders"}),
+    )?;
+    assert_eq!(r["id"], json!(1));
+    exec(
+        &mut s,
+        "saved.save",
+        json!({"id": 1, "conn": 1, "name": "Umsatz je Monat", "sql": "SELECT 2"}),
+    )?;
+    drop(s);
+    let s = Session::load_from(store());
+    assert_eq!(s.history.len(), 1);
+    assert_eq!(s.history.first().map(|h| h.sql.as_str()), Some("SELECT 1"));
+    assert_eq!(s.saved.len(), 1);
+    assert_eq!(
+        s.saved.first().map(|q| (q.name.as_str(), q.sql.as_str())),
+        Some(("Umsatz je Monat", "SELECT 2"))
+    );
+
+    // Switching the history off deletes the file.
+    let mut s = Session::load_from(store());
+    exec(&mut s, "settings.set", json!({"keepHistory": false}))?;
+    assert!(!dir.path().join("history.json").exists());
+    exec(&mut s, "saved.delete", json!({"id": 1}))?;
+    drop(s);
+    let s = Session::load_from(store());
+    assert!(s.history.is_empty() && s.saved.is_empty());
     Ok(())
 }
 
@@ -409,13 +480,11 @@ fn a_damaged_connection_file_is_never_overwritten() -> T {
     Ok(())
 }
 
-/// End to end against a real MariaDB (runs only with `DBCRAFT_TEST_MYSQL`, see
-/// `script/test-mariadb.sh test`).
-#[test]
-fn mysql_engine_end_to_end() -> T {
+/// Connection settings and password from `DBCRAFT_TEST_MYSQL` (see `script/test-mariadb.sh`).
+fn mysql_target() -> Result<Option<(dbcraft_core::ConnConfig, String, String)>, String> {
     let Some(url) = std::env::var("DBCRAFT_TEST_MYSQL").ok() else {
         eprintln!("skipped: DBCRAFT_TEST_MYSQL is not set (script/test-mariadb.sh test)");
-        return Ok(());
+        return Ok(None);
     };
     let rest = url.strip_prefix("mysql://").ok_or("bad url")?;
     let (auth, hostpart) = rest.split_once('@').ok_or("bad url")?;
@@ -426,6 +495,76 @@ fn mysql_engine_end_to_end() -> T {
     cfg.port = port.parse().map_err(|_| "bad port")?;
     cfg.database = db.into();
     cfg.tls = dbcraft_core::TlsMode::Required;
+    Ok(Some((cfg, pass.to_string(), db.to_string())))
+}
+
+fn rows_of(reply: Reply) -> Result<Vec<Vec<Value>>, String> {
+    match statements(reply)?.into_iter().last().map(|s| s.outcome) {
+        Some(Ok(Outcome::Rows(r))) => Ok(r.rows),
+        other => Err(format!("rows expected, got {other:?}")),
+    }
+}
+
+#[test]
+fn mysql_sessions_are_isolated_cancellable_and_take_delimiter_scripts() -> T {
+    let Some((cfg, pass, db)) = mysql_target()? else {
+        return Ok(());
+    };
+    let mut s = Session::new();
+    exec(&mut s, "conn.save", json!({"config": cfg, "password": pass}))?;
+    let a = exec(&mut s, "session.new", json!({"conn": 1}))?["session"].clone();
+    let b = exec(&mut s, "session.new", json!({"conn": 1}))?["session"].clone();
+    let q = |session: &Json, sql: &str| json!({"conn": 1, "session": session, "db": db, "sql": sql});
+
+    // A changes inside a transaction; B does not see it until it is committed.
+    let mut upd = q(&a, "UPDATE customers SET balance = 5.55 WHERE id = 1");
+    upd["autocommit"] = json!(false);
+    run(&mut s, "query.run", upd)?;
+    let seen = rows_of(run(
+        &mut s,
+        "query.run",
+        q(&b, "SELECT balance FROM customers WHERE id = 1"),
+    )?)?;
+    assert_eq!(seen, vec![vec![Value::Dec("12.50".into())]]);
+    // Closing A without commit: the server rolls back.
+    exec(&mut s, "session.close", json!({"conn": 1, "session": a}))?;
+    let after = rows_of(run(
+        &mut s,
+        "query.run",
+        q(&b, "SELECT balance FROM customers WHERE id = 1"),
+    )?)?;
+    assert_eq!(after, vec![vec![Value::Dec("12.50".into())]]);
+
+    // Cancel a slow statement in B; the main connection answers meanwhile.
+    let r = exec(&mut s, "query.run", q(&b, "SELECT SLEEP(20)"))?;
+    let slow = r["request"].as_u64().unwrap_or(0);
+    let start = std::time::Instant::now();
+    run(&mut s, "schema.databases", json!({"conn": 1}))?;
+    exec(&mut s, "query.cancel", json!({"request": slow}))?;
+    s.wait(slow, WAIT).map_err(|e| e.0)?;
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+
+    // A procedure script with DELIMITER.
+    let script = "DROP PROCEDURE IF EXISTS dbc_tmp;\nDELIMITER //\nCREATE PROCEDURE dbc_tmp() BEGIN SELECT 41 + 1 AS x; END//\nDELIMITER ;\nCALL dbc_tmp();\nDROP PROCEDURE dbc_tmp;";
+    let list = statements(run(&mut s, "query.run", q(&b, script))?)?;
+    assert_eq!(list.len(), 4, "{list:?}");
+    assert!(list.iter().all(|st| st.outcome.is_ok()), "{list:?}");
+    assert!(matches!(&list[2].outcome, Ok(Outcome::Rows(r)) if r.rows == vec![vec![Value::Int(42)]]));
+    Ok(())
+}
+
+/// End to end against a real MariaDB (runs only with `DBCRAFT_TEST_MYSQL`, see
+/// `script/test-mariadb.sh test`).
+#[test]
+fn mysql_engine_end_to_end() -> T {
+    let Some((cfg, pass, db)) = mysql_target()? else {
+        return Ok(());
+    };
+    let db = db.as_str();
     let mut s = Session::new();
     exec(&mut s, "conn.save", json!({"config": cfg, "password": pass}))?;
     exec(&mut s, "conn.connect", json!({"conn": 1}))?;

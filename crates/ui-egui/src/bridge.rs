@@ -23,6 +23,7 @@ impl App {
         self.process_events();
         self.load_tree();
         self.load_tabs();
+        self.load_completion();
         // Loads started just now count as busy too.
         busy || self.s.pending() > 0
     }
@@ -107,6 +108,114 @@ impl App {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Completion for the active query tab: the database's tables (shared with the tree) and
+    /// the columns of the tables the text names. Rescanned only when the text changed.
+    fn load_completion(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let Some(Tab::Query(q)) = self.tabs.get(self.active) else {
+            return;
+        };
+        let (conn, db) = (q.conn, q.db.clone());
+        if !self.s.is_open(conn) || db.is_empty() || q.text.len() > 200_000 {
+            return;
+        }
+        let has_schemas = self.conn(conn).is_some_and(|c| c.kind.has_schemas());
+        let schemas: Vec<String> = if has_schemas {
+            match self.s.cache.schemas.get(&(conn, db.clone())) {
+                Some(s) => s.clone(),
+                None => {
+                    self.ensure(
+                        format!("c/{conn}/{db}"),
+                        "schema.schemas",
+                        json!({"conn": conn, "db": db}),
+                    );
+                    return;
+                }
+            }
+        } else {
+            vec![String::new()]
+        };
+        for schema in &schemas {
+            if !self.s.cache.objects.contains_key(&(conn, db.clone(), schema.clone())) {
+                let key = if has_schemas {
+                    format!("c/{conn}/{db}/{schema}")
+                } else {
+                    format!("c/{conn}/{db}")
+                };
+                self.ensure(key, "schema.objects", json!({"conn": conn, "db": db, "schema": schema}));
+            }
+        }
+        // Scan only once all table lists are there (else nothing would be found, for good).
+        if schemas
+            .iter()
+            .any(|sc| !self.s.cache.objects.contains_key(&(conn, db.clone(), sc.clone())))
+        {
+            return;
+        }
+        let Some(Tab::Query(q)) = self.tabs.get(self.active) else {
+            return;
+        };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        q.text.hash(&mut h);
+        let hash = h.finish();
+        if q.scanned == hash {
+            return;
+        }
+        // Names after FROM/JOIN/UPDATE/INTO that are known tables of this database.
+        let d = self.dialect(conn);
+        let words: Vec<String> = dbcraft_sql::tokenize(&q.text, d)
+            .into_iter()
+            .filter(|t| {
+                !matches!(
+                    t.kind,
+                    dbcraft_sql::TokenKind::Whitespace | dbcraft_sql::TokenKind::Comment
+                )
+            })
+            .filter_map(|t| {
+                q.text
+                    .get(t.range)
+                    .map(|w| w.trim_matches(['`', '[', ']', '"']).to_string())
+            })
+            .collect();
+        let mut wanted: Vec<ObjRef> = Vec::new();
+        for (i, w) in words.iter().enumerate() {
+            if !["FROM", "JOIN", "UPDATE", "INTO"]
+                .iter()
+                .any(|k| w.eq_ignore_ascii_case(k))
+            {
+                continue;
+            }
+            let (schema, name) = match (words.get(i + 1), words.get(i + 2), words.get(i + 3)) {
+                (Some(s), Some(dot), Some(n)) if dot == "." => (Some(s.clone()), n.clone()),
+                (Some(n), ..) => (None, n.clone()),
+                _ => continue,
+            };
+            for sc in &schemas {
+                if schema.as_ref().is_some_and(|s| !s.eq_ignore_ascii_case(sc)) {
+                    continue;
+                }
+                let known = self
+                    .s
+                    .cache
+                    .objects
+                    .get(&(conn, db.clone(), sc.clone()))
+                    .and_then(|o| o.tables.iter().find(|(t, _)| t.eq_ignore_ascii_case(&name)))
+                    .map(|(t, _)| t.clone());
+                if let Some(table) = known {
+                    wanted.push(ObjRef::new(conn, &db, sc, &table));
+                }
+            }
+        }
+        for obj in wanted.into_iter().take(20) {
+            if self.table(&obj).is_none() {
+                self.describe(&obj);
+            }
+        }
+        if let Some(Tab::Query(q)) = self.tabs.get_mut(self.active) {
+            q.scanned = hash;
         }
     }
 
@@ -618,6 +727,42 @@ impl App {
                 if let Some(Dialog::Settings(f)) = self.dialog.as_mut() {
                     f.store = dbcraft_engine::store::PasswordStore::Vault;
                 }
+            }
+            "opentx" => {
+                self.open_query(
+                    3,
+                    "ErpShop".into(),
+                    "UPDATE dbo.orders SET note = N'Rückruf' WHERE id = 42;".into(),
+                );
+                if let Some(Tab::Query(q)) = self.tabs.get_mut(self.active) {
+                    q.autocommit = false;
+                }
+                self.run("query.runAll");
+                self.pump();
+                self.close_tab(self.active);
+            }
+            "saved" => {
+                for (name, sql) in [
+                    (
+                        "Umsatz je Status",
+                        "SELECT status, SUM(total) AS revenue\nFROM orders\nGROUP BY status;",
+                    ),
+                    ("Offene Bestellungen", "SELECT * FROM orders WHERE status = 'new';"),
+                ] {
+                    let p = json!({"conn": 2, "name": name, "db": "shop", "sql": sql});
+                    self.exec("saved.save", p);
+                }
+                self.expanded.insert("q/2".into());
+                if let Some(id) = self.s.saved.first().map(|q| q.id) {
+                    self.open_saved(id);
+                }
+                self.run("query.runAll");
+                self.pump();
+                self.show_bottom(BottomTab::History);
+            }
+            "savequery" => {
+                self.open_query(2, "shop".into(), "SELECT * FROM customers WHERE country = 'AT';".into());
+                self.run("query.save");
             }
             "tls" => {
                 let mut f = ConnForm::new(dbcraft_core::DbKind::MariaDb);

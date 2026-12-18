@@ -184,6 +184,21 @@ pub fn grid(ui: &mut Ui, t: &Tokens, spec: &GridSpec<'_>, mut editing: Option<(u
     let mut out = GridOut::default();
     let total_w = GUTTER + cols.iter().map(|c| c.width).sum::<f32>();
     let mono = FontId::monospace(12.5);
+    // Focus goes to the editor once, when editing starts. Requesting it every frame would
+    // take it back from Enter and from clicks elsewhere, so the edit could never end.
+    let focus_key = Id::unique((id, "editing-focus"));
+    let edit_pos = editing.as_ref().map(|(r, c, _)| (*r, *c));
+    let focus_now = match edit_pos {
+        Some(pos) => {
+            let last: Option<(usize, usize)> = ui.data(|d| d.get_temp(focus_key));
+            ui.data_mut(|d| d.insert_temp(focus_key, pos));
+            last != Some(pos)
+        }
+        None => {
+            ui.data_mut(|d| d.remove::<(usize, usize)>(focus_key));
+            false
+        }
+    };
     egui::ScrollArea::horizontal()
         .id_salt((id, "h"))
         .auto_shrink(false)
@@ -328,13 +343,15 @@ pub fn grid(ui: &mut Ui, t: &Tokens, spec: &GridSpec<'_>, mut editing: Option<(u
                                             .desired_width(cr.width()),
                                     )
                                     .labelled_by(resp.id);
-                                te.request_focus();
-                                if te.lost_focus() {
-                                    if ui.input(|i| i.key_pressed(Key::Escape)) {
-                                        out.cancel = true;
-                                    } else {
-                                        out.commit = true;
-                                    }
+                                if focus_now {
+                                    te.request_focus();
+                                }
+                                // Enter or leaving the field keeps the value, Escape drops it.
+                                let active = te.has_focus() || te.lost_focus();
+                                if active && ui.input(|i| i.key_pressed(Key::Escape)) {
+                                    out.cancel = true;
+                                } else if (active && ui.input(|i| i.key_pressed(Key::Enter))) || te.lost_focus() {
+                                    out.commit = true;
                                 }
                                 continue;
                             }
@@ -678,9 +695,11 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
     if let Some((_, _, buf)) = d.editing.as_mut() {
         *buf = edit_buf;
     }
-    if out.commit
-        && let Some((r, c, buf)) = d.editing.take()
-    {
+    // A click on another cell ends the edit like Enter does (the field loses focus only a
+    // frame later, when it is no longer drawn).
+    let moved = |p: Option<(usize, usize)>| p.is_some_and(|p| editing_pos.is_some_and(|e| e != p));
+    let commit = out.commit || (!out.cancel && (moved(out.clicked) || moved(out.double)));
+    if commit && let Some((r, c, buf)) = d.editing.take() {
         if r >= n_existing {
             if let Some(cell) = d.new_rows.get_mut(r - n_existing).and_then(|row| row.get_mut(c)) {
                 *cell = Some(buf);
@@ -726,7 +745,8 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
     }
     // Keyboard: arrows move the cell cursor, Enter/F2 edits, Ctrl+C copies.
     let typing = ui.ctx().text_edit_focused();
-    if !typing && d.editing.is_none() && !overlay {
+    // Not in the frame an edit ended: the Enter that ended it must not start it again.
+    if !typing && d.editing.is_none() && !overlay && !commit && !out.cancel {
         let (dx, dy, edit, copy) = ui.input_mut(|inp| {
             let mut dx = 0i64;
             let mut dy = 0i64;

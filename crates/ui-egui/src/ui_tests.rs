@@ -209,6 +209,80 @@ fn saving_a_connection_goes_through_the_engine() {
     assert!(h.state().dialog.is_none());
 }
 
+fn data_tab<'a>(h: &'a Harness<'static, App>) -> Option<&'a crate::app::DataTab> {
+    match h.state().active_tab() {
+        Some(Tab::Data(d)) => Some(d),
+        _ => None,
+    }
+}
+
+fn start_edit(h: &mut Harness<'static, App>, cell: (usize, usize), typed: &str) {
+    if let Some(Tab::Data(d)) = h.state_mut().tabs.iter_mut().find(|t| matches!(t, Tab::Data(_))) {
+        d.cursor = Some(cell);
+    }
+    steps(h, 1);
+    h.key_press(Key::Enter);
+    steps(h, 2);
+    assert!(data_tab(h).is_some_and(|d| d.editing.is_some()), "Enter starts editing");
+    h.event(egui::Event::Text(typed.into()));
+    steps(h, 2);
+}
+
+fn click_at(h: &mut Harness<'static, App>, x: f32, y: f32) {
+    let pos = egui::pos2(x, y);
+    h.event(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+    }
+    steps(h, 3);
+}
+
+/// Enter keeps the value, a click on another cell keeps it too, Escape drops it.
+#[test]
+fn cell_edits_end_with_enter_or_a_click_and_escape_drops_them() {
+    let mut h = harness("main");
+    steps(&mut h, 2);
+    assert!(data_tab(&h).is_some_and(|d| d.pending() == 0));
+
+    start_edit(&mut h, (0, 2), "X");
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    let d = data_tab(&h);
+    assert!(d.is_some_and(|d| d.editing.is_none()), "Enter ends editing");
+    assert!(
+        d.is_some_and(|d| d
+            .edits
+            .get(&(0, 2))
+            .is_some_and(|v| v.as_deref().is_some_and(|v| v.ends_with('X')))),
+        "Enter keeps the value"
+    );
+
+    // Row 2, same column; then a click on row 4 (rows are 24 px from y = 217).
+    start_edit(&mut h, (1, 2), "Y");
+    click_at(&mut h, 600.0, 289.0);
+    let d = data_tab(&h);
+    assert!(
+        d.is_some_and(|d| d
+            .edits
+            .get(&(1, 2))
+            .is_some_and(|v| v.as_deref().is_some_and(|v| v.ends_with('Y')))),
+        "a click elsewhere keeps the value"
+    );
+    assert!(d.is_some_and(|d| d.editing.is_none() && d.cursor == Some((3, 2))));
+
+    start_edit(&mut h, (2, 2), "Z");
+    h.key_press(Key::Escape);
+    steps(&mut h, 2);
+    let d = data_tab(&h);
+    assert!(d.is_some_and(|d| d.editing.is_none() && !d.edits.contains_key(&(2, 2))));
+    assert!(d.is_some_and(|d| d.pending() == 2));
+}
+
 #[test]
 fn every_query_tab_has_its_own_session() {
     let mut h = harness("main");

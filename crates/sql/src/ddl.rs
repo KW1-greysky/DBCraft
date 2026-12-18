@@ -331,6 +331,27 @@ pub fn create_design(t: &TableDesign, d: Dialect) -> Vec<String> {
     create_statements(&t.to_table(), d)
 }
 
+/// Columns of `old` the design no longer has: saving deletes them with their data.
+pub fn dropped_columns(old: &TableInfo, new: &TableDesign) -> Vec<String> {
+    old.columns
+        .iter()
+        .filter(|o| !new.columns.iter().any(|c| c.was.as_deref() == Some(o.name.as_str())))
+        .map(|o| o.name.clone())
+        .collect()
+}
+
+/// Statement that limits how long DDL waits for a table another connection holds (a query tab
+/// with an open transaction keeps a lock). Without it ALTER can wait for hours.
+pub fn lock_limit(d: Dialect) -> &'static str {
+    match d {
+        Dialect::MySql => LOCK_LIMIT_MYSQL,
+        Dialect::MsSql => LOCK_LIMIT_MSSQL,
+    }
+}
+
+pub const LOCK_LIMIT_MYSQL: &str = "SET SESSION lock_wait_timeout = 8";
+pub const LOCK_LIMIT_MSSQL: &str = "SET LOCK_TIMEOUT 8000";
+
 /// Same definition, ignoring the name and the key flag (keys are compared on their own).
 fn same_def(a: &ColumnInfo, b: &ColumnInfo) -> bool {
     let norm = |c: &ColumnInfo| ColumnInfo {

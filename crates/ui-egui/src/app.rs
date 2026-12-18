@@ -519,6 +519,8 @@ pub enum Dialog {
         tab: usize,
         sql: Vec<String>,
         confirmed: bool,
+        /// Columns removed with their data: a red button, no Enter.
+        dropped: Vec<String>,
     },
     /// Drop, empty or rename a table, create or drop a database.
     Structure {
@@ -1407,14 +1409,51 @@ impl App {
 
     /// Open the dialog for a structure change from the tree.
     pub fn structure(&mut self, op: StructOp) {
+        let blocked = match &op {
+            StructOp::DropTable(o) | StructOp::Truncate(o) | StructOp::Rename { obj: o, .. } => self.pending_on(o),
+            StructOp::DropDb { conn, name } => self
+                .tabs
+                .iter()
+                .any(|t| matches!(t, Tab::Data(d) if d.obj.conn == *conn && d.obj.db == *name && d.pending() > 0)),
+            StructOp::NewDb { .. } => false,
+        };
+        if blocked {
+            self.notify(tr("Apply or discard the changes in the data tab first"));
+            return;
+        }
         self.dialog = Some(Dialog::Structure {
             op,
             typed: String::new(),
         });
     }
 
+    /// A data tab of this table has changes not applied yet. They are kept by column position,
+    /// so the structure must not change under them.
+    fn pending_on(&self, obj: &ObjRef) -> bool {
+        self.tabs
+            .iter()
+            .any(|t| matches!(t, Tab::Data(d) if d.obj == *obj && d.pending() > 0))
+    }
+
     /// Preview the designer's statements through the engine and ask for confirmation.
     fn save_design(&mut self) {
+        let Some(Tab::Design(d)) = self.tabs.get(self.active) else {
+            return;
+        };
+        if !d.is_new {
+            let obj = d.obj.clone();
+            if self.pending_on(&obj) {
+                self.notify(tr("Apply or discard the changes in the data tab first"));
+                return;
+            }
+            // The engine compares with the table as the server has it now; after other
+            // structure changes that description is loaded again first.
+            if self.table(&obj).is_none() {
+                self.describe(&obj);
+                self.notify(tr("The table is being loaded again; save once more in a moment"));
+                return;
+            }
+        }
         let Some(Tab::Design(d)) = self.tabs.get(self.active) else {
             return;
         };
@@ -1440,10 +1479,16 @@ impl App {
             self.notify(tr("No changes"));
             return;
         }
+        let dropped: Vec<String> = r
+            .get("dropped")
+            .and_then(Json::as_array)
+            .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+            .unwrap_or_default();
         self.dialog = Some(Dialog::ApplyDesign {
             tab: self.active,
             sql,
             confirmed: false,
+            dropped,
         });
     }
 

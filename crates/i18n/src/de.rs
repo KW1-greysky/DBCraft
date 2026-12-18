@@ -913,4 +913,22 @@ pub const TABLE: &[(&str, &str)] = &[
         "{owner} nennt die Spalte {column}, die es in der Tabelle nicht gibt",
     ),
     ("{table} (new)", "{table} (neu)"),
+    // M4: safeguards for structure changes
+    (
+        "A query tab has an open transaction on this connection; the change waits at most 8 seconds for it.",
+        "Ein Abfrage-Reiter hat auf dieser Verbindung eine offene Transaktion; die Änderung wartet höchstens 8 Sekunden darauf.",
+    ),
+    (
+        "Apply or discard the changes in the data tab first",
+        "Zuerst die Änderungen im Daten-Reiter übernehmen oder verwerfen",
+    ),
+    (
+        "Removed with all their data: {cols}",
+        "Mit allen Daten entfernt: {cols}",
+    ),
+    ("Save and delete columns", "Speichern und Spalten löschen"),
+    (
+        "The table is being loaded again; save once more in a moment",
+        "Die Tabelle wird neu geladen; gleich noch einmal speichern",
+    ),
 ];

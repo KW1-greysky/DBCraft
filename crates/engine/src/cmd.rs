@@ -710,7 +710,10 @@ fn run_ddl(s: &mut Session, conn: ConnId, db: &str, p: &Json, statements: Vec<St
         return err(tr("No changes"));
     }
     confirm(s, conn, p, always)?;
-    let list = statements.iter().map(|sql| (sql.clone(), Vec::new())).collect();
+    // First a lock limit: behind another connection's open transaction DDL waits only briefly
+    // (the engine removes this statement from the result again).
+    let mut list = vec![(ddl::lock_limit(dialect(s, conn)).to_string(), Vec::new())];
+    list.extend(statements.iter().map(|sql| (sql.clone(), Vec::new())));
     let id = run_statements(s, (conn, 0), db, Purpose::Ddl, list, Limits::default(), None)?;
     Ok(json!({ "request": id, "statements": statements }))
 }
@@ -730,11 +733,13 @@ fn table_alter(s: &mut Session, p: &Json) -> Result<Json> {
     let design = design_param(p)?;
     let problems: Vec<String> = ddl::problems(&design).iter().map(problem_text).collect();
     let statements = ddl::alter(&old, &design, dialect(s, conn));
+    // Removing columns deletes data: confirmed like dropping a table.
+    let dropped = ddl::dropped_columns(&old, &design);
     if opt_bool(p, "preview", false) {
-        return Ok(json!({ "statements": statements, "problems": problems }));
+        return Ok(json!({ "statements": statements, "problems": problems, "dropped": dropped }));
     }
     problems_or_err(&design)?;
-    run_ddl(s, conn, &old.path.db, p, statements, false)
+    run_ddl(s, conn, &old.path.db, p, statements, !dropped.is_empty())
 }
 
 fn table_create(s: &mut Session, p: &Json) -> Result<Json> {
@@ -1164,7 +1169,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec!(
         "table.alter",
         "Change a table (designer)",
-        "{conn, db, schema?, table, design: TableDesign, preview?, confirmed? (required on production)}",
+        "{conn, db, schema?, table, design: TableDesign, preview?, confirmed? (required on production and when columns are removed)}",
         table_alter
     ),
     spec!(

@@ -616,17 +616,23 @@ impl Connection for MySqlConn {
             }
         }
         // CHECK constraints (MySQL ≥ 8.0.16, MariaDB ≥ 10.2). MariaDB adds one per JSON column
-        // (`json_valid`); those come back with the column and are kept as they are.
+        // (`json_valid`, named after the column); those come back and are kept as they are.
+        // MariaDB check names are unique per table only (MySQL: per schema), and only MariaDB
+        // has CHECK_CONSTRAINTS.TABLE_NAME: match on it there, or two tables with a JSON column
+        // `data` would show each other's check.
+        let check_sql = if mariadb {
+            "SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS \
+             WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = ? ORDER BY CONSTRAINT_NAME"
+        } else {
+            "SELECT cc.CONSTRAINT_NAME, cc.CHECK_CLAUSE \
+             FROM information_schema.TABLE_CONSTRAINTS tc \
+             JOIN information_schema.CHECK_CONSTRAINTS cc \
+               ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME \
+             WHERE tc.TABLE_SCHEMA = ? AND tc.TABLE_NAME = ? AND tc.CONSTRAINT_TYPE = 'CHECK' \
+             ORDER BY cc.CONSTRAINT_NAME"
+        };
         let checks = self
-            .rows(
-                "SELECT cc.CONSTRAINT_NAME, cc.CHECK_CLAUSE \
-                 FROM information_schema.TABLE_CONSTRAINTS tc \
-                 JOIN information_schema.CHECK_CONSTRAINTS cc \
-                   ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME \
-                 WHERE tc.TABLE_SCHEMA = ? AND tc.TABLE_NAME = ? AND tc.CONSTRAINT_TYPE = 'CHECK' \
-                 ORDER BY cc.CONSTRAINT_NAME",
-                p(),
-            )
+            .rows(check_sql, p())
             // Older servers have no CHECK_CONSTRAINTS table: no checks then.
             .unwrap_or_default()
             .iter()

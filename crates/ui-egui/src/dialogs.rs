@@ -829,11 +829,17 @@ impl App {
     }
 
     fn apply_dialog(&mut self, ui: &mut Ui, t: &Tokens, d: &mut Dialog) -> Outcome {
-        let (tab, sql, confirmed, design) = match d {
-            Dialog::ApplyEdits { tab, sql, confirmed } => (*tab, sql.clone(), confirmed, false),
-            Dialog::ApplyDesign { tab, sql, confirmed } => (*tab, sql.clone(), confirmed, true),
+        let (tab, sql, confirmed, design, dropped) = match d {
+            Dialog::ApplyEdits { tab, sql, confirmed } => (*tab, sql.clone(), confirmed, false, Vec::new()),
+            Dialog::ApplyDesign {
+                tab,
+                sql,
+                confirmed,
+                dropped,
+            } => (*tab, sql.clone(), confirmed, true, dropped.clone()),
             _ => return Outcome::Close,
         };
+        let destructive = !dropped.is_empty();
         let Some(conn_i) = self.tabs.get(tab).map(Tab::conn) else {
             return Outcome::Close;
         };
@@ -871,6 +877,32 @@ impl App {
             tr("Values are sent as parameters, not as SQL text; the preview shows them inline.")
         };
         ui.label(widgets::muted(t, note).size(12.0));
+        if destructive {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                icons::show(ui, Icon::Warning, 16.0, t.danger);
+                ui.label(
+                    RichText::new(trf(
+                        "Removed with all their data: {cols}",
+                        &[("cols", &dropped.join(", "))],
+                    ))
+                    .color(t.danger)
+                    .strong(),
+                );
+            });
+        }
+        if design && !self.s.open_transactions(conn_i).is_empty() {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                icons::show(ui, Icon::Warning, 16.0, t.warning);
+                ui.label(
+                    RichText::new(tr(
+                        "A query tab has an open transaction on this connection; the change waits at most 8 seconds for it.",
+                    ))
+                    .color(t.warning),
+                );
+            });
+        }
         if conn.production {
             ui.add_space(10.0);
             egui::Frame::new()
@@ -896,24 +928,29 @@ impl App {
         let mut apply = false;
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = if design { tr("Save") } else { tr("Apply") };
-                if ui
-                    .add_enabled_ui(ok_enabled, |ui| widgets::primary(ui, t, label))
-                    .inner
-                    .clicked()
-                {
-                    apply = true;
-                }
+                let clicked = if destructive {
+                    ui.add_enabled_ui(ok_enabled, |ui| widgets::danger(ui, t, tr("Save and delete columns")))
+                        .inner
+                        .clicked()
+                } else {
+                    let label = if design { tr("Save") } else { tr("Apply") };
+                    ui.add_enabled_ui(ok_enabled, |ui| widgets::primary(ui, t, label))
+                        .inner
+                        .clicked()
+                };
+                apply |= clicked;
                 if widgets::secondary(ui, t, tr("Cancel")).clicked() {
                     out = Outcome::Close;
                 }
             });
         });
-        if ok_enabled && !conn.production && ui.input(|i| i.key_pressed(Key::Enter)) {
+        // Enter only when nothing is deleted.
+        if ok_enabled && !conn.production && !destructive && ui.input(|i| i.key_pressed(Key::Enter)) {
             apply = true;
         }
         if apply {
-            let confirmed = *confirmed;
+            // Clicking the red button is the confirmation the engine asks for.
+            let confirmed = *confirmed || destructive;
             let req = match self.tabs.get(tab) {
                 Some(Tab::Data(_)) => self.pending_changes().and_then(|changes| {
                     let Some(Tab::Data(dt)) = self.tabs.get(tab) else {

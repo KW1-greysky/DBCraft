@@ -608,6 +608,9 @@ fn mysql_designer_round_trip() -> T {
     });
     let mut p = table.clone();
     p["design"] = serde_json::to_value(&d).map_err(|e| e.to_string())?;
+    // A column goes (note): that deletes data and needs confirmed: true.
+    assert!(exec(&mut s, "table.alter", p.clone()).is_err_and(|e| e.contains("confirm")));
+    p["confirmed"] = json!(true);
     let r = statements(run(&mut s, "table.alter", p)?)?;
     assert!(r.iter().all(|st| st.outcome.is_ok()), "{r:?}");
     run(&mut s, "table.describe", table.clone())?;
@@ -670,6 +673,76 @@ fn mysql_designer_round_trip() -> T {
         json!({"conn": 1, "name": "dbcraft_scratch", "confirmed": true}),
     )?)?;
     assert!(r.iter().all(|st| st.outcome.is_ok()), "{r:?}");
+    Ok(())
+}
+
+/// A query tab's open transaction holds a lock on the table: DDL on the main connection gives
+/// up after the lock limit instead of waiting for hours, and the connection stays usable.
+#[test]
+fn mysql_ddl_does_not_hang_behind_an_open_transaction() -> T {
+    let Some((cfg, pass, db)) = mysql_target()? else {
+        return Ok(());
+    };
+    let mut s = Session::new();
+    exec(&mut s, "conn.save", json!({"config": cfg, "password": pass}))?;
+    exec(&mut s, "conn.connect", json!({"conn": 1}))?;
+    s.settle(WAIT);
+    let q = |sql: &str| json!({"conn": 1, "db": db, "sql": sql});
+    let _ = run(&mut s, "query.run", q("DROP TABLE IF EXISTS dbc_lock"));
+    run(
+        &mut s,
+        "query.run",
+        q("CREATE TABLE dbc_lock (id INT PRIMARY KEY, a INT)"),
+    )?;
+    let tab = exec(&mut s, "session.new", json!({"conn": 1}))?["session"].clone();
+    let mut p = q("SELECT * FROM dbc_lock");
+    p["session"] = tab.clone();
+    p["autocommit"] = json!(false);
+    run(&mut s, "query.run", p)?;
+
+    let table = json!({"conn": 1, "db": db, "table": "dbc_lock"});
+    run(&mut s, "table.describe", table.clone())?;
+    let t = s
+        .table(1, &ObjectPath::new(&db, "", "dbc_lock"))
+        .cloned()
+        .ok_or("described")?;
+    let mut d = dbcraft_core::TableDesign::from_table(&t);
+    if let Some(c) = d.columns.iter_mut().find(|c| c.column.name == "a") {
+        c.column.comment = "x".into();
+    }
+    let mut p = table.clone();
+    p["design"] = serde_json::to_value(&d).map_err(|e| e.to_string())?;
+    let req = exec(&mut s, "table.alter", p)?["request"].as_u64().ok_or("request")?;
+    let started = std::time::Instant::now();
+    let state = s.wait(req, Duration::from_secs(40)).map_err(|e| e.0)?.clone();
+    assert!(started.elapsed() < Duration::from_secs(30), "gave up in time");
+    let list = match state {
+        ReqState::Done(r) => statements(r)?,
+        other => return Err(format!("{other:?}")),
+    };
+    assert!(
+        list.iter().any(|st| st
+            .outcome
+            .as_ref()
+            .is_err_and(|e| e.message.to_lowercase().contains("lock"))),
+        "{list:?}"
+    );
+    assert!(
+        !list
+            .iter()
+            .any(|st| st.sql.starts_with("SET SESSION lock_wait_timeout")),
+        "the engine's own statement is not shown"
+    );
+    // End the transaction; then the change goes through (described again: after DDL, even a
+    // failed one, the engine loads the table anew).
+    exec(&mut s, "tx.rollback", json!({"conn": 1, "session": tab}))?;
+    s.settle(WAIT);
+    run(&mut s, "table.describe", table.clone())?;
+    let mut p = table.clone();
+    p["design"] = serde_json::to_value(&d).map_err(|e| e.to_string())?;
+    let list = statements(run(&mut s, "table.alter", p)?)?;
+    assert!(list.iter().all(|st| st.outcome.is_ok()), "{list:?}");
+    run(&mut s, "query.run", q("DROP TABLE dbc_lock"))?;
     Ok(())
 }
 

@@ -231,6 +231,21 @@ impl App {
     }
 
     fn load_tabs(&mut self) {
+        // A data tab whose table description is gone (the engine drops it after DDL) loads the
+        // description and its page again.
+        let missing: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| matches!(t, Tab::Data(d) if !d.stale && d.req.is_none() && d.error.is_none()))
+            .filter(|(_, t)| matches!(t, Tab::Data(d) if self.table(&d.obj).is_none()))
+            .map(|(i, _)| i)
+            .collect();
+        for i in missing {
+            if let Some(Tab::Data(d)) = self.tabs.get_mut(i) {
+                d.stale = true;
+            }
+        }
         for i in 0..self.tabs.len() {
             let (obj, needs_table) = match self.tabs.get(i) {
                 Some(Tab::Data(d)) if d.stale && d.req.is_none() => (d.obj.clone(), true),

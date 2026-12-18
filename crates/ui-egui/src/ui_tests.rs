@@ -442,6 +442,34 @@ fn the_designer_saves_only_what_changed() {
     assert!(design_tab(&h).is_some_and(|d| !d.changed() && d.apply_req.is_none()));
 }
 
+/// After a structure change the open data tab of that connection describes and loads again
+/// (the engine drops its schema cache after DDL).
+#[test]
+fn data_tabs_load_again_after_a_structure_change() {
+    let mut h = harness("design");
+    steps(&mut h, 2);
+    h.state_mut().run("design.save");
+    steps(&mut h, 1);
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    settle(&mut h);
+    let orders = crate::app::ObjRef::new(2, "shop", "", "orders");
+    let data = h
+        .state()
+        .tabs
+        .iter()
+        .position(|t| matches!(t, Tab::Data(d) if d.obj == orders));
+    assert!(data.is_some(), "the scene has the orders data tab");
+    h.state_mut().active = data.unwrap_or(0);
+    steps(&mut h, 2);
+    settle(&mut h);
+    assert!(h.state().table(&orders).is_some(), "described again");
+    assert!(
+        data_tab(&h).is_some_and(|d| d.page_rows() > 0 && d.req.is_none()),
+        "the grid shows rows"
+    );
+}
+
 /// Removing a column in the middle drops only that column (it used to rename all after it).
 #[test]
 fn removing_a_middle_column_drops_only_that_column() {
@@ -458,6 +486,43 @@ fn removing_a_middle_column_drops_only_that_column() {
     steps(&mut h, 1);
     let sql = design_sql(&h);
     assert_eq!(sql, vec!["ALTER TABLE `orders`\n  DROP COLUMN `currency`".to_string()]);
+    // Data goes with it: Enter does nothing, the red button saves.
+    assert!(matches!(&h.state().dialog, Some(Dialog::ApplyDesign { dropped, .. }) if dropped == &["currency"]));
+    steps(&mut h, 1);
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    assert!(h.state().dialog.is_some(), "Enter does not delete a column");
+    use egui_kittest::kittest::Queryable;
+    h.get_by_label("Save and delete columns").click();
+    steps(&mut h, 2);
+    settle(&mut h);
+    assert!(h.state().dialog.is_none());
+    assert!(
+        h.state()
+            .notice
+            .as_ref()
+            .is_some_and(|(n, _)| n.starts_with("Design saved")),
+        "{:?}",
+        h.state().notice
+    );
+}
+
+/// Pending grid changes are kept by column position: no structure change under them.
+#[test]
+fn structure_changes_wait_for_pending_grid_changes() {
+    let mut h = harness("edits");
+    steps(&mut h, 2);
+    h.state_mut().dialog = None;
+    let orders = crate::app::ObjRef::new(2, "shop", "", "orders");
+    h.state_mut().tree_sel = Some(App::table_key(&orders));
+    h.state_mut().run("table.rename");
+    assert!(h.state().dialog.is_none());
+    assert!(
+        h.state()
+            .notice
+            .as_ref()
+            .is_some_and(|(n, _)| n.contains("data tab first"))
+    );
 }
 
 #[test]

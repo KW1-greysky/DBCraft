@@ -34,6 +34,7 @@ Alles auf einmal, mit kurzer Ausgabe (eine Zeile je Schritt, Details nur bei Feh
 `target/x86_64-pc-windows-gnu` gelöscht):
 ```bash
 script/check.sh --mariadb                    # alles, inkl. MariaDB-Tests; Ende "ALL OK" oder "FAILED"
+script/check.sh --mariadb --mssql --ssh      # dazu SQL Server und SSH-Tunnel gegen OpenSSH (Podman)
 script/check.sh --quick                      # zwischendurch: ohne Windows-Clippy und audit
 script/check.sh --shots "design value"       # zusätzlich Screenshots dieser Szenen (hell, deutsch)
 ```
@@ -50,6 +51,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 cargo test --workspace
 script/test-mariadb.sh test     # MySQL/MariaDB-Tests gegen eine Wegwerf-MariaDB (ohne sudo); ohne laufen sie als "skipped"
+script/test-mssql.sh test       # SQL-Server-Tests (Podman)
+script/test-ssh.sh test         # SSH-Tunnel gegen echtes OpenSSH (Podman) + MariaDB
 script/screenshots.sh           # bei UI-Änderungen; Bilder in docs/screenshots/ ansehen
 script/i18n-keys.py --missing   # muss leer sein
 script/licenses.py              # muss "all licences allowed" melden

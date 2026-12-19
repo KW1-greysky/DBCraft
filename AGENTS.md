@@ -30,6 +30,20 @@ Zuerst lesen: `docs/UEBERGABE.md` (aktueller Stand, Arbeitsweise), dann `docs/KO
 - Icons und Grafiken entstehen selbst im Code. Fremde Assets brauchen einen Herkunftsnachweis in `ATTRIBUTION.md`.
 
 ## Prüfungen vor dem Melden
+Alles auf einmal, mit kurzer Ausgabe (eine Zeile je Schritt, Details nur bei Fehlern; danach wird
+`target/x86_64-pc-windows-gnu` gelöscht):
+```bash
+script/check.sh --mariadb                    # alles, inkl. MariaDB-Tests; Ende "ALL OK" oder "FAILED"
+script/check.sh --quick                      # zwischendurch: ohne Windows-Clippy und audit
+script/check.sh --shots "design value"       # zusätzlich Screenshots dieser Szenen (hell, deutsch)
+```
+Von PowerShell aus: `wsl -d Ubuntu-26.04 -- bash -c "cd ~/projects/DBCraft && script/check.sh --mariadb"`.
+
+Screenshots: nur die Szenen rendern und ansehen, die die Änderung betrifft, und nur ein Theme (hell). Alle
+Szenen bzw. beide Themes nur bei Theme- oder Layout-Änderungen, die überall wirken. Neue Ansichten bekommen eine
+Szene in `bridge.rs` (`apply_scene`), in `ui_tests.rs` (`SCENES`) und in `script/screenshots.sh`.
+
+Die Einzelbefehle, falls ein Schritt genauer untersucht werden muss:
 ```bash
 cargo build --workspace
 cargo clippy --workspace --all-targets -- -D warnings

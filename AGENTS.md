@@ -1,6 +1,7 @@
 # Regeln für Agenten in DBCraft
 
-Zuerst lesen: `docs/UEBERGABE.md` (aktueller Stand, Arbeitsweise), dann `docs/KONZEPT.md`.
+Zuerst lesen: `docs/HANDOFF.md` (letzter Arbeitsschritt, nach jedem Zwischenschritt aktualisieren), dann
+`docs/UEBERGABE.md` (aktueller Stand, Arbeitsweise), dann `docs/KONZEPT.md`.
 
 ## Arbeitsweise
 - Mit dem Inhaber auf Deutsch kommunizieren. Code, Bezeichner und Kommentare auf Englisch.

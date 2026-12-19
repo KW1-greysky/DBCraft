@@ -7,6 +7,7 @@ use std::ops::Range;
 
 mod classify;
 pub mod ddl;
+pub mod export;
 pub mod generate;
 mod keywords;
 

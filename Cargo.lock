@@ -1160,6 +1160,7 @@ name = "dbcraft-sql"
 version = "0.0.1"
 dependencies = [
  "dbcraft-core",
+ "serde_json",
 ]
 
 [[package]]

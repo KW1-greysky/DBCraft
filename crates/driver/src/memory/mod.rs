@@ -138,4 +138,32 @@ impl Connection for MemoryDb {
         }
         eval::execute(&self.data, self.kind, db, sql, params, limits, cancel)
     }
+
+    /// The demo has at most [`SCAN_CAP`] rows per table: run the query whole, then hand the
+    /// rows over one by one.
+    fn stream(
+        &mut self,
+        db: &str,
+        sql: &str,
+        params: &[Value],
+        cancel: &CancelToken,
+        sink: &mut dyn crate::RowSink,
+    ) -> Result<u64> {
+        let limits = Limits {
+            max_rows: usize::try_from(SCAN_CAP).unwrap_or(usize::MAX / 2),
+            max_cell_bytes: crate::STREAM_CELL_MAX,
+            timeout_ms: 0,
+        };
+        let Outcome::Rows(rs) = self.execute(db, sql, params, &limits, cancel)? else {
+            return Ok(0);
+        };
+        sink.columns(&rs.columns, &rs.types)?;
+        let mut n = 0;
+        for row in rs.rows {
+            cancel.check()?;
+            sink.row(row)?;
+            n += 1;
+        }
+        Ok(n)
+    }
 }

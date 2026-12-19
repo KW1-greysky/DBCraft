@@ -7,6 +7,7 @@
 //!   conns                            list connections
 //!   tables CONN [--db DB] [--schema S]
 //!   query CONN SQL [--db DB] [--format table|csv|json] [--max-rows N]
+//!   export CONN (TABLE | --sql SQL) --out FILE [--format csv|json|sql] …
 //! ```
 //! CONN is a connection id or name. Exit codes: 0 ok, 1 error, 2 wrong usage.
 
@@ -23,6 +24,8 @@ const USAGE: &str = "dbcraft-cli [--demo] <command>
   conns                             list connections
   tables CONN [--db DB] [--schema S]
   query CONN SQL [--db DB] [--format table|csv|json] [--max-rows N]
+  export CONN (TABLE | --sql SQL) --out FILE [--db DB] [--schema S] [--format csv|json|sql]
+         [--where W] [--delimiter , ; tab |] [--bom] [--no-header] [--overwrite]
 CONN is a connection id or name. Without --demo the saved connections are used;
 --demo uses the built-in demo connections.
 Passwords come from the keychain or vault. For scripts: DBCRAFT_PASSWORD (connection
@@ -231,6 +234,15 @@ fn run(s: &mut Session, mut args: Vec<String>) -> Result<(), Fail> {
                 None => json!({}),
             };
             let (r, reply) = exec_wait(s, &id, &p)?;
+            if let Some(job) = r.get("job").and_then(Json::as_u64) {
+                // Jobs run in this process: wait for the end, then show the job.
+                let ended = wait_job(s, job);
+                let info = s.jobs.get(job).map(serde_json::to_value);
+                if let Some(Ok(v)) = info {
+                    print_json(&v)?;
+                }
+                return ended.map(|_| ());
+            }
             match reply {
                 Some(reply) => print_json(&dbcraft_engine::cmd::reply_json(&reply).map_err(|e| Fail(e.0, 1))?),
                 None => print_json(&r),
@@ -324,7 +336,99 @@ fn run(s: &mut Session, mut args: Vec<String>) -> Result<(), Fail> {
                 None => Ok(()),
             }
         }
+        "export" => {
+            let db = take_opt(&mut args, "--db")?;
+            let schema = take_opt(&mut args, "--schema")?;
+            let sql = take_opt(&mut args, "--sql")?;
+            let out = take_opt(&mut args, "--out")?.ok_or_else(|| usage("export needs --out FILE"))?;
+            let format = take_opt(&mut args, "--format")?.unwrap_or_else(|| {
+                match out.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).as_deref() {
+                    Some("json") => "json".into(),
+                    Some("sql") => "sql".into(),
+                    _ => "csv".into(),
+                }
+            });
+            let filter = take_opt(&mut args, "--where")?;
+            let delimiter = take_opt(&mut args, "--delimiter")?;
+            let bom = take_flag(&mut args, "--bom");
+            let no_header = take_flag(&mut args, "--no-header");
+            let overwrite = take_flag(&mut args, "--overwrite");
+            let conn = find_conn(s, args.first().ok_or_else(|| usage("export needs a connection"))?)?;
+            let mut p = json!({"conn": conn, "path": out, "format": format, "overwrite": overwrite,
+                "header": !no_header, "bom": bom});
+            p["db"] = json!(
+                db.or_else(|| s.conn(conn).map(|c| c.database.clone()))
+                    .unwrap_or_default()
+            );
+            match (sql, args.get(1)) {
+                (Some(sql), None) => p["sql"] = json!(sql),
+                (None, Some(table)) => {
+                    p["table"] = json!(table);
+                    let default_schema = if s.conn(conn).is_some_and(|c| c.kind.has_schemas()) {
+                        "dbo"
+                    } else {
+                        ""
+                    };
+                    p["schema"] = json!(schema.unwrap_or_else(|| default_schema.into()));
+                    if let Some(w) = filter {
+                        p["where"] = json!(w);
+                    }
+                }
+                _ => return Err(usage("export needs a TABLE or --sql SQL")),
+            }
+            if let Some(d) = delimiter {
+                p["delimiter"] = json!(d);
+            }
+            connect(s, conn)?;
+            let r = exec(s, "export.run", &p)?;
+            if r.get("exists").and_then(Json::as_bool) == Some(true) {
+                return Err(Fail(format!("{out} exists already; add --overwrite to replace it"), 1));
+            }
+            let job = r
+                .get("job")
+                .and_then(Json::as_u64)
+                .ok_or_else(|| Fail("no job started".into(), 1))?;
+            let summary = wait_job(s, job)?;
+            eprintln!("{summary}");
+            demo_note(s, conn);
+            Ok(())
+        }
         other => Err(usage(&format!("unknown command: {other}"))),
+    }
+}
+
+/// Wait for a job; progress on stderr (when it is a terminal), summary or error at the end.
+fn wait_job(s: &mut Session, id: u64) -> Result<String, Fail> {
+    use dbcraft_engine::jobs::JobState;
+    use std::io::IsTerminal;
+    let tty = std::io::stderr().is_terminal();
+    let mut last = std::time::Instant::now();
+    loop {
+        s.tick();
+        let Some(j) = s.jobs.get(id) else {
+            return Err(Fail("the job disappeared".into(), 1));
+        };
+        match &j.state {
+            JobState::Done => {
+                if tty {
+                    eprint!("\r\x1b[K");
+                }
+                return Ok(format!("{}: {}", j.path, j.summary));
+            }
+            JobState::Failed(e) => return Err(Fail(e.clone(), 1)),
+            JobState::Cancelled => return Err(Fail("cancelled".into(), 1)),
+            JobState::Queued | JobState::Running => {}
+        }
+        if tty && last.elapsed() >= Duration::from_millis(500) {
+            last = std::time::Instant::now();
+            let p = &j.progress;
+            eprint!(
+                "\r\x1b[K{} rows, {}",
+                p.rows,
+                dbcraft_engine::export::human_bytes(p.bytes)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

@@ -26,6 +26,52 @@ pub mod testing;
 #[cfg(test)]
 mod tunnel_tests;
 
+/// A [`RowSink`] for tests: keeps sizes, can fail or cancel after `n` rows.
+#[cfg(test)]
+pub(crate) struct TestSink {
+    pub columns: Vec<String>,
+    pub rows: u64,
+    pub sizes: Vec<usize>,
+    pub fail_after: Option<u64>,
+    pub cancel_after: Option<(u64, CancelToken)>,
+}
+
+#[cfg(test)]
+impl TestSink {
+    pub fn new() -> Self {
+        Self {
+            columns: Vec::new(),
+            rows: 0,
+            sizes: Vec::new(),
+            fail_after: None,
+            cancel_after: None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl RowSink for TestSink {
+    fn columns(&mut self, columns: &[String], _: &[String]) -> Result<()> {
+        self.columns = columns.to_vec();
+        Ok(())
+    }
+    fn row(&mut self, row: Vec<Value>) -> Result<()> {
+        self.rows += 1;
+        if self.sizes.len() < 10 {
+            self.sizes.push(row.iter().map(value_size).sum());
+        }
+        if self.fail_after.is_some_and(|n| self.rows >= n) {
+            return Err(DriverError::new(ErrorKind::Unsupported, "disk full"));
+        }
+        if let Some((n, c)) = &self.cancel_after
+            && self.rows >= *n
+        {
+            c.cancel();
+        }
+        Ok(())
+    }
+}
+
 pub use tunnel::{SshAccess, SshProblem};
 
 use std::fmt;
@@ -105,6 +151,39 @@ impl CancelToken {
     }
 }
 
+/// Largest single value a streamed result may carry (export, dump, BLOB save); bigger ones end
+/// the stream with an error instead of filling the memory (KONZEPT 9.12).
+pub const STREAM_CELL_MAX: usize = 64 * 1024 * 1024;
+
+/// Receives a streamed result ([`Connection::stream`]): the columns once, then every row with
+/// complete values (nothing cut; binary values carry all their bytes in `head`). An `Err` from
+/// the sink stops the statement on the server and is returned by `stream`.
+pub trait RowSink {
+    fn columns(&mut self, columns: &[String], types: &[String]) -> Result<()>;
+    fn row(&mut self, row: Vec<Value>) -> Result<()>;
+}
+
+/// Size of a value in a stream (text bytes or binary length).
+pub fn value_size(v: &Value) -> usize {
+    match v {
+        Value::Text(s) | Value::Dec(s) | Value::DateTime(s) => s.len(),
+        Value::Bytes { len, .. } => usize::try_from(*len).unwrap_or(usize::MAX),
+        _ => 8,
+    }
+}
+
+/// The error for a value above [`STREAM_CELL_MAX`].
+pub fn cell_too_large(column: &str, size: usize) -> DriverError {
+    DriverError::new(
+        ErrorKind::Unsupported,
+        format!(
+            "Column '{column}' has a value of {} MB; values above {} MB are not read (memory limit)",
+            size / (1024 * 1024),
+            STREAM_CELL_MAX / (1024 * 1024)
+        ),
+    )
+}
+
 /// An open connection. Every call blocks until the server has answered.
 pub trait Connection: Send {
     fn info(&self) -> &ServerInfo;
@@ -136,6 +215,23 @@ pub trait Connection: Send {
         cancel: &CancelToken,
     ) -> Vec<Result<Outcome>> {
         vec![self.execute(db, sql, params, limits, cancel)]
+    }
+
+    /// Run one query and hand its first result to `sink` row by row, with complete values and
+    /// no row limit (export, dump). No time limit; `cancel` stops it. Returns the row count.
+    /// A statement without a result set never calls `sink.columns`.
+    fn stream(
+        &mut self,
+        _db: &str,
+        _sql: &str,
+        _params: &[Value],
+        _cancel: &CancelToken,
+        _sink: &mut dyn RowSink,
+    ) -> Result<u64> {
+        Err(DriverError::new(
+            ErrorKind::Unsupported,
+            "This connection cannot stream results",
+        ))
     }
 
     /// Is the connection still alive? A short round trip; `Err` = gone (connect again).
@@ -220,6 +316,16 @@ impl Connection for Tunneled {
         cancel: &CancelToken,
     ) -> Vec<Result<Outcome>> {
         self.inner.execute_all(db, sql, params, limits, cancel)
+    }
+    fn stream(
+        &mut self,
+        db: &str,
+        sql: &str,
+        params: &[Value],
+        cancel: &CancelToken,
+        sink: &mut dyn RowSink,
+    ) -> Result<u64> {
+        self.inner.stream(db, sql, params, cancel, sink)
     }
     fn ping(&mut self) -> Result<()> {
         if !self._tunnel.is_alive() {

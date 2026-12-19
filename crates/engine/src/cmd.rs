@@ -1265,6 +1265,134 @@ fn log_list(s: &mut Session, p: &Json) -> Result<Json> {
     Ok(Json::Array(items))
 }
 
+// ---- jobs: export, import, dump, SQL file -----------------------------------------------------
+
+fn job_list(s: &mut Session, _: &Json) -> Result<Json> {
+    to_json(&s.jobs.list)
+}
+
+fn job_id(p: &Json) -> Result<crate::jobs::JobId> {
+    p.get("job").and_then(Json::as_u64).ok_or_else(|| missing("job"))
+}
+
+fn job_get(s: &mut Session, p: &Json) -> Result<Json> {
+    let id = job_id(p)?;
+    match s.jobs.get(id) {
+        Some(j) => to_json(j),
+        None => err(tr("Unknown job")),
+    }
+}
+
+fn job_cancel(s: &mut Session, p: &Json) -> Result<Json> {
+    let id = job_id(p)?;
+    Ok(json!({ "cancelled": s.jobs.cancel(id) }))
+}
+
+fn job_remove(s: &mut Session, p: &Json) -> Result<Json> {
+    let id = job_id(p)?;
+    Ok(json!({ "removed": s.jobs.remove(id) }))
+}
+
+fn job_clear(s: &mut Session, _: &Json) -> Result<Json> {
+    s.jobs.clear_finished();
+    Ok(json!({}))
+}
+
+fn delimiter(p: &Json) -> Result<char> {
+    match p.get("delimiter").and_then(Json::as_str).unwrap_or(",") {
+        "," => Ok(','),
+        ";" => Ok(';'),
+        "\t" | "tab" => Ok('\t'),
+        "|" => Ok('|'),
+        other => err(trf("Unknown delimiter: {value}", &[("value", other)])),
+    }
+}
+
+fn export_run(s: &mut Session, p: &Json) -> Result<Json> {
+    use crate::export::{ExportSpec, FileFormat, Source};
+    let conn = req_conn(s, p)?;
+    let d = dialect(s, conn);
+    let file = std::path::PathBuf::from(req_str(p, "path")?);
+    let overwrite = opt_bool(p, "overwrite", false);
+    if file.exists() && !overwrite && !file.is_dir() {
+        // The caller asks the user, then sends overwrite: true.
+        return Ok(json!({ "exists": true, "path": file.display().to_string() }));
+    }
+    crate::export::check_path(&file, overwrite).map_err(EngineError)?;
+    let format = match req_str(p, "format")? {
+        "csv" => FileFormat::Csv {
+            delimiter: delimiter(p)?,
+            header: opt_bool(p, "header", true),
+            bom: opt_bool(p, "bom", false),
+        },
+        "json" => FileFormat::Json,
+        "sql" => FileFormat::Sql {
+            rows_per_statement: p
+                .get("rowsPerStatement")
+                .and_then(Json::as_u64)
+                .map_or(100, |n| n.clamp(1, 1000) as usize),
+            table: opt_str(p, "insertTable").to_string(),
+        },
+        other => return err(trf("Unknown format: {value}", &[("value", other)])),
+    };
+    let (source, label, total_rows) = if let Some(sql) = p.get("sql").and_then(Json::as_str) {
+        if !dbcraft_sql::is_read_only(sql, d) {
+            return err(tr(
+                "Only read-only queries (SELECT, SHOW …) can be exported; run changes in the editor",
+            ));
+        }
+        let db = opt_str(p, "db").to_string();
+        (
+            Source::Query {
+                db,
+                sql: sql.to_string(),
+            },
+            tr("Export query result").to_string(),
+            None,
+        )
+    } else {
+        let path = path(p)?;
+        let total = s
+            .cache
+            .objects
+            .get(&(conn, path.db.clone(), path.schema.clone()))
+            .and_then(|o| o.tables.iter().find(|(n, _)| *n == path.table).map(|(_, r)| *r))
+            .filter(|n| *n > 0);
+        let label = trf("Export {table}", &[("table", &path.qualified())]);
+        let order = p
+            .get("orderBy")
+            .and_then(Json::as_str)
+            .map(|c| (c.to_string(), opt_bool(p, "desc", false)));
+        (
+            Source::Table {
+                path,
+                filter: opt_str(p, "where").to_string(),
+                order,
+            },
+            label.to_string(),
+            total,
+        )
+    };
+    let spec = ExportSpec {
+        source,
+        format,
+        path: file.clone(),
+        overwrite,
+        dialect: d,
+        total_rows,
+    };
+    let id = s.start_job(
+        conn,
+        crate::jobs::NewJob {
+            kind: "export",
+            label,
+            path: file.display().to_string(),
+            work: crate::export::work(spec),
+        },
+    )?;
+    Ok(json!({ "job": id }))
+}
+
 macro_rules! spec {
     ($id:literal, $label:literal, $params:literal, $run:path) => {
         CommandSpec {
@@ -1465,4 +1593,15 @@ pub static COMMANDS: &[CommandSpec] = &[
     ),
     spec!("saved.delete", "Delete a saved query", "{id}", saved_delete),
     spec!("log.list", "Protocol log", "{limit?}", log_list),
+    spec!(
+        "export.run",
+        "Export a table or query result to a file (job)",
+        "{conn, path, format: csv|json|sql, overwrite? (else answers {exists: true}), db, schema?, table, where?, orderBy?, desc? | db?, sql (read only); csv: delimiter? (, ; tab |), header? (default true), bom?; sql: rowsPerStatement? (100), insertTable? (query results)}",
+        export_run
+    ),
+    spec!("job.list", "Jobs (export, import, dump, SQL file)", "{}", job_list),
+    spec!("job.get", "Show a job", "{job}", job_get),
+    spec!("job.cancel", "Cancel a job", "{job}", job_cancel),
+    spec!("job.remove", "Remove a finished job from the list", "{job}", job_remove),
+    spec!("job.clear", "Remove finished jobs from the list", "{}", job_clear),
 ];

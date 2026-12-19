@@ -74,54 +74,18 @@ pub enum CopyKind {
     AllInsert,
 }
 
-/// `INSERT INTO t (cols) VALUES (…);` per row. Binary values not loaded completely become
-/// NULL with a comment (they cannot be written from the preview bytes).
+/// `INSERT INTO t (cols) VALUES (…);` per row (rules: `dbcraft_sql::export`).
 fn insert_text(path: &ObjectPath, d: Dialect, columns: &[String], rows: &[&Vec<Value>]) -> String {
-    let table = dbcraft_sql::generate::table_name(path, d);
-    let cols: Vec<String> = columns.iter().map(|c| dbcraft_sql::quote_ident(c, d)).collect();
     rows.iter()
-        .map(|row| {
-            let vals: Vec<String> = row
-                .iter()
-                .map(|v| match v {
-                    Value::Bytes { len, head } if *len != head.len() as u64 => {
-                        format!("NULL /* {len} B not loaded */")
-                    }
-                    other => dbcraft_sql::generate::literal(other),
-                })
-                .collect();
-            format!(
-                "INSERT INTO {table} ({}) VALUES ({});",
-                cols.join(", "),
-                vals.join(", ")
-            )
-        })
+        .map(|row| export::insert_statement(path, d, columns, &[row.as_slice()]))
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-fn plain(v: &Value) -> String {
-    if v.is_null() { String::new() } else { v.display() }
-}
+use dbcraft_sql::export::{self, json_value, plain};
 
 fn csv_field(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
-}
-
-/// JSON value of a cell. Exact numbers (DECIMAL) stay strings, never through f64.
-fn json_value(v: &Value) -> serde_json::Value {
-    match v {
-        Value::Null => serde_json::Value::Null,
-        Value::Int(i) => (*i).into(),
-        Value::UInt(u) => (*u).into(),
-        Value::Float(f) => serde_json::Number::from_f64(*f).map_or(serde_json::Value::Null, serde_json::Value::Number),
-        Value::Bool(b) => (*b).into(),
-        other => other.display().into(),
-    }
+    export::csv_field(s, ',')
 }
 
 /// Text for the clipboard.

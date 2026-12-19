@@ -8,7 +8,7 @@ use dbcraft_core::{AgentAccess, Mark, SshAuth, TlsMode};
 use dbcraft_sql::Dialect;
 use serde_json::{Value as Json, json};
 
-use crate::app::{AfterTx, App, ConnForm, ConnSection, Dialog, ExportFormat, Follow, Job, JobState, StructOp, Tab};
+use crate::app::{AfterTx, App, ConnForm, ConnSection, Dialog, ExportForm, ExportFormat, Follow, StructOp, Tab};
 use crate::editor::sql_view;
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
@@ -82,8 +82,8 @@ impl App {
                 self.unsaved_dialog(ui, t, &d)
             } else if let Dialog::Value(v) = &mut d {
                 self.value_dialog(ui, t, v)
-            } else if matches!(d, Dialog::Export { .. }) {
-                self.export_dialog(ui, t, &mut d)
+            } else if let Dialog::Export(f) = &mut d {
+                self.export_dialog(ui, t, f)
             } else if matches!(d, Dialog::About) {
                 about(ui, t)
             } else if matches!(d, Dialog::Password { .. }) {
@@ -1556,74 +1556,102 @@ impl App {
         out
     }
 
-    fn export_dialog(&mut self, ui: &mut Ui, t: &Tokens, d: &mut Dialog) -> Outcome {
-        let Dialog::Export {
-            obj,
-            format,
-            path,
-            header: with_header,
-        } = d
-        else {
-            return Outcome::Close;
-        };
+    fn export_dialog(&mut self, ui: &mut Ui, t: &Tokens, f: &mut ExportForm) -> Outcome {
         ui.set_width(W_MEDIUM);
-        header(
-            ui,
-            t,
-            Icon::Download,
-            t.accent,
-            &trf("Export {table}", &[("table", &obj.qualified())]),
-        );
+        let title = match &f.table {
+            Some(obj) => trf("Export {table}", &[("table", &obj.qualified())]),
+            None => tr("Export query result").to_string(),
+        };
+        header(ui, t, Icon::Download, t.accent, &title);
+        if f.table.is_none() {
+            let shown: String = f.sql.chars().take(300).collect();
+            let more = if shown.len() < f.sql.len() { " …" } else { "" };
+            ui.add(egui::Label::new(RichText::new(format!("{shown}{more}")).monospace().size(12.0)).wrap());
+            ui.add_space(6.0);
+        } else if !f.filter.trim().is_empty() {
+            ui.label(widgets::muted(t, trf("Only rows where {filter}", &[("filter", f.filter.trim())])).size(12.0));
+            ui.add_space(6.0);
+        }
         egui::Grid::new("export")
             .num_columns(2)
             .spacing(vec2(14.0, 10.0))
             .show(ui, |ui| {
                 form_row(ui, tr("Format"), |ui, _| {
-                    let mut f = *format;
+                    let mut fmt = f.format;
                     if widgets::segmented(
                         ui,
                         t,
-                        &mut f,
+                        &mut fmt,
                         &[
                             (ExportFormat::Csv, "CSV"),
                             (ExportFormat::Json, "JSON"),
                             (ExportFormat::Sql, "SQL INSERT"),
                         ],
                     ) {
-                        let ext = match f {
-                            ExportFormat::Csv => "csv",
-                            ExportFormat::Json => "json",
-                            ExportFormat::Sql => "sql",
-                        };
-                        if let Some((stem, _)) = path.rsplit_once('.') {
-                            *path = format!("{stem}.{ext}");
+                        if let Some((stem, _)) = f.path.rsplit_once('.') {
+                            f.path = format!("{stem}.{}", fmt.ext());
                         }
-                        *format = f;
+                        f.format = fmt;
+                        f.overwrite = false;
                     }
                 });
                 form_row(ui, tr("File"), |ui, l| {
-                    ui.add(TextEdit::singleline(path).desired_width(360.0)).labelled_by(l);
+                    if ui
+                        .add(TextEdit::singleline(&mut f.path).desired_width(360.0))
+                        .labelled_by(l)
+                        .changed()
+                    {
+                        f.overwrite = false;
+                        f.error = None;
+                    }
                 });
-                form_row(ui, "", |ui, _| {
-                    ui.add_enabled_ui(*format == ExportFormat::Csv, |ui| {
-                        ui.checkbox(with_header, tr("Column names in the first row"));
+                if f.format == ExportFormat::Csv {
+                    form_row(ui, tr("Separator"), |ui, _| {
+                        widgets::segmented(
+                            ui,
+                            t,
+                            &mut f.delimiter,
+                            &[(',', ","), (';', ";"), ('\t', tr("Tab")), ('|', "|")],
+                        );
                     });
-                });
+                    form_row(ui, "", |ui, _| {
+                        ui.vertical(|ui| {
+                            ui.checkbox(&mut f.header, tr("Column names in the first row"));
+                            ui.checkbox(&mut f.bom, tr("Byte order mark (for Excel)"));
+                        });
+                    });
+                }
             });
         ui.add_space(6.0);
-        ui.label(
-            widgets::muted(
-                t,
-                tr("Rows are streamed, so large tables do not fill the memory. The export runs as a job."),
+        let note = if f.table.is_none() {
+            tr(
+                "The statement runs again on a connection of its own and all rows are written. The export runs as a job.",
             )
-            .size(12.0),
-        );
+        } else {
+            tr("Rows are streamed, so large tables do not fill the memory. The export runs as a job.")
+        };
+        ui.add(egui::Label::new(widgets::muted(t, note).size(12.0)).wrap());
+        if f.overwrite {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(trf(
+                    "{path} exists already and will be replaced.",
+                    &[("path", f.path.trim())],
+                ))
+                .color(t.warning),
+            );
+        }
+        if let Some(e) = &f.error {
+            ui.add_space(6.0);
+            ui.label(RichText::new(e).color(t.danger));
+        }
         ui.add_space(14.0);
         let mut out = Outcome::Keep;
         let mut start = false;
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::primary(ui, t, tr("Export")).clicked() {
+                let label = if f.overwrite { tr("Replace") } else { tr("Export") };
+                if widgets::primary(ui, t, label).clicked() {
                     start = true;
                 }
                 if widgets::secondary(ui, t, tr("Cancel")).clicked() {
@@ -1632,27 +1660,14 @@ impl App {
             });
         });
         if start {
-            let fmt = match format {
-                ExportFormat::Csv => "CSV",
-                ExportFormat::Json => "JSON",
-                ExportFormat::Sql => "SQL",
-            };
-            self.jobs.insert(
-                0,
-                Job {
-                    label: trf(
-                        "Export {table} to {format}",
-                        &[("table", &obj.qualified()), ("format", fmt)],
-                    ),
-                    detail: trf("{path} (simulated, no file is written)", &[("path", path)]),
-                    progress: 0.0,
-                    speed: 0.25,
-                    state: JobState::Running,
-                },
-            );
-            self.bottom_open = true;
-            self.bottom_tab = crate::app::BottomTab::Jobs;
-            out = Outcome::Close;
+            match self.s.execute("export.run", &f.params()) {
+                Ok(r) if r.get("exists").and_then(Json::as_bool) == Some(true) => f.overwrite = true,
+                Ok(_) => {
+                    self.show_bottom(crate::app::BottomTab::Jobs);
+                    out = Outcome::Close;
+                }
+                Err(e) => f.error = Some(e.0),
+            }
         }
         out
     }

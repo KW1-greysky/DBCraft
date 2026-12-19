@@ -58,6 +58,71 @@ fn first(r: &ResultSet) -> Vec<Value> {
     r.rows.first().cloned().unwrap_or_default()
 }
 
+/// Streams: many rows, complete big values, a failing sink and a cancel stop the statement and
+/// leave the connection usable.
+#[test]
+fn mysql_streams_rows_with_complete_values() -> T {
+    let (cfg, pass) = need_server!();
+    let mut c = open(&cfg, &pass)?;
+    let none = CancelToken::new();
+    let mut sink = crate::TestSink::new();
+    let n = c
+        .stream(
+            "dbcraft_test",
+            "SELECT seq, REPEAT('x', 100) AS t FROM seq_1_to_50000",
+            &[],
+            &none,
+            &mut sink,
+        )
+        .map_err(|e| e.message)?;
+    assert_eq!((n, sink.rows), (50_000, 50_000));
+    assert_eq!(sink.columns, vec!["seq".to_string(), "t".to_string()]);
+
+    let mut sink = crate::TestSink::new();
+    c.stream(
+        "dbcraft_test",
+        "SELECT CAST(REPEAT('a', 300000) AS BINARY) AS b",
+        &[],
+        &none,
+        &mut sink,
+    )
+    .map_err(|e| e.message)?;
+    assert_eq!(
+        sink.sizes,
+        vec![300_000],
+        "binary value complete, not cut to the preview"
+    );
+
+    let mut sink = crate::TestSink::new();
+    sink.fail_after = Some(10);
+    let r = c.stream(
+        "dbcraft_test",
+        "SELECT seq FROM seq_1_to_5000000",
+        &[],
+        &none,
+        &mut sink,
+    );
+    assert!(r.is_err_and(|e| e.message == "disk full"));
+    assert!(sink.rows < 1_000_000, "stopped early: {}", sink.rows);
+    assert_eq!(first(&rows(&mut c, "SELECT 7", &[])?), vec![Value::Int(7)]);
+
+    let cancel = CancelToken::new();
+    let mut sink = crate::TestSink::new();
+    sink.cancel_after = Some((100, cancel.clone()));
+    let started = Instant::now();
+    let r = c.stream(
+        "dbcraft_test",
+        "SELECT seq FROM seq_1_to_50000000",
+        &[],
+        &cancel,
+        &mut sink,
+    );
+    assert!(r.is_err_and(|e| e.kind == ErrorKind::Cancelled));
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert_eq!(first(&rows(&mut c, "SELECT 8", &[])?), vec![Value::Int(8)]);
+    Ok(())
+}
+
 #[test]
 fn mysql_connects_with_each_tls_mode_and_says_what_it_checked() -> T {
     let (mut cfg, pass) = need_server!();

@@ -12,8 +12,8 @@ use dbcraft_i18n::{tr, trf};
 use serde_json::{Value as Json, json};
 
 use crate::app::{
-    App, BottomTab, ConnForm, ConnSection, DesignSection, Dialog, Follow, Job, JobState, MsgKind, ObjRef, Palette,
-    QResult, StructOp, Tab,
+    App, BottomTab, ConnForm, ConnSection, DesignSection, Dialog, Follow, MsgKind, ObjRef, Palette, QResult, StructOp,
+    Tab,
 };
 
 impl App {
@@ -384,6 +384,17 @@ impl App {
                 }
                 Event::NeedPassword(_) | Event::VaultLocked(_) => {}
                 Event::RequestDone(req) => self.request_done(req),
+                Event::JobDone(id) => {
+                    use dbcraft_engine::jobs::JobState;
+                    if let Some(j) = self.s.jobs.get(id) {
+                        let text = match &j.state {
+                            JobState::Done => format!("{}: {}", j.label, j.summary),
+                            JobState::Failed(e) => format!("{}: {e}", j.label),
+                            _ => trf("{job}: cancelled", &[("job", &j.label)]),
+                        };
+                        self.notify(text);
+                    }
+                }
             }
         }
     }
@@ -1131,32 +1142,54 @@ impl App {
         }
     }
 
+    /// Job list entries for the screenshot scene (display only; nothing runs).
     fn seed_jobs(&mut self) {
-        self.jobs = vec![
-            Job {
-                label: trf("Export {table} to CSV", &[("table", "shop.orders")]),
-                detail: tr("~/Exports/orders.csv (simulated until M7)").into(),
-                progress: 0.62,
-                speed: 0.0,
-                state: JobState::Running,
-            },
-            Job {
-                label: trf("SQL dump of {db}", &[("db", "shop")]),
-                detail: tr("~/Backups/shop-2026-12-15.sql (simulated until M7)").into(),
-                progress: 1.0,
-                speed: 0.0,
-                state: JobState::Done,
-            },
-            Job {
-                label: trf(
-                    "Import {file} into {table}",
-                    &[("file", "kunden.csv"), ("table", "customers")],
-                ),
-                detail: tr("Row 214: duplicate entry for uq_customers_email. Rolled back.").into(),
-                progress: 0.31,
-                speed: 0.0,
-                state: JobState::Failed,
-            },
-        ];
+        use dbcraft_engine::jobs::{JobInfo, JobState, Progress};
+        let job = |id: u64, kind: &'static str, label: String, path: &str, state: JobState| JobInfo {
+            id,
+            conn: 2,
+            kind,
+            label,
+            path: path.into(),
+            state,
+            progress: Progress::default(),
+            summary: String::new(),
+            error_log: String::new(),
+            started: None,
+            ended: None,
+            ms: 0,
+        };
+        let mut dump = job(
+            901,
+            "dump",
+            trf("SQL dump of {db}", &[("db", "shop")]),
+            "~/Downloads/shop-2026-12-19.sql",
+            JobState::Done,
+        );
+        dump.summary = trf("{rows} rows, {size}", &[("rows", "48210"), ("size", "12.4 MB")]);
+        let failed = job(
+            902,
+            "import",
+            trf(
+                "Import {file} into {table}",
+                &[("file", "kunden.csv"), ("table", "customers")],
+            ),
+            "~/Downloads/kunden.csv",
+            JobState::Failed(tr("Row 214: duplicate entry for uq_customers_email. Rolled back.").into()),
+        );
+        let mut running = job(
+            903,
+            "export",
+            trf("Export {table}", &[("table", "shop.orders")]),
+            "~/Downloads/orders.csv",
+            JobState::Running,
+        );
+        running.progress = Progress {
+            rows: 62_000,
+            bytes: 5_400_000,
+            total_rows: Some(100_000),
+            ..Progress::default()
+        };
+        self.s.jobs.list = vec![dump, failed, running];
     }
 }

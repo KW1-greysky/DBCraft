@@ -347,21 +347,6 @@ impl DesignTab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JobState {
-    Running,
-    Done,
-    Failed,
-}
-
-pub struct Job {
-    pub label: String,
-    pub detail: String,
-    pub progress: f32,
-    pub speed: f32,
-    pub state: JobState,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnSection {
     General,
     Tls,
@@ -550,6 +535,81 @@ pub enum ExportFormat {
     Sql,
 }
 
+impl ExportFormat {
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Json => "json",
+            Self::Sql => "sql",
+        }
+    }
+}
+
+/// The export dialog: a table (with the data tab's filter and order) or a query result.
+pub struct ExportForm {
+    pub conn: ConnId,
+    pub db: String,
+    pub table: Option<ObjRef>,
+    pub filter: String,
+    pub order: Option<(String, bool)>,
+    /// Query export: the statement, run again on the job's own connection.
+    pub sql: String,
+    pub format: ExportFormat,
+    pub path: String,
+    pub header: bool,
+    pub delimiter: char,
+    pub bom: bool,
+    /// The file exists: the next "Export" overwrites it (after the user saw the warning).
+    pub overwrite: bool,
+    pub error: Option<String>,
+}
+
+impl ExportForm {
+    fn new(conn: ConnId, db: &str, name: &str) -> Self {
+        let file = dbcraft_engine::export::default_dir().join(format!("{name}.csv"));
+        Self {
+            conn,
+            db: db.to_string(),
+            table: None,
+            filter: String::new(),
+            order: None,
+            sql: String::new(),
+            format: ExportFormat::Csv,
+            path: file.display().to_string(),
+            header: true,
+            delimiter: ',',
+            bom: false,
+            overwrite: false,
+            error: None,
+        }
+    }
+
+    /// Engine parameters for `export.run`.
+    pub fn params(&self) -> Json {
+        let mut p = match &self.table {
+            Some(t) => {
+                let mut p = t.params();
+                p["where"] = json!(self.filter);
+                if let Some((col, desc)) = &self.order {
+                    p["orderBy"] = json!(col);
+                    p["desc"] = json!(desc);
+                }
+                p
+            }
+            None => json!({"conn": self.conn, "db": self.db, "sql": self.sql}),
+        };
+        p["path"] = json!(self.path.trim());
+        p["format"] = json!(self.format.ext());
+        p["overwrite"] = json!(self.overwrite);
+        if self.format == ExportFormat::Csv {
+            p["delimiter"] = json!(self.delimiter.to_string());
+            p["header"] = json!(self.header);
+            p["bom"] = json!(self.bom);
+        }
+        p
+    }
+}
+
 /// What to do after an open transaction was committed or rolled back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AfterTx {
@@ -588,12 +648,7 @@ pub enum Dialog {
         /// "I have checked the statements" (other changes on production connections).
         checked: bool,
     },
-    Export {
-        obj: ObjRef,
-        format: ExportFormat,
-        path: String,
-        header: bool,
-    },
+    Export(Box<ExportForm>),
     About,
     /// The engine needs a password for this connection (`ssh`: for its SSH tunnel).
     Password {
@@ -776,7 +831,6 @@ pub struct App {
     pub sidebar_open: bool,
     pub bottom_open: bool,
     pub bottom_tab: BottomTab,
-    pub jobs: Vec<Job>,
     pub dialog: Option<Dialog>,
     /// Connection dialog put aside while a host key is confirmed (its test hit a new key).
     pub parked_form: Option<Box<ConnForm>>,
@@ -812,6 +866,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     u("query.explain", "Explain", Some("Ctrl+E")),
     u("query.complete", "Complete name", Some("Ctrl+Space")),
     u("query.save", "Save query…", Some("Ctrl+S")),
+    u("query.export", "Export result…", None),
     u("history.clear", "Clear query history", None),
     u("tx.commit", "Commit", None),
     u("tx.rollback", "Rollback", None),
@@ -892,6 +947,7 @@ pub const MENUS: &[(&str, &[&str])] = &[
             "query.runAll",
             "query.stop",
             "query.explain",
+            "query.export",
             "-",
             "tx.commit",
             "tx.rollback",
@@ -953,7 +1009,6 @@ impl App {
             sidebar_open: true,
             bottom_open: false,
             bottom_tab: BottomTab::Jobs,
-            jobs: Vec::new(),
             dialog: None,
             parked_form: None,
             palette: None,
@@ -1090,7 +1145,7 @@ impl App {
             "query.new" => !self.s.conns.is_empty(),
             "query.run" | "query.runAll" | "query.explain" | "query.complete" => query && !running,
             "query.stop" => running,
-            "query.save" => query,
+            "query.save" | "query.export" => query,
             "history.clear" => !self.s.history.is_empty(),
             "tx.commit" | "tx.rollback" => tx && !running,
             "data.refresh" | "data.filter" | "data.prevPage" | "data.nextPage" => data,
@@ -1325,17 +1380,8 @@ impl App {
                     self.open_query(obj.conn, obj.db.clone(), text);
                 }
             }
-            "table.export" => {
-                if let Some(obj) = self.current_table() {
-                    let path = format!("~/Exports/{}.csv", obj.table);
-                    self.dialog = Some(Dialog::Export {
-                        obj,
-                        format: ExportFormat::Csv,
-                        path,
-                        header: true,
-                    });
-                }
-            }
+            "table.export" => self.export_table(),
+            "query.export" => self.export_query(),
             "table.import" | "table.dump" => self.notify(tr("Not built in yet (planned for M7)")),
             "table.drop" | "table.truncate" | "table.rename" => {
                 if let Some(obj) = self.current_table() {
@@ -2066,20 +2112,55 @@ impl App {
         out
     }
 
-    /// Advance UI-only simulations (export jobs until M7). Returns whether anything runs.
-    pub fn tick_jobs(&mut self, dt: f64) -> bool {
+    /// Advance the UI clock (notices).
+    pub fn advance(&mut self, dt: f64) {
         self.now += dt;
-        let mut busy = false;
-        for job in &mut self.jobs {
-            if job.state == JobState::Running {
-                busy = true;
-                job.progress = (job.progress + job.speed * dt as f32).min(1.0);
-                if job.progress >= 1.0 {
-                    job.state = JobState::Done;
-                }
-            }
+    }
+
+    /// Export dialog for the selected table; from its data tab with that tab's filter and order.
+    fn export_table(&mut self) {
+        let Some(obj) = self.current_table() else { return };
+        let mut f = ExportForm::new(obj.conn, &obj.db, &obj.table);
+        if let Some(Tab::Data(d)) = self.active_tab()
+            && d.obj == obj
+        {
+            f.filter = d.applied_filter.clone();
+            f.order = d.sort.and_then(|(c, asc)| {
+                self.s
+                    .table(obj.conn, &obj.path())
+                    .and_then(|t| t.columns.get(c))
+                    .map(|col| (col.name.clone(), !asc))
+            });
         }
-        busy
+        f.table = Some(obj);
+        self.dialog = Some(Dialog::Export(Box::new(f)));
+    }
+
+    /// Export dialog for the selection or the statement at the cursor of the query tab.
+    fn export_query(&mut self) {
+        let Some(Tab::Query(q)) = self.tabs.get(self.active) else {
+            return;
+        };
+        let d = self.dialect(q.conn);
+        let selected = q
+            .selection
+            .filter(|(a, b)| b > a)
+            .and_then(|(a, b)| q.text.get(a..b))
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_string);
+        let sql = selected.or_else(|| {
+            dbcraft_sql::statement_at(&q.text, d, q.cursor).and_then(|s| q.text.get(s.range).map(str::to_string))
+        });
+        let Some(sql) = sql
+            .map(|s| s.trim().trim_end_matches(';').trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            self.notify(tr("No statement at the cursor"));
+            return;
+        };
+        let mut f = ExportForm::new(q.conn, &q.db, "result");
+        f.sql = sql;
+        self.dialog = Some(Dialog::Export(Box::new(f)));
     }
 }
 

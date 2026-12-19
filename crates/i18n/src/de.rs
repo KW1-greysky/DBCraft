@@ -860,8 +860,20 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Rename table {table}", "Tabelle {table} umbenennen"),
     ("Rename table…", "Tabelle umbenennen …"),
     (
-        "SQL Server keeps table comments elsewhere; they come with M5.",
-        "SQL Server speichert Tabellenkommentare anders; das kommt mit M5.",
+        "SQL Server cannot move columns; new columns can only be added at the end",
+        "SQL Server kann Spalten nicht verschieben; neue Spalten kommen immer ans Ende",
+    ),
+    (
+        "SQL Server cannot switch identity on or off for the existing column {name}",
+        "SQL Server kann Identity bei der bestehenden Spalte {name} nicht ein- oder ausschalten",
+    ),
+    (
+        "SQL Server cannot turn column {name} into a computed column or back",
+        "SQL Server kann die Spalte {name} nicht in eine berechnete Spalte umwandeln oder zurück",
+    ),
+    (
+        "SQL Server keeps comments as the extended property MS_Description.",
+        "SQL Server speichert Kommentare als erweiterte Eigenschaft MS_Description.",
     ),
     ("SQL condition, e.g. total >= 0", "SQL-Bedingung, z. B. total >= 0"),
     (

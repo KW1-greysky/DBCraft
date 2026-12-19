@@ -39,6 +39,54 @@ pub enum Problem {
     },
     ForeignKeyIncomplete(String),
     CheckWithoutExpr(String),
+    /// SQL Server: identity cannot be switched on or off for an existing column.
+    IdentityChange(String),
+    /// SQL Server: existing columns cannot be moved, new ones only go to the end.
+    ColumnOrder,
+    /// SQL Server: a normal column cannot become computed or the other way round.
+    ComputedChange(String),
+}
+
+/// What the server cannot do when changing `old` into `new` (on top of [`problems`]).
+pub fn alter_problems(old: &TableInfo, new: &TableDesign, d: Dialect) -> Vec<Problem> {
+    let mut out = Vec::new();
+    if d != Dialect::MsSql {
+        return out;
+    }
+    for c in &new.columns {
+        let Some(o) = c.was.as_deref().and_then(|w| old.columns.iter().find(|o| o.name == w)) else {
+            continue;
+        };
+        if o.auto != c.column.auto {
+            out.push(Problem::IdentityChange(c.column.name.clone()));
+        }
+        if o.generated.trim().is_empty() != c.column.generated.trim().is_empty() {
+            out.push(Problem::ComputedChange(c.column.name.clone()));
+        }
+    }
+    // Kept columns in their old order, new ones after the last kept one.
+    let kept_old: Vec<&str> = old
+        .columns
+        .iter()
+        .map(|o| o.name.as_str())
+        .filter(|n| new.columns.iter().any(|c| c.was.as_deref() == Some(*n)))
+        .collect();
+    let kept_new: Vec<&str> = new
+        .columns
+        .iter()
+        .filter_map(|c| c.was.as_deref())
+        .filter(|w| old.columns.iter().any(|o| o.name == *w))
+        .collect();
+    let last_kept = new.columns.iter().rposition(|c| c.was.is_some());
+    let new_before_kept = new
+        .columns
+        .iter()
+        .enumerate()
+        .any(|(i, c)| c.was.is_none() && last_kept.is_some_and(|l| i < l));
+    if kept_old != kept_new || new_before_kept {
+        out.push(Problem::ColumnOrder);
+    }
+    out
 }
 
 /// What is wrong with a design; empty = fine to generate.
@@ -185,11 +233,46 @@ pub fn column_def(c: &ColumnInfo, d: Dialect) -> String {
             s.push_str(if c.nullable { " NULL" } else { " NOT NULL" });
             let default = c.default.trim();
             if !default.is_empty() && !(c.nullable && default.eq_ignore_ascii_case("NULL")) {
+                // Without a name the server picks one (DF__table__col__…); describe reads it back.
+                if !c.default_name.trim().is_empty() {
+                    s.push_str(&format!(" CONSTRAINT {}", q(c.default_name.trim())));
+                }
                 s.push_str(&format!(" DEFAULT {default}"));
             }
         }
     }
     s
+}
+
+/// SQL Server: set, change or remove the description (`MS_Description`) of a table or column.
+fn tsql_comment(path: &ObjectPath, column: Option<&str>, old: &str, new: &str) -> Option<String> {
+    let (old, new) = (old.trim(), new.trim());
+    if old == new {
+        return None;
+    }
+    let lit = |s: &str| string_literal(s, Dialect::MsSql);
+    let schema = if path.schema.is_empty() { "dbo" } else { &path.schema };
+    let mut target = format!(
+        "@level0type = N'SCHEMA', @level0name = {}, @level1type = N'TABLE', @level1name = {}",
+        lit(schema),
+        lit(&path.table)
+    );
+    if let Some(c) = column {
+        target.push_str(&format!(", @level2type = N'COLUMN', @level2name = {}", lit(c)));
+    }
+    Some(if new.is_empty() {
+        format!("EXEC sys.sp_dropextendedproperty @name = N'MS_Description', {target}")
+    } else {
+        let proc = if old.is_empty() {
+            "sp_addextendedproperty"
+        } else {
+            "sp_updateextendedproperty"
+        };
+        format!(
+            "EXEC sys.{proc} @name = N'MS_Description', @value = {}, {target}",
+            lit(new)
+        )
+    })
 }
 
 fn cols(list: &[String], d: Dialect) -> String {
@@ -213,12 +296,23 @@ fn fk_action(s: &str, d: Dialect) -> Option<&'static str> {
     })
 }
 
-fn fk_def(fk: &ForeignKeyInfo, d: Dialect) -> String {
+/// `own_schema`: the schema of the table that holds the key (T-SQL: the referenced table is
+/// named with its schema, by default the same one).
+fn fk_def(fk: &ForeignKeyInfo, d: Dialect, own_schema: &str) -> String {
+    let target = match d {
+        Dialect::MySql => quote_ident(&fk.ref_table, d),
+        Dialect::MsSql => {
+            let schema = [fk.ref_schema.trim(), own_schema.trim()]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or("dbo");
+            format!("{}.{}", quote_ident(schema, d), quote_ident(&fk.ref_table, d))
+        }
+    };
     let mut s = format!(
-        "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+        "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {target} ({})",
         quote_ident(&fk.name, d),
         cols(&fk.columns, d),
-        quote_ident(&fk.ref_table, d),
         cols(&fk.ref_columns, d)
     );
     if let Some(a) = fk_action(&fk.on_delete, d) {
@@ -249,13 +343,46 @@ fn mysql_index(ix: &IndexInfo) -> String {
     )
 }
 
+const UNIQUE_CONSTRAINT: &str = "UNIQUE CONSTRAINT";
+
+fn is_unique_constraint(ix: &IndexInfo) -> bool {
+    ix.kind.eq_ignore_ascii_case(UNIQUE_CONSTRAINT)
+}
+
+/// T-SQL: a unique key is a constraint (ALTER TABLE), every other index stands alone; its kind
+/// (`CLUSTERED`, `XML`, …) goes before INDEX. Only plain words pass.
 fn mssql_index(ix: &IndexInfo, table: &str) -> String {
+    let q = |s: &str| quote_ident(s, Dialect::MsSql);
+    if is_unique_constraint(ix) {
+        return format!(
+            "ALTER TABLE {table} ADD CONSTRAINT {} UNIQUE ({})",
+            q(&ix.name),
+            cols(&ix.columns, Dialect::MsSql)
+        );
+    }
+    let kind = ix.kind.trim();
+    let kind = if !kind.is_empty() && kind.chars().all(|c| c.is_ascii_alphabetic() || c == ' ') {
+        format!("{} ", kind.to_uppercase())
+    } else {
+        String::new()
+    };
     format!(
-        "CREATE {}INDEX {} ON {table} ({})",
+        "CREATE {}{kind}INDEX {} ON {table} ({})",
         if ix.unique { "UNIQUE " } else { "" },
-        quote_ident(&ix.name, Dialect::MsSql),
+        q(&ix.name),
         cols(&ix.columns, Dialect::MsSql)
     )
+}
+
+fn mssql_drop_index(ix: &IndexInfo, table: &str) -> String {
+    if is_unique_constraint(ix) {
+        format!(
+            "ALTER TABLE {table} DROP CONSTRAINT {}",
+            quote_ident(&ix.name, Dialect::MsSql)
+        )
+    } else {
+        format!("DROP INDEX {} ON {table}", quote_ident(&ix.name, Dialect::MsSql))
+    }
 }
 
 /// Primary key columns: the primary index (its order), else the columns marked `pk`.
@@ -294,7 +421,7 @@ pub fn create_statements(t: &TableInfo, d: Dialect) -> Vec<String> {
         }
     }
     for fk in &t.foreign_keys {
-        lines.push(format!("  {}", fk_def(fk, d)));
+        lines.push(format!("  {}", fk_def(fk, d, &t.path.schema)));
     }
     for ck in &t.checks {
         lines.push(format!("  {}", check_def(ck, d)));
@@ -313,6 +440,10 @@ pub fn create_statements(t: &TableInfo, d: Dialect) -> Vec<String> {
             out.push(create);
             for ix in t.indexes.iter().filter(|i| !i.primary) {
                 out.push(mssql_index(ix, &name));
+            }
+            out.extend(tsql_comment(&t.path, None, "", &t.comment));
+            for c in &t.columns {
+                out.extend(tsql_comment(&t.path, Some(c.name.trim()), "", &c.comment));
             }
         }
     }
@@ -424,6 +555,7 @@ pub fn alter(old: &TableInfo, new: &TableDesign, d: Dialect) -> Vec<String> {
     let fk_same = |o: &ForeignKeyInfo, n: &ForeignKeyInfo| {
         mapped(&o.columns) == n.columns
             && o.ref_table == n.ref_table
+            && o.ref_schema == n.ref_schema
             && o.ref_columns == n.ref_columns
             && fk_action(&o.on_delete, d) == fk_action(&n.on_delete, d)
             && fk_action(&o.on_update, d) == fk_action(&n.on_update, d)
@@ -534,7 +666,10 @@ pub fn alter(old: &TableInfo, new: &TableDesign, d: Dialect) -> Vec<String> {
                 out.push(format!("ALTER TABLE {table}\n  {}", clauses.join(",\n  ")));
             }
             if !fk_add.is_empty() {
-                let clauses: Vec<String> = fk_add.iter().map(|f| format!("ADD {}", fk_def(f, d))).collect();
+                let clauses: Vec<String> = fk_add
+                    .iter()
+                    .map(|f| format!("ADD {}", fk_def(f, d, &old.path.schema)))
+                    .collect();
                 out.push(format!("ALTER TABLE {table}\n  {}", clauses.join(",\n  ")));
             }
             if renamed_table {
@@ -549,12 +684,21 @@ pub fn alter(old: &TableInfo, new: &TableDesign, d: Dialect) -> Vec<String> {
                 out.push(format!("ALTER TABLE {table} DROP CONSTRAINT {}", q(&c.name)));
             }
             for i in &ix_drop {
-                out.push(format!("DROP INDEX {} ON {table}", q(&i.name)));
+                out.push(mssql_drop_index(i, &table));
             }
             if pk_changed && !old_pk.is_empty() {
                 out.push(format!("ALTER TABLE {table} DROP CONSTRAINT {}", q(&pk_name(old))));
             }
-            for c in &dropped {
+            // A column's default is a constraint of its own: it must go before the column.
+            let drop_default = |o: &ColumnInfo| {
+                (!o.default_name.trim().is_empty())
+                    .then(|| format!("ALTER TABLE {table} DROP CONSTRAINT {}", q(o.default_name.trim())))
+            };
+            // Computed columns first: they may use the other columns being dropped.
+            let mut dropped_order = dropped.clone();
+            dropped_order.sort_by_key(|c| c.generated.trim().is_empty());
+            for c in &dropped_order {
+                out.extend(drop_default(c));
                 out.push(format!("ALTER TABLE {table} DROP COLUMN {}", q(&c.name)));
             }
             for c in &new.columns {
@@ -574,9 +718,25 @@ pub fn alter(old: &TableInfo, new: &TableDesign, d: Dialect) -> Vec<String> {
                             ));
                         }
                         let (a, b) = (o, &c.column);
-                        if (a.ty.trim(), a.nullable, a.collation.as_str())
-                            != (b.ty.trim(), b.nullable, b.collation.as_str())
+                        // A computed column is changed by dropping and adding it again (it
+                        // holds no data of its own).
+                        if !a.generated.trim().is_empty()
+                            && !b.generated.trim().is_empty()
+                            && (a.generated.trim(), a.stored) != (b.generated.trim(), b.stored)
                         {
+                            out.push(format!("ALTER TABLE {table} DROP COLUMN {}", q(name)));
+                            out.push(format!("ALTER TABLE {table} ADD {}", column_def(b, d)));
+                            out.extend(tsql_comment(&old.path, Some(name), "", &b.comment));
+                            continue;
+                        }
+                        let type_changed = (a.ty.trim(), a.nullable, a.collation.as_str())
+                            != (b.ty.trim(), b.nullable, b.collation.as_str());
+                        let default_changed = a.default.trim() != b.default.trim();
+                        let had_default = !a.default.trim().is_empty();
+                        if had_default && (default_changed || type_changed) {
+                            out.extend(drop_default(a));
+                        }
+                        if type_changed {
                             let mut s = format!("ALTER TABLE {table} ALTER COLUMN {} {}", q(name), b.ty.trim());
                             if let Some(coll) = plain_name(&b.collation) {
                                 s.push_str(&format!(" COLLATE {coll}"));
@@ -584,10 +744,32 @@ pub fn alter(old: &TableInfo, new: &TableDesign, d: Dialect) -> Vec<String> {
                             s.push_str(if b.nullable { " NULL" } else { " NOT NULL" });
                             out.push(s);
                         }
+                        let default = b.default.trim();
+                        if !default.is_empty() && (default_changed || type_changed) {
+                            let named = [b.default_name.trim(), a.default_name.trim()]
+                                .into_iter()
+                                .find(|n| !n.is_empty())
+                                .map(|n| format!("CONSTRAINT {} ", q(n)))
+                                .unwrap_or_default();
+                            out.push(format!(
+                                "ALTER TABLE {table} ADD {named}DEFAULT {default} FOR {}",
+                                q(name)
+                            ));
+                        }
+                        out.extend(tsql_comment(&old.path, Some(name), &a.comment, &b.comment));
                     }
-                    None => out.push(format!("ALTER TABLE {table} ADD {}", column_def(&c.column, d))),
+                    None => {
+                        out.push(format!("ALTER TABLE {table} ADD {}", column_def(&c.column, d)));
+                        out.extend(tsql_comment(
+                            &old.path,
+                            Some(c.column.name.trim()),
+                            "",
+                            &c.column.comment,
+                        ));
+                    }
                 }
             }
+            out.extend(tsql_comment(&old.path, None, &old.comment, &new.comment));
             if pk_changed && !new_pk.is_empty() {
                 out.push(format!(
                     "ALTER TABLE {table} ADD CONSTRAINT {} PRIMARY KEY ({})",
@@ -599,7 +781,7 @@ pub fn alter(old: &TableInfo, new: &TableDesign, d: Dialect) -> Vec<String> {
                 out.push(mssql_index(i, &table));
             }
             for f in &fk_add {
-                out.push(format!("ALTER TABLE {table} ADD {}", fk_def(f, d)));
+                out.push(format!("ALTER TABLE {table} ADD {}", fk_def(f, d, &old.path.schema)));
             }
             for c in &ck_add {
                 out.push(format!("ALTER TABLE {table} ADD {}", check_def(c, d)));

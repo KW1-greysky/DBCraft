@@ -886,7 +886,7 @@ impl Connection for MsSqlConn {
         let mut indexes: Vec<IndexInfo> = Vec::new();
         for r in self.rows(
             &format!(
-                "SELECT i.name, i.is_unique, i.is_primary_key, c.name, i.type_desc \
+                "SELECT i.name, i.is_unique, i.is_primary_key, c.name, i.type_desc, i.is_unique_constraint \
                  FROM {sys}indexes i \
                  JOIN {sys}index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
                  JOIN {sys}columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
@@ -905,10 +905,16 @@ impl Connection for MsSqlConn {
                     primary: bool_at(&r, 2),
                     name,
                     columns: vec![col],
-                    kind: if kind.contains("CLUSTERED") && !kind.contains("COLUMNSTORE") {
+                    // A unique key is dropped as a constraint; a non-primary clustered index
+                    // keeps its kind when created again.
+                    kind: if bool_at(&r, 2) {
+                        String::new()
+                    } else if bool_at(&r, 5) {
+                        "UNIQUE CONSTRAINT".into()
+                    } else if kind == "NONCLUSTERED" {
                         String::new()
                     } else {
-                        kind
+                        kind.replace('_', " ")
                     },
                 }),
             }
@@ -923,7 +929,7 @@ impl Connection for MsSqlConn {
             &format!(
                 "SELECT c.name, t.name, c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity, \
                         dc.definition, cc.definition, cc.is_persisted, c.collation_name, \
-                        CAST(ep.value AS nvarchar(4000)), t.is_user_defined \
+                        CAST(ep.value AS nvarchar(4000)), t.is_user_defined, dc.name \
                  FROM {sys}columns c \
                  JOIN {sys}types t ON t.user_type_id = c.user_type_id \
                  LEFT JOIN {sys}default_constraints dc ON dc.parent_object_id = c.object_id \
@@ -963,17 +969,19 @@ impl Connection for MsSqlConn {
                 stored: !generated.is_empty() && bool_at(&r, 9),
                 generated,
                 collation: text(&r, 10),
+                default_name: text(&r, 13),
             });
         }
         let mut foreign_keys: Vec<ForeignKeyInfo> = Vec::new();
         for r in self.rows(
             &format!(
                 "SELECT fk.name, pc.name, rt.name, rc.name, fk.delete_referential_action_desc, \
-                        fk.update_referential_action_desc \
+                        fk.update_referential_action_desc, rs.name \
                  FROM {sys}foreign_keys fk \
                  JOIN {sys}foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id \
                  JOIN {sys}columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id \
                  JOIN {sys}objects rt ON rt.object_id = fkc.referenced_object_id \
+                 JOIN {sys}schemas rs ON rs.schema_id = rt.schema_id \
                  JOIN {sys}columns rc ON rc.object_id = fkc.referenced_object_id \
                    AND rc.column_id = fkc.referenced_column_id \
                  WHERE fk.parent_object_id = @P1 ORDER BY fk.name, fkc.constraint_column_id"
@@ -993,6 +1001,10 @@ impl Connection for MsSqlConn {
                     ref_columns: vec![text(&r, 3)],
                     on_delete: text(&r, 4).replace('_', " "),
                     on_update: text(&r, 5).replace('_', " "),
+                    // Empty = the table's own schema (what the designer's table list offers).
+                    ref_schema: Some(text(&r, 6))
+                        .filter(|s| s != schema_or_dbo(&path.schema))
+                        .unwrap_or_default(),
                 }),
             }
         }

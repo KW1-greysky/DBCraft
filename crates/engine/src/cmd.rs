@@ -730,6 +730,15 @@ pub fn problem_text(p: &Problem) -> String {
             &[("name", n)],
         ),
         Problem::CheckWithoutExpr(n) => trf("Check {name} needs an expression", &[("name", n)]),
+        Problem::IdentityChange(c) => trf(
+            "SQL Server cannot switch identity on or off for the existing column {name}",
+            &[("name", c)],
+        ),
+        Problem::ColumnOrder => tr("SQL Server cannot move columns; new columns can only be added at the end").into(),
+        Problem::ComputedChange(c) => trf(
+            "SQL Server cannot turn column {name} into a computed column or back",
+            &[("name", c)],
+        ),
     }
 }
 
@@ -790,14 +799,19 @@ fn table_alter(s: &mut Session, p: &Json) -> Result<Json> {
     let conn = req_conn(s, p)?;
     let old = described(s, conn, &path(p)?)?;
     let design = design_param(p)?;
-    let problems: Vec<String> = ddl::problems(&design).iter().map(problem_text).collect();
-    let statements = ddl::alter(&old, &design, dialect(s, conn));
+    let d = dialect(s, conn);
+    let mut found = ddl::problems(&design);
+    found.extend(ddl::alter_problems(&old, &design, d));
+    let problems: Vec<String> = found.iter().map(problem_text).collect();
+    let statements = ddl::alter(&old, &design, d);
     // Removing columns deletes data: confirmed like dropping a table.
     let dropped = ddl::dropped_columns(&old, &design);
     if opt_bool(p, "preview", false) {
         return Ok(json!({ "statements": statements, "problems": problems, "dropped": dropped }));
     }
-    problems_or_err(&design)?;
+    if !problems.is_empty() {
+        return err(problems.join("\n"));
+    }
     run_ddl(s, conn, &old.path.db, p, statements, !dropped.is_empty())
 }
 
@@ -859,8 +873,14 @@ fn db_create(s: &mut Session, p: &Json) -> Result<Json> {
 
 fn db_drop(s: &mut Session, p: &Json) -> Result<Json> {
     let conn = req_conn(s, p)?;
-    let sql = ddl::drop_database(db_name(p)?, dialect(s, conn));
-    run_ddl(s, conn, "", p, vec![sql], true)
+    let d = dialect(s, conn);
+    let sql = ddl::drop_database(db_name(p)?, d);
+    // SQL Server refuses to drop the database the connection is in: step out first.
+    let from = match d {
+        Dialect::MsSql => "master",
+        Dialect::MySql => "",
+    };
+    run_ddl(s, conn, from, p, vec![sql], true)
 }
 
 // ---- queries -------------------------------------------------------------------------------

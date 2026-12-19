@@ -606,6 +606,7 @@ fn mysql_designer_round_trip() -> T {
         ref_columns: vec!["id".into()],
         on_delete: "SET NULL".into(),
         on_update: "CASCADE".into(),
+        ref_schema: String::new(),
     });
     d.checks.push(CheckInfo {
         name: "chk_rank".into(),

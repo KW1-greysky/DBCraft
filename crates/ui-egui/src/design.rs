@@ -317,10 +317,11 @@ pub fn design_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
         (Some(o), false) => dbcraft_sql::ddl::alter(o, &d.design, dialect),
         (None, false) => Vec::new(),
     };
-    let problems: Vec<String> = dbcraft_sql::ddl::problems(&d.design)
-        .iter()
-        .map(dbcraft_engine::cmd::problem_text)
-        .collect();
+    let mut found = dbcraft_sql::ddl::problems(&d.design);
+    if let (Some(o), false) = (&d.original, d.is_new) {
+        found.extend(dbcraft_sql::ddl::alter_problems(o, &d.design, dialect));
+    }
+    let problems: Vec<String> = found.iter().map(dbcraft_engine::cmd::problem_text).collect();
     let show_preview = section != DesignSection::Ddl;
     let preview_h = if show_preview { 170.0 } else { 0.0 };
     let body_h = (ui.available_height() - preview_h).max(80.0);
@@ -786,6 +787,8 @@ fn fks_grid(
                     .on_hover_text(trf("Referenced table of foreign key {n}", &[("n", &n)]));
                 if f.ref_table != before {
                     f.ref_columns.clear();
+                    // The list holds tables of the own schema.
+                    f.ref_schema.clear();
                 }
                 let targets: Vec<String> = if f.ref_table == own {
                     all.clone()
@@ -875,10 +878,8 @@ fn options(ui: &mut Ui, t: &Tokens, d: &mut DesignTab, dialect: Dialect) {
             .labelled_by(l);
             ui.end_row();
             let l = ui.label(tr("Comment")).id;
-            ui.add_enabled_ui(dialect == Dialect::MySql, |ui| {
-                ui.add_sized([520.0, 60.0], TextEdit::multiline(&mut d.design.comment))
-                    .labelled_by(l)
-            });
+            ui.add_sized([520.0, 60.0], TextEdit::multiline(&mut d.design.comment))
+                .labelled_by(l);
             ui.end_row();
         });
     ui.add_space(10.0);
@@ -892,7 +893,13 @@ fn options(ui: &mut Ui, t: &Tokens, d: &mut DesignTab, dialect: Dialect) {
         ui.label(widgets::muted(t, tr("A different name renames the table when saving.")).size(12.0));
     }
     if dialect == Dialect::MsSql {
-        ui.label(widgets::muted(t, tr("SQL Server keeps table comments elsewhere; they come with M5.")).size(12.0));
+        ui.label(
+            widgets::muted(
+                t,
+                tr("SQL Server keeps comments as the extended property MS_Description."),
+            )
+            .size(12.0),
+        );
     }
 }
 

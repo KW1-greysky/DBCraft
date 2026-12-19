@@ -328,6 +328,10 @@ pub struct ColumnInfo {
     /// Collation of a text column as the server reports it; empty = table default.
     #[serde(default)]
     pub collation: String,
+    /// SQL Server: name of the column's DEFAULT constraint (it must be dropped by name before the
+    /// default or the column changes); empty = none or MySQL.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_name: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,7 +341,8 @@ pub struct IndexInfo {
     pub unique: bool,
     #[serde(default)]
     pub primary: bool,
-    /// Empty for a normal index, else `FULLTEXT` or `SPATIAL` (MySQL).
+    /// Empty for a normal index, else `FULLTEXT` or `SPATIAL` (MySQL); SQL Server: `CLUSTERED`,
+    /// `UNIQUE CONSTRAINT` (a unique key, dropped as a constraint), `XML`, `SPATIAL`, … .
     #[serde(default)]
     pub kind: String,
 }
@@ -353,6 +358,9 @@ pub struct ForeignKeyInfo {
     pub on_delete: String,
     #[serde(default)]
     pub on_update: String,
+    /// SQL Server: schema of the referenced table; empty = the table's own schema.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ref_schema: String,
 }
 
 /// A CHECK constraint; `expr` is SQL as the server shows it.

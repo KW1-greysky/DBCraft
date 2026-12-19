@@ -82,6 +82,7 @@ fn fk(name: &str, column: &str, table: &str, on_delete: &str) -> ForeignKeyInfo 
         ref_columns: vec!["id".into()],
         on_delete: on_delete.into(),
         on_update: "RESTRICT".into(),
+        ref_schema: String::new(),
     }
 }
 

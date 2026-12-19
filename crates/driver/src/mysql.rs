@@ -560,6 +560,7 @@ impl Connection for MySqlConn {
                 stored: !generated.is_empty() && extra.contains("stored"),
                 generated,
                 collation: text(&r, 8),
+                default_name: String::new(),
             });
         }
         let mut indexes: Vec<IndexInfo> = Vec::new();
@@ -612,6 +613,7 @@ impl Connection for MySqlConn {
                     ref_columns: vec![text(&r, 3)],
                     on_delete: text(&r, 4),
                     on_update: text(&r, 5),
+                    ref_schema: String::new(),
                 }),
             }
         }

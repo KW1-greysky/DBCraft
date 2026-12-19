@@ -278,6 +278,205 @@ fn mssql_row_limit_truncates_and_the_connection_goes_on() -> T {
     Ok(())
 }
 
+/// The designer's T-SQL against the server: create, change, describe again – and the described
+/// table must give no statement any more.
+#[test]
+fn mssql_designer_round_trip() -> T {
+    use dbcraft_core::{CheckInfo, ColumnInfo, DesignColumn, ForeignKeyInfo, IndexInfo};
+    use dbcraft_sql::ddl;
+    let (cfg, pass) = need_server!();
+    let mut c = open(&cfg, &pass)?;
+    let exec = |c: &mut MsSqlConn, list: &[String]| -> T {
+        for sql in list {
+            run(c, sql, &[])?;
+        }
+        Ok(())
+    };
+    for sql in [
+        "IF OBJECT_ID(N'sales.dbc_design') IS NOT NULL DROP TABLE sales.dbc_design",
+        "IF OBJECT_ID(N'dbo.dbc_ref') IS NOT NULL DROP TABLE dbo.dbc_ref",
+        "CREATE TABLE dbo.dbc_ref (id int NOT NULL PRIMARY KEY)",
+    ] {
+        run(&mut c, sql, &[])?;
+    }
+    let path = ObjectPath::new(DB, "sales", "dbc_design");
+    let col = |name: &str, ty: &str| DesignColumn {
+        was: None,
+        column: ColumnInfo {
+            name: name.into(),
+            ty: ty.into(),
+            nullable: true,
+            ..ColumnInfo::default()
+        },
+    };
+    let mut design = TableDesign::new_table(path.clone());
+    let mut id = col("id", "int");
+    id.column.pk = true;
+    id.column.auto = true;
+    id.column.nullable = false;
+    let mut code = col("code", "nvarchar(20)");
+    code.column.nullable = false;
+    code.column.default = "N'x'".into();
+    code.column.comment = "Short code".into();
+    let mut qty = col("qty", "int");
+    qty.column.default = "0".into();
+    let mut twice = col("twice", "int");
+    twice.column.generated = "[qty]*(2)".into();
+    design.columns = vec![id, code, qty, twice, col("ref_id", "int")];
+    design.indexes.push(IndexInfo {
+        name: "uq_dbc_code".into(),
+        columns: vec!["code".into()],
+        unique: true,
+        kind: "UNIQUE CONSTRAINT".into(),
+        ..IndexInfo::default()
+    });
+    design.foreign_keys.push(ForeignKeyInfo {
+        name: "fk_dbc_ref".into(),
+        columns: vec!["ref_id".into()],
+        ref_table: "dbc_ref".into(),
+        ref_columns: vec!["id".into()],
+        on_delete: "CASCADE".into(),
+        on_update: String::new(),
+        ref_schema: "dbo".into(),
+    });
+    design.checks.push(CheckInfo {
+        name: "ck_dbc_qty".into(),
+        expr: "[qty]>=(0)".into(),
+    });
+    design.comment = "Design test".into();
+    exec(&mut c, &ddl::create_design(&design, Dialect::MsSql))?;
+    let t = c.describe(&path).map_err(|e| e.message)?;
+    let again = ddl::alter(&t, &TableDesign::from_table(&t), Dialect::MsSql);
+    assert!(again.is_empty(), "after create: {again:?}");
+    assert_eq!(t.comment, "Design test");
+    let find = |t: &dbcraft_core::TableInfo, n: &str| t.columns.iter().find(|c| c.name == n).cloned();
+    let code = find(&t, "code").unwrap_or_default();
+    assert_eq!((code.default.as_str(), code.comment.as_str()), ("N'x'", "Short code"));
+    assert!(!code.default_name.is_empty());
+    assert_eq!(
+        t.indexes
+            .iter()
+            .find(|i| i.name == "uq_dbc_code")
+            .map(|i| i.kind.as_str()),
+        Some("UNIQUE CONSTRAINT")
+    );
+    assert_eq!(t.foreign_keys.first().map(|f| f.ref_schema.as_str()), Some("dbo"));
+
+    // Change: wider type for code (its default must go first), new default for qty, a new
+    // expression for the computed column, rename ref_id, drop the unique key, a new column with
+    // a comment, a new table comment.
+    let pos = |d: &TableDesign, n: &str| d.columns.iter().position(|c| c.column.name == n).unwrap_or(0);
+    let mut d = TableDesign::from_table(&t);
+    let k = pos(&d, "ref_id");
+    d.columns[k].column.name = "parent_id".into();
+    d.foreign_keys[0].columns = vec!["parent_id".into()];
+    let k = pos(&d, "code");
+    d.columns[k].column.ty = "nvarchar(40)".into();
+    d.columns[k].column.comment = "Code".into();
+    let k = pos(&d, "qty");
+    d.columns[k].column.default = "1".into();
+    let k = pos(&d, "twice");
+    d.columns[k].column.generated = "[qty]*(3)".into();
+    d.indexes.clear();
+    let mut note = col("note", "nvarchar(max)");
+    note.column.comment = "Free text".into();
+    d.columns.push(note);
+    d.comment = "Design test 2".into();
+    assert!(ddl::alter_problems(&t, &d, Dialect::MsSql).is_empty());
+    exec(&mut c, &ddl::alter(&t, &d, Dialect::MsSql))?;
+    let t2 = c.describe(&path).map_err(|e| e.message)?;
+    let again = ddl::alter(&t2, &TableDesign::from_table(&t2), Dialect::MsSql);
+    assert!(again.is_empty(), "after alter: {again:?}");
+    let code = find(&t2, "code").unwrap_or_default();
+    assert_eq!((code.ty.as_str(), code.default.as_str()), ("nvarchar(40)", "N'x'"));
+    assert_eq!(code.comment, "Code");
+    assert_eq!(find(&t2, "qty").map(|c| c.default), Some("1".into()));
+    assert_eq!(find(&t2, "twice").map(|c| c.generated), Some("[qty]*(3)".into()));
+    assert_eq!(find(&t2, "note").map(|c| c.comment), Some("Free text".into()));
+    assert!(t2.indexes.iter().all(|i| i.name != "uq_dbc_code"));
+    assert_eq!(t2.comment, "Design test 2");
+
+    // Removing a column with a default, and comments going away.
+    let mut d = TableDesign::from_table(&t2);
+    d.columns.remove(pos(&d, "twice"));
+    d.checks.clear();
+    d.columns.remove(pos(&d, "qty"));
+    let k = pos(&d, "note");
+    d.columns[k].column.comment = String::new();
+    d.comment = String::new();
+    exec(&mut c, &ddl::alter(&t2, &d, Dialect::MsSql))?;
+    let t3 = c.describe(&path).map_err(|e| e.message)?;
+    assert!(find(&t3, "qty").is_none());
+    assert_eq!(find(&t3, "note").map(|c| c.comment), Some(String::new()));
+    assert_eq!(t3.comment, "");
+    assert!(ddl::alter(&t3, &TableDesign::from_table(&t3), Dialect::MsSql).is_empty());
+
+    // What SQL Server cannot do is refused before anything runs.
+    let mut d = TableDesign::from_table(&t3);
+    d.columns.swap(0, 1);
+    assert_eq!(
+        ddl::alter_problems(&t3, &d, Dialect::MsSql),
+        vec![ddl::Problem::ColumnOrder]
+    );
+
+    // Rename, truncate, drop.
+    run(&mut c, &ddl::rename_table(&path, "dbc_design2", Dialect::MsSql), &[])?;
+    let p2 = ObjectPath::new(DB, "sales", "dbc_design2");
+    run(&mut c, &ddl::truncate_table(&p2, Dialect::MsSql), &[])?;
+    run(&mut c, &ddl::drop_table(&p2, Dialect::MsSql), &[])?;
+    run(&mut c, "DROP TABLE dbo.dbc_ref", &[])?;
+    Ok(())
+}
+
+#[test]
+fn mssql_create_and_drop_database() -> T {
+    use dbcraft_sql::ddl;
+    let (cfg, pass) = need_server!();
+    let mut c = open(&cfg, &pass)?;
+    let _ = c.execute(
+        "master",
+        "IF DB_ID(N'dbcraft_scratch') IS NOT NULL DROP DATABASE dbcraft_scratch",
+        &[],
+        &Limits::default(),
+        &CancelToken::new(),
+    );
+    let ok = |r: crate::Result<Outcome>| r.map(|_| ()).map_err(|e| e.message);
+    ok(c.execute(
+        "master",
+        &ddl::create_database(
+            "dbcraft_scratch",
+            "",
+            "Latin1_General_100_CI_AS_SC_UTF8",
+            Dialect::MsSql,
+        ),
+        &[],
+        &Limits::default(),
+        &CancelToken::new(),
+    ))?;
+    // In use by this very connection: dropping works from master.
+    ok(c.execute(
+        "dbcraft_scratch",
+        "SELECT 1",
+        &[],
+        &Limits::default(),
+        &CancelToken::new(),
+    ))?;
+    ok(c.execute(
+        "master",
+        &ddl::drop_database("dbcraft_scratch", Dialect::MsSql),
+        &[],
+        &Limits::default(),
+        &CancelToken::new(),
+    ))?;
+    assert!(
+        !c.databases()
+            .map_err(|e| e.message)?
+            .iter()
+            .any(|d| d == "dbcraft_scratch")
+    );
+    Ok(())
+}
+
 #[test]
 fn mssql_tree_and_describe() -> T {
     let (cfg, pass) = need_server!();

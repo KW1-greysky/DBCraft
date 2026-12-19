@@ -5,9 +5,12 @@
 
 use std::ops::Range;
 
+mod classify;
 pub mod ddl;
 pub mod generate;
 mod keywords;
+
+pub use classify::{is_read_only, writing_statements};
 
 pub use keywords::{is_keyword, keywords};
 

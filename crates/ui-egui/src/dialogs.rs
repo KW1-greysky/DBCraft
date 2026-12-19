@@ -90,6 +90,8 @@ impl App {
                 self.password_dialog(ui, t, &mut d)
             } else if let Dialog::HostKey(h) = &mut d {
                 self.host_key_dialog(ui, t, h)
+            } else if matches!(d, Dialog::ConfirmRun { .. }) {
+                self.confirm_run_dialog(ui, t, &mut d)
             } else if matches!(d, Dialog::VaultUnlock { .. }) {
                 self.vault_unlock_dialog(ui, t, &mut d)
             } else if let Dialog::Settings(f) = &mut d {
@@ -735,6 +737,71 @@ impl App {
             self.retry_loads(conn);
             self.exec("conn.connect", p);
             self.expanded.insert(format!("c/{conn}"));
+            out = Outcome::Close;
+        }
+        out
+    }
+
+    /// Production: show the statements that may write and run them only after "checked".
+    /// Never by Enter; the button is red.
+    fn confirm_run_dialog(&mut self, ui: &mut Ui, t: &Tokens, d: &mut Dialog) -> Outcome {
+        let Dialog::ConfirmRun {
+            tab,
+            params,
+            statements,
+            checked,
+        } = d
+        else {
+            return Outcome::Close;
+        };
+        let conn = params
+            .get("conn")
+            .and_then(Json::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let Some(c) = self.conn(conn).cloned() else {
+            return Outcome::Close;
+        };
+        let dialect = if c.kind == dbcraft_core::DbKind::MsSql {
+            Dialect::MsSql
+        } else {
+            Dialect::MySql
+        };
+        ui.set_width(W_WIDE);
+        header(ui, t, Icon::Warning, t.danger, tr("Run on the production database?"));
+        ui.horizontal_wrapped(|ui| {
+            widgets::badge(ui, t, tr("PRODUCTION"), t.danger);
+            ui.label(trf(
+                "{name}: these statements may change data or structure:",
+                &[("name", &c.name)],
+            ));
+        });
+        ui.add_space(8.0);
+        sql_box(ui, t, statements, dialect);
+        ui.add_space(8.0);
+        ui.checkbox(checked, tr("I have checked the statements"));
+        ui.add_space(14.0);
+        let mut out = Outcome::Keep;
+        let mut go = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_enabled_ui(*checked, |ui| widgets::danger(ui, t, tr("Run on production")))
+                    .inner
+                    .clicked()
+                {
+                    go = true;
+                }
+                if widgets::secondary(ui, t, tr("Cancel")).clicked() {
+                    out = Outcome::Close;
+                }
+            });
+        });
+        if go {
+            let mut p = params.clone();
+            p["confirmed"] = json!(true);
+            let tab = *tab;
+            self.send_query(tab, &p);
             out = Outcome::Close;
         }
         out

@@ -954,6 +954,21 @@ fn db_drop(s: &mut Session, p: &Json) -> Result<Json> {
 
 // ---- queries -------------------------------------------------------------------------------
 
+/// The statements `query.run` sends: all of `sql` (`all`), else the one at `cursor`.
+pub fn query_statements(sql: &str, d: Dialect, all: bool, cursor: usize) -> Vec<String> {
+    if all {
+        dbcraft_sql::split_statements(sql, d)
+            .iter()
+            .filter_map(|st| sql.get(st.range.clone()).map(str::to_string))
+            .collect()
+    } else {
+        dbcraft_sql::statement_at(sql, d, cursor)
+            .and_then(|st| sql.get(st.range).map(str::to_string))
+            .into_iter()
+            .collect()
+    }
+}
+
 fn query_run(s: &mut Session, p: &Json) -> Result<Json> {
     let conn = req_conn(s, p)?;
     let sql = req_str(p, "sql")?;
@@ -965,21 +980,22 @@ fn query_run(s: &mut Session, p: &Json) -> Result<Json> {
         db => db.to_string(),
     };
     let d = dialect(s, conn);
-    let parts = dbcraft_sql::split_statements(sql, d);
-    let picked: Vec<String> = if opt_bool(p, "all", true) {
-        parts
-            .iter()
-            .filter_map(|st| sql.get(st.range.clone()).map(str::to_string))
-            .collect()
-    } else {
-        let cursor = p.get("cursor").and_then(Json::as_u64).unwrap_or(0) as usize;
-        dbcraft_sql::statement_at(sql, d, cursor)
-            .and_then(|st| sql.get(st.range).map(str::to_string))
-            .into_iter()
-            .collect()
-    };
+    let cursor = p.get("cursor").and_then(Json::as_u64).unwrap_or(0) as usize;
+    let picked = query_statements(sql, d, opt_bool(p, "all", true), cursor);
     if picked.is_empty() {
         return err(tr("Nothing to run"));
+    }
+    // Production (KONZEPT 4.7): statements that are not clearly read only need a confirmation.
+    // EXPLAIN / SHOWPLAN does not run the statement.
+    let production = s.conn(conn).is_some_and(|c| c.production);
+    if production && !opt_bool(p, "explain", false) && !opt_bool(p, "confirmed", false) {
+        let writing = picked.iter().filter(|st| !dbcraft_sql::is_read_only(st, d)).count();
+        if writing > 0 {
+            return err(trf(
+                "Production connection: {n} statement(s) may change data or structure; confirm them first (confirmed: true)",
+                &[("n", &writing.to_string())],
+            ));
+        }
     }
     let session = session_param(p);
     let mut list: Vec<(String, Vec<Value>)> = Vec::new();
@@ -1401,7 +1417,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec!(
         "query.run",
         "Run SQL",
-        "{conn, sql, session?, db?, all? (default true), cursor?, explain?, autocommit? (default true), maxRows?}",
+        "{conn, sql, session?, db?, all? (default true), cursor?, explain?, autocommit? (default true), maxRows?, confirmed? (required on production for statements that are not read only)}",
         query_run
     ),
     spec!("query.cancel", "Cancel a running request", "{request}", query_cancel),

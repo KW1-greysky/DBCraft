@@ -990,21 +990,26 @@ impl App {
                 .active_conn()
                 .and_then(|c| self.conn(c))
                 .is_some_and(|c| c.production);
-            if prod {
-                // Production: a red line under the tab bar plus a text badge in the tab toolbar.
+            // Production (KONZEPT 4.7): a red frame around the whole tab content, never colour
+            // alone: the tab toolbar and the status bar say "PRODUCTION" as text.
+            let frame = prod.then(|| {
                 let r = ui.max_rect();
-                ui.painter().rect_filled(
-                    Rect::from_min_size(pos2(r.left(), ui.cursor().top()), vec2(r.width(), 2.0)),
-                    CornerRadius::ZERO,
-                    t.danger,
-                );
-            }
+                Rect::from_min_max(pos2(r.left(), ui.cursor().top()), r.max)
+            });
             let i = self.active;
             match self.tabs.get(i) {
                 Some(Tab::Data(_)) => crate::grid::data_tab(self, ui, t),
                 Some(Tab::Query(_)) => crate::editor::query_tab(self, ui, t),
                 Some(Tab::Design(_)) => crate::design::design_tab(self, ui, t),
                 None => {}
+            }
+            if let Some(r) = frame {
+                ui.painter().rect_stroke(
+                    r,
+                    CornerRadius::ZERO,
+                    Stroke::new(2.0, t.danger),
+                    egui::StrokeKind::Inside,
+                );
             }
         });
     }

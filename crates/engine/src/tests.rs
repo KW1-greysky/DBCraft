@@ -238,11 +238,20 @@ fn unknown_columns_are_refused_before_anything_is_sent() -> T {
 #[test]
 fn manual_transactions_open_and_close() -> T {
     let mut s = demo::session();
-    let list = statements(run(
+    // Connection 3 is marked production: writing needs a confirmation, reading does not.
+    let upd = json!({"conn": 3, "sql": "UPDATE dbo.orders SET note = 'x' WHERE id = 1", "autocommit": false});
+    let refused = exec(&mut s, "query.run", upd.clone());
+    assert!(refused.is_err_and(|e| e.contains("confirm")));
+    assert_eq!(s.open_tx.get(&(3, 0)), None, "nothing started");
+    run(&mut s, "query.run", json!({"conn": 3, "sql": "SELECT 1"}))?;
+    run(
         &mut s,
         "query.run",
-        json!({"conn": 3, "sql": "UPDATE dbo.orders SET note = 'x' WHERE id = 1", "autocommit": false}),
-    )?)?;
+        json!({"conn": 3, "sql": "UPDATE dbo.orders SET note = 'x'", "explain": true}),
+    )?;
+    let mut confirmed = upd;
+    confirmed["confirmed"] = json!(true);
+    let list = statements(run(&mut s, "query.run", confirmed)?)?;
     assert_eq!(list.first().map(|st| st.sql.as_str()), Some("BEGIN TRANSACTION"));
     assert_eq!(s.open_tx.get(&(3, 0)), Some(&true));
     run(&mut s, "tx.rollback", json!({"conn": 3}))?;
@@ -261,7 +270,7 @@ fn query_sessions_have_their_own_transactions_and_close_cleanly() -> T {
     run(
         &mut s,
         "query.run",
-        json!({"conn": 3, "session": a, "sql": "UPDATE dbo.orders SET note = 'x' WHERE id = 1", "autocommit": false}),
+        json!({"conn": 3, "session": a, "sql": "UPDATE dbo.orders SET note = 'x' WHERE id = 1", "autocommit": false, "confirmed": true}),
     )?;
     assert_eq!(s.open_transactions(3), vec![a as u32]);
     // Session b and the main connection are not in that transaction.

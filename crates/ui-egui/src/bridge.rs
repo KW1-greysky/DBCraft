@@ -789,6 +789,15 @@ impl App {
                 }
                 self.pump();
             }
+            // Production connection 1: the query asks before writing; red frame around the tab.
+            "prodrun" => {
+                self.open_query(
+                    1,
+                    "shop".into(),
+                    "SELECT COUNT(*) FROM orders WHERE status = 'new';\n\nUPDATE orders SET status = 'cancelled'\nWHERE status = 'new' AND created_at < '2026-01-01';\n\nDELETE FROM order_items WHERE order_id NOT IN (SELECT id FROM orders);".into(),
+                );
+                self.run("query.runAll");
+            }
             "query" | "history" => {
                 self.open_query(
                     2,
@@ -1072,6 +1081,11 @@ impl App {
                     q.autocommit = false;
                 }
                 self.run("query.runAll");
+                // Connection 3 is production: confirm the UPDATE as the user would.
+                if let Some(Dialog::ConfirmRun { tab, mut params, .. }) = self.dialog.take() {
+                    params["confirmed"] = json!(true);
+                    self.send_query(tab, &params);
+                }
                 self.pump();
                 self.close_tab(self.active);
             }

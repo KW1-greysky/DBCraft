@@ -604,6 +604,13 @@ pub enum Dialog {
     },
     /// An SSH server shows a key that is not trusted yet, or another key than before.
     HostKey(Box<HostKeyAsk>),
+    /// Production: statements of a query tab that may write, to confirm before they run.
+    ConfirmRun {
+        tab: usize,
+        params: Json,
+        statements: Vec<String>,
+        checked: bool,
+    },
     /// The password is in the locked vault.
     VaultUnlock {
         conn: Option<ConnId>,
@@ -1974,14 +1981,45 @@ impl App {
             "conn": q.conn, "session": q.session, "db": q.db, "sql": sql, "all": all, "cursor": q.cursor,
             "explain": explain, "autocommit": q.autocommit, "maxRows": q.max_rows,
         });
-        match self.s.execute("query.run", &p) {
+        // Production: statements that may write are shown and confirmed first (KONZEPT 4.7).
+        let (conn, cursor) = (q.conn, q.cursor);
+        if !explain
+            && let Some(c) = self.conn(conn)
+            && c.production
+        {
+            let d = if c.kind == DbKind::MsSql {
+                dbcraft_sql::Dialect::MsSql
+            } else {
+                dbcraft_sql::Dialect::MySql
+            };
+            let writing: Vec<String> = dbcraft_engine::cmd::query_statements(&sql, d, all, cursor)
+                .into_iter()
+                .filter(|st| !dbcraft_sql::is_read_only(st, d))
+                .map(|st| st.trim().to_string())
+                .collect();
+            if !writing.is_empty() {
+                self.dialog = Some(Dialog::ConfirmRun {
+                    tab: self.active,
+                    params: p,
+                    statements: writing,
+                    checked: false,
+                });
+                return;
+            }
+        }
+        self.send_query(self.active, &p);
+    }
+
+    /// Run `query.run` for the active query tab and remember the request.
+    pub fn send_query(&mut self, tab: usize, p: &Json) {
+        match self.s.execute("query.run", p) {
             Ok(r) => {
-                if let Some(Tab::Query(q)) = self.tabs.get_mut(self.active) {
+                if let Some(Tab::Query(q)) = self.tabs.get_mut(tab) {
                     q.req = r.get("request").and_then(Json::as_u64);
                 }
             }
             Err(e) => {
-                if let Some(Tab::Query(q)) = self.tabs.get_mut(self.active) {
+                if let Some(Tab::Query(q)) = self.tabs.get_mut(tab) {
                     q.results.clear();
                     q.result_tab = 0;
                     q.messages = vec![(MsgKind::Info, e.0)];

@@ -1053,4 +1053,17 @@ pub const TABLE: &[(&str, &str)] = &[
         "{name}: the connection was lost; the open transaction was rolled back by the server. Connected again.",
         "{name}: Die Verbindung war abgerissen; die offene Transaktion hat der Server zurückgerollt. Wieder verbunden.",
     ),
+    (
+        "Production connection: {n} statement(s) may change data or structure; confirm them first (confirmed: true)",
+        "Produktions-Verbindung: {n} Anweisung(en) können Daten oder Struktur ändern; zuerst bestätigen (confirmed: true)",
+    ),
+    ("Run on production", "Auf Produktion ausführen"),
+    (
+        "Run on the production database?",
+        "Auf der Produktions-Datenbank ausführen?",
+    ),
+    (
+        "{name}: these statements may change data or structure:",
+        "{name}: Diese Anweisungen können Daten oder Struktur ändern:",
+    ),
 ];

@@ -33,6 +33,7 @@ const SCENES: &[&str] = &[
     "sshpassword",
     "hostkey",
     "hostkeychanged",
+    "prodrun",
     "settings",
     "tls",
     "opentx",

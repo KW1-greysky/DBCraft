@@ -416,6 +416,8 @@ pub struct ConnForm {
     /// SSH password or key passphrase (empty when editing = unchanged).
     pub ssh_secret: String,
     pub save_ssh_secret: bool,
+    /// Seconds to wait when connecting (empty = default).
+    pub timeout: String,
     pub agent: AgentAccess,
     pub agent_login: String,
     pub redact: String,
@@ -451,6 +453,7 @@ impl ConnForm {
             ssh_key: "~/.ssh/id_ed25519".into(),
             ssh_secret: String::new(),
             save_ssh_secret: true,
+            timeout: dbcraft_core::DEFAULT_CONNECT_TIMEOUT.to_string(),
             agent: AgentAccess::None,
             agent_login: String::new(),
             redact: dbcraft_core::default_redact().join(", "),
@@ -489,6 +492,7 @@ impl ConnForm {
             } else {
                 ssh.key_file
             },
+            timeout: c.connect_wait().as_secs().to_string(),
             agent: c.agent,
             agent_login: c.agent_login.clone(),
             redact: c.redact.join(", "),
@@ -519,6 +523,11 @@ impl ConnForm {
             auth: self.ssh_auth,
             key_file: self.ssh_key.trim().into(),
         });
+        // The default is not written: a later default change applies to it.
+        c.connect_timeout = match self.timeout.trim().parse::<u32>() {
+            Ok(n) if n != dbcraft_core::DEFAULT_CONNECT_TIMEOUT => n.clamp(1, 300),
+            _ => 0,
+        };
         c.agent = self.agent;
         c.agent_login = self.agent_login.trim().into();
         c.redact = self
@@ -788,6 +797,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     u("conn.edit", "Edit connection…", None),
     u("conn.connect", "Connect", None),
     u("conn.disconnect", "Disconnect", None),
+    u("conn.reconnect", "Reconnect", None),
     u("query.new", "New query", Some("Ctrl+T")),
     u("query.run", "Run statement at cursor", Some("Ctrl+Enter")),
     u("query.runAll", "Run all", Some("Ctrl+Shift+Enter")),
@@ -1064,6 +1074,12 @@ impl App {
             "conn.edit" => sel_conn.is_some(),
             "conn.connect" => sel_conn.is_some_and(|c| !self.s.is_open(c)),
             "conn.disconnect" => sel_conn.is_some_and(|c| self.s.is_open(c)),
+            "conn.reconnect" => sel_conn.is_some_and(|c| {
+                matches!(
+                    self.s.conn_state(c),
+                    dbcraft_engine::ConnState::Open(_) | dbcraft_engine::ConnState::Failed(_)
+                )
+            }),
             "query.new" => !self.s.conns.is_empty(),
             "query.run" | "query.runAll" | "query.explain" | "query.complete" => query && !running,
             "query.stop" => running,
@@ -1105,6 +1121,14 @@ impl App {
             "conn.disconnect" => {
                 if let Some(i) = self.selected_conn() {
                     self.guarded(AfterUnsaved::Disconnect(i));
+                }
+            }
+            "conn.reconnect" => {
+                if let Some(i) = self.selected_conn() {
+                    self.retry_loads(i);
+                    if self.exec("conn.reconnect", json!({"conn": i})).is_some() {
+                        self.expanded.insert(format!("c/{i}"));
+                    }
                 }
             }
             "query.new" => {

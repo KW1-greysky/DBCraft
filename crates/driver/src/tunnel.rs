@@ -26,7 +26,7 @@ use crate::keys::{self, KeyError};
 use crate::{DriverError, ErrorKind, Result};
 
 /// Connecting and logging in to the SSH server.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(dbcraft_core::DEFAULT_CONNECT_TIMEOUT as u64);
 /// Forwarded connections at once; more are refused (a local process cannot open thousands
 /// of channels on the user's SSH login).
 const MAX_FORWARDS: usize = 64;
@@ -121,8 +121,14 @@ impl client::Handler for Checker {
 }
 
 impl Tunnel {
-    /// Connect to the SSH server, log in and start forwarding to `db_host:db_port`.
+    /// Connect to the SSH server, log in and start forwarding to `db_host:db_port`
+    /// (waits at most [`CONNECT_TIMEOUT`]).
     pub fn open(ssh: &SshConfig, db_host: &str, db_port: u16, access: &SshAccess) -> Result<Self> {
+        Self::open_wait(ssh, db_host, db_port, access, CONNECT_TIMEOUT)
+    }
+
+    /// Like [`Tunnel::open`], waiting at most `wait` for the SSH server.
+    pub fn open_wait(ssh: &SshConfig, db_host: &str, db_port: u16, access: &SshAccess, wait: Duration) -> Result<Self> {
         let (ready_tx, ready_rx) = mpsc::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let alive = Arc::new(AtomicBool::new(true));
@@ -133,12 +139,13 @@ impl Tunnel {
             access: access.clone(),
             alive: alive.clone(),
             forward_error: forward_error.clone(),
+            wait,
         };
         std::thread::Builder::new()
             .name("ssh-tunnel".into())
             .spawn(move || job.run(stop_rx, ready_tx))
             .map_err(|e| fail(e.to_string()))?;
-        match ready_rx.recv_timeout(CONNECT_TIMEOUT + Duration::from_secs(5)) {
+        match ready_rx.recv_timeout(wait + Duration::from_secs(5)) {
             Ok(Ok((local, host_key))) => Ok(Self {
                 local,
                 host_key,
@@ -151,7 +158,7 @@ impl Tunnel {
                 "SSH server {}:{} did not answer within {} s",
                 ssh.host.trim(),
                 ssh.port,
-                CONNECT_TIMEOUT.as_secs()
+                wait.as_secs()
             ))),
         }
     }
@@ -193,6 +200,7 @@ struct Job {
     access: SshAccess,
     alive: Arc<AtomicBool>,
     forward_error: Arc<Mutex<Option<String>>>,
+    wait: Duration,
 }
 
 /// Login failures before the tunnel is up.
@@ -223,7 +231,7 @@ impl Job {
             known: self.access.known.clone(),
             seen: seen.clone(),
         };
-        let login = tokio::time::timeout(CONNECT_TIMEOUT, login(&self.ssh, &self.access, handler)).await;
+        let login = tokio::time::timeout(self.wait, login(&self.ssh, &self.access, handler)).await;
         let handle = match login {
             Ok(Ok(h)) => h,
             Ok(Err(e)) => {
@@ -328,7 +336,7 @@ impl Job {
         match e {
             None => fail(format!(
                 "SSH server {host}:{port} did not answer within {} s",
-                CONNECT_TIMEOUT.as_secs()
+                self.wait.as_secs()
             )),
             Some(LoginError::Network(m)) => fail(format!("SSH server {host}:{port}: {m}")),
             Some(LoginError::Protocol(m)) => fail(format!("SSH: {m}")),
@@ -492,7 +500,7 @@ pub fn shared(cfg: &ConnConfig, ssh: &SshConfig, access: &SshAccess) -> Result<A
     if ssh.host.trim().is_empty() || ssh.user.trim().is_empty() {
         return Err(fail("SSH tunnel: host and user are needed"));
     }
-    let t = Arc::new(Tunnel::open(ssh, &cfg.host, cfg.port, access)?);
+    let t = Arc::new(Tunnel::open_wait(ssh, &cfg.host, cfg.port, access, cfg.connect_wait())?);
     if let Ok(mut map) = registry().lock() {
         map.retain(|_, w| w.strong_count() > 0);
         map.insert(key, Arc::downgrade(&t));

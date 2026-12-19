@@ -469,6 +469,46 @@ impl Session {
         Ok(())
     }
 
+    /// A worker lost its connection and opened a new one (nothing was repeated).
+    fn reconnected(&mut self, conn: ConnId, session: SessionId, info: &ServerInfo, tx_lost: bool) {
+        let name = self.conn(conn).map(|c| c.name.clone()).unwrap_or_default();
+        let which = if session == 0 {
+            String::new()
+        } else {
+            format!(" (query session {session})")
+        };
+        self.log(
+            conn,
+            LogKind::Info,
+            format!("Connection lost and opened again{which}: {}", info.version),
+        );
+        let msg = if tx_lost {
+            self.open_tx.insert((conn, session), false);
+            dbcraft_i18n::trf(
+                "{name}: the connection was lost; the open transaction was rolled back by the server. Connected again.",
+                &[("name", &name)],
+            )
+        } else {
+            dbcraft_i18n::trf(
+                "{name}: the connection was lost and has been opened again.",
+                &[("name", &name)],
+            )
+        };
+        self.events.push(Event::Notice(msg));
+    }
+
+    /// Close and open again (manual "Reconnect"). Refused while a transaction is open: it would
+    /// be rolled back without asking.
+    pub(crate) fn reconnect(&mut self, id: ConnId) -> Result<()> {
+        if !self.open_transactions(id).is_empty() {
+            return err(dbcraft_i18n::tr(
+                "A transaction is open on this connection; commit or roll it back first",
+            ));
+        }
+        self.close(id);
+        self.open(id)
+    }
+
     /// A connection failed on the SSH side with something the user can resolve: ask.
     fn ssh_problem(&mut self, conn: ConnId, e: &DriverError) {
         match e.ssh.as_deref() {
@@ -784,6 +824,7 @@ impl Session {
                         format!("Query session {}: connected ({})", key.1, info.version),
                     ),
                     Answer::ConnectFailed(e) => failed = Some(e.message),
+                    Answer::Reconnected { info, tx_lost } => self.reconnected(key.0, key.1, &info, tx_lost),
                     other => self.answer(key.0, req, other),
                 }
             }
@@ -851,6 +892,11 @@ impl Session {
                 self.state.insert(conn, ConnState::Failed(e.message.clone()));
                 self.events.push(Event::ConnectFailed(conn, e.message));
                 self.workers.remove(&conn);
+                return;
+            }
+            Answer::Reconnected { info, tx_lost } => {
+                self.reconnected(conn, 0, &info, tx_lost);
+                self.state.insert(conn, ConnState::Open(info));
                 return;
             }
             Answer::Databases(v) => Reply::Databases(v),

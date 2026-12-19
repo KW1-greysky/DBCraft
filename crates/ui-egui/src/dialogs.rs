@@ -200,9 +200,14 @@ impl App {
                             ui.add(
                                 TextEdit::singleline(&mut f.database)
                                     .hint_text(tr("optional"))
-                                    .desired_width(380.0),
+                                    .desired_width(230.0),
                             )
                             .labelled_by(l);
+                            let w = ui.label(tr("Wait")).id;
+                            ui.add(TextEdit::singleline(&mut f.timeout).desired_width(36.0))
+                                .labelled_by(w)
+                                .on_hover_text(tr("Seconds to wait when connecting (SSH and database)"));
+                            ui.label(tr("s"));
                         });
                         form_row(ui, tr("Folder"), |ui, l| {
                             ui.add(

@@ -465,6 +465,12 @@ fn conn_disconnect(s: &mut Session, p: &Json) -> Result<Json> {
     Ok(json!({}))
 }
 
+fn conn_reconnect(s: &mut Session, p: &Json) -> Result<Json> {
+    let id = req_conn(s, p)?;
+    s.reconnect(id)?;
+    Ok(json!({}))
+}
+
 // ---- schema --------------------------------------------------------------------------------
 
 fn schema_databases(s: &mut Session, p: &Json) -> Result<Json> {
@@ -524,6 +530,9 @@ fn run_statements(
         };
         s.log(conn, LogKind::Sent, format!("{}{extra}", shorten(sql)));
     }
+    // Part of a transaction opened earlier (also COMMIT/ROLLBACK): after a lost connection
+    // these statements must not run on a new one.
+    let in_tx = s.open_tx.get(&(conn, session)).copied().unwrap_or(false);
     s.submit_to(
         conn,
         session,
@@ -537,6 +546,7 @@ fn run_statements(
             limits,
             cancel: CancelToken::new(),
             on_error,
+            in_tx,
         },
     )
 }
@@ -973,9 +983,9 @@ fn query_run(s: &mut Session, p: &Json) -> Result<Json> {
     }
     let session = session_param(p);
     let mut list: Vec<(String, Vec<Value>)> = Vec::new();
-    if !opt_bool(p, "autocommit", true) && !s.open_tx.get(&(conn, session)).copied().unwrap_or(false) {
+    let begins = !opt_bool(p, "autocommit", true) && !s.open_tx.get(&(conn, session)).copied().unwrap_or(false);
+    if begins {
         list.push((tx_words(d).0.to_string(), Vec::new()));
-        s.open_tx.insert((conn, session), true);
     }
     for st in picked {
         if opt_bool(p, "explain", false) {
@@ -1000,8 +1010,12 @@ fn query_run(s: &mut Session, p: &Json) -> Result<Json> {
         ..Limits::default()
     };
     let statements: Vec<String> = list.iter().map(|(s, _)| s.clone()).collect();
-    let id = run_statements(s, (conn, session), &db, Purpose::Query, list, limits, None)?;
-    Ok(json!({ "request": id, "statements": statements }))
+    let id = run_statements(s, (conn, session), &db, Purpose::Query, list, limits, None);
+    // Marked open after queueing: the BEGIN itself is not part of an earlier transaction.
+    if begins {
+        s.open_tx.insert((conn, session), true);
+    }
+    Ok(json!({ "request": id?, "statements": statements }))
 }
 
 fn query_cancel(s: &mut Session, p: &Json) -> Result<Json> {
@@ -1024,9 +1038,9 @@ fn tx_end(s: &mut Session, p: &Json, commit: bool) -> Result<Json> {
         "" => db,
         x => x.to_string(),
     };
-    s.open_tx.insert((conn, session), false);
     let sql = if commit { c } else { r };
-    run_statements(
+    // Queued while still marked open: after a lost connection COMMIT must fail, not run empty.
+    let id = run_statements(
         s,
         (conn, session),
         &db,
@@ -1034,8 +1048,9 @@ fn tx_end(s: &mut Session, p: &Json, commit: bool) -> Result<Json> {
         vec![(sql.to_string(), Vec::new())],
         Limits::default(),
         None,
-    )
-    .map(request)
+    );
+    s.open_tx.insert((conn, session), false);
+    id.map(request)
 }
 
 /// `session` parameter: 0 (the main connection) when missing.
@@ -1291,6 +1306,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         settings_set
     ),
     spec!("conn.disconnect", "Disconnect", "{conn}", conn_disconnect),
+    spec!(
+        "conn.reconnect",
+        "Reconnect",
+        "{conn} (refused while a transaction is open)",
+        conn_reconnect
+    ),
     spec!("schema.databases", "List databases", "{conn}", schema_databases),
     spec!("schema.schemas", "List schemas", "{conn, db}", schema_schemas),
     spec!(

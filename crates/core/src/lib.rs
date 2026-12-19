@@ -93,6 +93,13 @@ pub struct SshConfig {
     pub key_file: String,
 }
 
+/// Seconds to wait when connecting, unless the connection says otherwise.
+pub const DEFAULT_CONNECT_TIMEOUT: u32 = 20;
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 /// A saved connection. Holds no secrets: passwords live in the keychain or vault (M2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -119,6 +126,9 @@ pub struct ConnConfig {
     pub ca_file: String,
     #[serde(default)]
     pub ssh: Option<SshConfig>,
+    /// Seconds to wait when connecting (SSH and database each); 0 = default (20 s).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub connect_timeout: u32,
     #[serde(default)]
     pub agent: AgentAccess,
     /// Own database login for agents (recommended: read rights only).
@@ -148,11 +158,21 @@ impl ConnConfig {
             tls: TlsMode::Verify,
             ca_file: String::new(),
             ssh: None,
+            connect_timeout: 0,
             agent: AgentAccess::None,
             agent_login: String::new(),
             redact: default_redact(),
             demo: None,
         }
+    }
+
+    /// Time limit for connecting: [`ConnConfig::connect_timeout`], 0 = 20 s, at most 300 s.
+    pub fn connect_wait(&self) -> std::time::Duration {
+        let s = match self.connect_timeout {
+            0 => DEFAULT_CONNECT_TIMEOUT,
+            n => n.min(300),
+        };
+        std::time::Duration::from_secs(u64::from(s))
     }
 
     /// What agents may do: production connections are read only, whatever is configured.

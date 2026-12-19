@@ -134,17 +134,24 @@ impl MySqlConn {
         let mut last = None;
         for (i, (tls, checked)) in attempts.iter().enumerate() {
             let o = opts(cfg, secret, tls.clone(), via);
-            let r = rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), Conn::new(o.clone())).await });
+            let r = rt.block_on(async { tokio::time::timeout(cfg.connect_wait(), Conn::new(o.clone())).await });
             match r {
                 Err(_) => {
                     return Err(err(
                         ErrorKind::Connect,
                         match via {
                             Some(_) => format!(
-                                "No answer from {}:{} through the SSH tunnel within 20 s",
-                                cfg.host, cfg.port
+                                "No answer from {}:{} through the SSH tunnel within {} s",
+                                cfg.host,
+                                cfg.port,
+                                cfg.connect_wait().as_secs()
                             ),
-                            None => format!("No answer from {}:{} within 20 s", cfg.host, cfg.port),
+                            None => format!(
+                                "No answer from {}:{} within {} s",
+                                cfg.host,
+                                cfg.port,
+                                cfg.connect_wait().as_secs()
+                            ),
                         },
                     ));
                 }
@@ -458,6 +465,22 @@ async fn watch(
 }
 
 impl Connection for MySqlConn {
+    fn ping(&mut self) -> Result<()> {
+        let rt = &self.rt;
+        let conn = self
+            .conn
+            .as_mut()
+            .ok_or_else(|| err(ErrorKind::Connect, "The connection is closed"))?;
+        match rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), conn.ping()).await }) {
+            Ok(r) => r.map_err(map_err),
+            Err(_) => {
+                // No answer: the connection is in an unknown state, give it up.
+                self.conn = None;
+                Err(err(ErrorKind::Connect, "No answer to a ping within 10 s"))
+            }
+        }
+    }
+
     fn info(&self) -> &ServerInfo {
         &self.info
     }

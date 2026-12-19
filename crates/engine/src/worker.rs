@@ -3,7 +3,9 @@
 
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use zeroize::Zeroizing;
 
 use dbcraft_core::{ConnConfig, Limits, ObjectList, ObjectPath, Outcome, ServerInfo, TableInfo, Value};
 use dbcraft_driver::{CancelToken, Connection, DriverError, ErrorKind, SshAccess};
@@ -22,7 +24,15 @@ pub(crate) enum Job {
         limits: Limits,
         cancel: CancelToken,
         on_error: Option<String>,
+        /// Belongs to a transaction opened by an earlier job (also COMMIT/ROLLBACK).
+        in_tx: bool,
     },
+}
+
+impl Job {
+    fn in_tx(&self) -> bool {
+        matches!(self, Job::Execute { in_tx: true, .. })
+    }
 }
 
 /// Result of one statement.
@@ -43,6 +53,11 @@ pub(crate) enum Answer {
     Ddl(String),
     Statements(Vec<StmtResult>),
     Failed(DriverError),
+    /// The connection was lost and is open again (`tx_lost`: with an open transaction).
+    Reconnected {
+        info: ServerInfo,
+        tx_lost: bool,
+    },
 }
 
 pub(crate) struct Worker {
@@ -89,6 +104,10 @@ impl Worker {
     }
 }
 
+/// Before a job after this much idle time the connection is checked with a ping: servers,
+/// firewalls and NAT drop idle connections. A dead one is replaced before anything is sent.
+pub(crate) const IDLE_CHECK: Duration = Duration::from_secs(60);
+
 fn run(
     cfg: ConnConfig,
     secret: Option<String>,
@@ -96,24 +115,121 @@ fn run(
     jobs: Receiver<(u64, Job)>,
     answers: Sender<(u64, Answer)>,
 ) {
-    let mut conn: Box<dyn Connection> = match dbcraft_driver::connect_with(&cfg, secret.as_deref(), &ssh) {
+    // The secrets stay in this thread to connect again after the connection was lost.
+    let secret = Zeroizing::new(secret.unwrap_or_default());
+    let has_secret = !secret.is_empty();
+    let connect = || {
+        let pw = if has_secret { Some(secret.as_str()) } else { None };
+        dbcraft_driver::connect_with(&cfg, pw, &ssh)
+    };
+    serve(connect, IDLE_CHECK, &jobs, &answers);
+}
+
+/// The worker loop. Rules for a lost connection (KONZEPT 4.1): never run a statement twice.
+/// - Found dead before a job (ping after idle time, or lost during the previous job): connect
+///   again, then run the job, because nothing of it was sent yet. If the job belongs to a
+///   transaction opened earlier, that transaction is gone: the job is not run.
+/// - Lost during a job: the job's error says so; whether the server ran the statement is not
+///   known. The next job connects again.
+/// - Connecting again fails: the job fails, the worker ends (the engine shows "connection
+///   lost"; the next action connects anew).
+fn serve(
+    mut connect: impl FnMut() -> dbcraft_driver::Result<Box<dyn Connection>>,
+    idle_check: Duration,
+    jobs: &Receiver<(u64, Job)>,
+    answers: &Sender<(u64, Answer)>,
+) {
+    let mut conn = match connect() {
         Ok(c) => c,
         Err(e) => {
             let _ = answers.send((0, Answer::ConnectFailed(e)));
             return;
         }
     };
-    drop(secret);
-    drop(ssh);
     if answers.send((0, Answer::Connected(conn.info().clone()))).is_err() {
         return;
     }
+    let mut last = Instant::now();
+    let mut broken = false;
     // Ends when the session drops its sender (disconnect) or stops listening.
     while let Ok((req, job)) = jobs.recv() {
-        let answer = handle(conn.as_mut(), job);
+        if !broken && last.elapsed() >= idle_check && conn.ping().is_err() {
+            broken = true;
+        }
+        if broken {
+            match connect() {
+                Ok(c) => {
+                    conn = c;
+                    broken = false;
+                    let tx_lost = job.in_tx();
+                    let info = conn.info().clone();
+                    if answers.send((0, Answer::Reconnected { info, tx_lost })).is_err() {
+                        return;
+                    }
+                    if tx_lost {
+                        let e = DriverError::new(
+                            ErrorKind::Connect,
+                            dbcraft_i18n::tr(
+                                "The connection was lost and the open transaction with it (the server rolled it back). Nothing was run; DBCraft is connected again.",
+                            ),
+                        );
+                        if answers.send((req, Answer::Failed(e))).is_err() {
+                            return;
+                        }
+                        last = Instant::now();
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    let _ = answers.send((req, Answer::Failed(e.clone())));
+                    let _ = answers.send((0, Answer::ConnectFailed(e)));
+                    return;
+                }
+            }
+        }
+        let mut answer = handle(conn.as_mut(), job);
+        if lost_connection(&answer) && conn.ping().is_err() {
+            broken = true;
+            mark_lost(&mut answer);
+        }
+        last = Instant::now();
         if answers.send((req, answer)).is_err() {
             return;
         }
+    }
+}
+
+/// An error that may mean the connection is gone (checked with a ping afterwards).
+fn lost_connection(a: &Answer) -> bool {
+    match a {
+        Answer::Failed(e) => e.kind == ErrorKind::Connect,
+        Answer::Statements(list) => list
+            .iter()
+            .any(|s| s.outcome.as_ref().is_err_and(|e| e.kind == ErrorKind::Connect)),
+        _ => false,
+    }
+}
+
+/// Say in the error that the connection was lost and what that means.
+fn mark_lost(a: &mut Answer) {
+    let note = dbcraft_i18n::tr(
+        "Connection lost: whether the server ran the statement is unknown. DBCraft connects again for the next action and repeats nothing.",
+    );
+    let add = |e: &mut DriverError| {
+        if e.kind == ErrorKind::Connect {
+            e.message = format!("{} — {note}", e.message);
+        }
+    };
+    match a {
+        Answer::Failed(e) => add(e),
+        Answer::Statements(list) => {
+            for s in list {
+                if let Err(e) = &mut s.outcome {
+                    add(e);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -130,6 +246,7 @@ fn handle(conn: &mut dyn Connection, job: Job) -> Answer {
             limits,
             cancel,
             on_error,
+            in_tx: _,
         } => {
             let mut out = Vec::new();
             for (sql, params) in statements {
@@ -220,11 +337,145 @@ mod tests {
             limits: Limits::default(),
             cancel: CancelToken::new(),
             on_error: Some("ROLLBACK".into()),
+            in_tx: false,
         };
         let sqls: Vec<String> = match handle(&mut c, job) {
             Answer::Statements(list) => list.into_iter().map(|s| s.sql).collect(),
             _ => Vec::new(),
         };
         assert_eq!(sqls, vec!["START TRANSACTION", "DELETE x", "UPDATE y", "ROLLBACK"]);
+    }
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// A connection that can be "cut": then every call fails like a dead socket.
+    struct Cuttable {
+        info: ServerInfo,
+        cut: Arc<AtomicBool>,
+        /// Statements the "server" received.
+        ran: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Cuttable {
+        fn check(&self) -> Result<()> {
+            if self.cut.load(Ordering::SeqCst) {
+                Err(DriverError::new(ErrorKind::Connect, "broken pipe"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl Connection for Cuttable {
+        fn info(&self) -> &ServerInfo {
+            &self.info
+        }
+        fn databases(&mut self) -> Result<Vec<String>> {
+            self.check().map(|()| vec!["d".into()])
+        }
+        fn schemas(&mut self, _: &str) -> Result<Vec<String>> {
+            self.check().map(|()| vec![])
+        }
+        fn objects(&mut self, _: &str, _: &str) -> Result<ObjectList> {
+            self.check().map(|()| ObjectList::default())
+        }
+        fn describe(&mut self, p: &ObjectPath) -> Result<TableInfo> {
+            Err(DriverError::new(ErrorKind::NotFound, p.qualified()))
+        }
+        fn ddl(&mut self, p: &ObjectPath) -> Result<String> {
+            Err(DriverError::new(ErrorKind::NotFound, p.qualified()))
+        }
+        fn execute(&mut self, _: &str, sql: &str, _: &[Value], _: &Limits, _: &CancelToken) -> Result<Outcome> {
+            self.check()?;
+            // The connection dies while this statement runs.
+            if sql.starts_with("CUT") {
+                self.cut.store(true, Ordering::SeqCst);
+                return Err(DriverError::new(ErrorKind::Connect, "connection reset"));
+            }
+            if let Ok(mut r) = self.ran.lock() {
+                r.push(sql.to_string());
+            }
+            Ok(Outcome::Ok)
+        }
+        fn ping(&mut self) -> Result<()> {
+            self.check()
+        }
+    }
+
+    fn exec_job(sql: &str, in_tx: bool) -> Job {
+        Job::Execute {
+            db: "d".into(),
+            statements: vec![(sql.to_string(), Vec::new())],
+            limits: Limits::default(),
+            cancel: CancelToken::new(),
+            on_error: None,
+            in_tx,
+        }
+    }
+
+    /// Lost connections: reconnect before the next job, never repeat, never run a statement of
+    /// a lost transaction on the new connection.
+    #[test]
+    fn lost_connections_are_replaced_without_repeating_anything() {
+        let connects = Arc::new(AtomicUsize::new(0));
+        let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cut = Arc::new(AtomicBool::new(false));
+        let (job_tx, job_rx) = mpsc::channel();
+        let (ans_tx, ans_rx) = mpsc::channel();
+        let (c2, r2, cut2) = (connects.clone(), ran.clone(), cut.clone());
+        let t = std::thread::spawn(move || {
+            let connect = || -> Result<Box<dyn Connection>> {
+                c2.fetch_add(1, Ordering::SeqCst);
+                // Each new connection works again.
+                cut2.store(false, Ordering::SeqCst);
+                Ok(Box::new(Cuttable {
+                    info: ServerInfo {
+                        version: "test".into(),
+                        tls: None,
+                        tls_verified: false,
+                        demo: true,
+                    },
+                    cut: cut2.clone(),
+                    ran: r2.clone(),
+                }))
+            };
+            // Idle check at once: every job pings first.
+            serve(connect, Duration::ZERO, &job_rx, &ans_tx);
+        });
+        let next = || ans_rx.recv_timeout(Duration::from_secs(5)).ok();
+        assert!(matches!(next(), Some((0, Answer::Connected(_)))));
+
+        // 1: dead while idle: the ping notices, reconnect, then the job runs once.
+        cut.store(true, Ordering::SeqCst);
+        let _ = job_tx.send((1, exec_job("UPDATE a", false)));
+        assert!(matches!(next(), Some((0, Answer::Reconnected { tx_lost: false, .. }))));
+        assert!(matches!(next(), Some((1, Answer::Statements(_)))));
+        // 1b: lost while the statement runs: the error says so; not repeated.
+        let _ = job_tx.send((11, exec_job("CUT b", false)));
+        let noted = matches!(next(), Some((11, Answer::Statements(list)))
+            if list.iter().any(|s| s.outcome.as_ref().is_err_and(|e| e.message.contains("repeats nothing"))));
+        assert!(noted, "the error must say that the connection was lost");
+        // The next job reconnects first.
+        let _ = job_tx.send((12, exec_job("SELECT 0", false)));
+        assert!(matches!(next(), Some((0, Answer::Reconnected { tx_lost: false, .. }))));
+        assert!(matches!(next(), Some((12, Answer::Statements(_)))));
+        // 2: dead while idle, job inside a transaction: reconnect, job not run.
+        cut.store(true, Ordering::SeqCst);
+        let _ = job_tx.send((2, exec_job("COMMIT", true)));
+        assert!(matches!(next(), Some((0, Answer::Reconnected { tx_lost: true, .. }))));
+        assert!(matches!(next(), Some((2, Answer::Failed(e))) if e.message.contains("transaction")));
+        // 3: a normal job afterwards runs on the new connection.
+        let _ = job_tx.send((3, exec_job("SELECT 1", false)));
+        assert!(matches!(next(), Some((3, Answer::Statements(_)))));
+        drop(job_tx);
+        let _ = t.join();
+        let ran = ran.lock().map(|r| r.clone()).unwrap_or_default();
+        assert_eq!(
+            ran,
+            vec!["UPDATE a".to_string(), "SELECT 0".into(), "SELECT 1".into()],
+            "UPDATE once, CUT never arrived, COMMIT never ran"
+        );
+        assert_eq!(connects.load(Ordering::SeqCst), 4);
     }
 }

@@ -1026,4 +1026,31 @@ pub const TABLE: &[(&str, &str)] = &[
         "Give the fingerprint as SHA256:… (connect once to see it)",
         "Fingerabdruck als SHA256:… angeben (einmal verbinden, dann wird er angezeigt)",
     ),
+    (
+        "A transaction is open on this connection; commit or roll it back first",
+        "Auf dieser Verbindung ist eine Transaktion offen; zuerst bestätigen oder zurückrollen",
+    ),
+    (
+        "Connection lost: whether the server ran the statement is unknown. DBCraft connects again for the next action and repeats nothing.",
+        "Verbindung verloren: Ob der Server die Anweisung ausgeführt hat, ist unbekannt. DBCraft verbindet sich bei der nächsten Aktion neu und wiederholt nichts.",
+    ),
+    ("Reconnect", "Neu verbinden"),
+    (
+        "Seconds to wait when connecting (SSH and database)",
+        "Sekunden Wartezeit beim Verbinden (SSH und Datenbank)",
+    ),
+    (
+        "The connection was lost and the open transaction with it (the server rolled it back). Nothing was run; DBCraft is connected again.",
+        "Die Verbindung ist abgerissen und mit ihr die offene Transaktion (der Server hat sie zurückgerollt). Nichts wurde ausgeführt; DBCraft ist wieder verbunden.",
+    ),
+    ("Wait", "Warten"),
+    ("s", "s"),
+    (
+        "{name}: the connection was lost and has been opened again.",
+        "{name}: Die Verbindung war abgerissen und ist wieder offen.",
+    ),
+    (
+        "{name}: the connection was lost; the open transaction was rolled back by the server. Connected again.",
+        "{name}: Die Verbindung war abgerissen; die offene Transaktion hat der Server zurückgerollt. Wieder verbunden.",
+    ),
 ];

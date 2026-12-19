@@ -1281,3 +1281,80 @@ fn ssh_tunnel_asks_for_host_key_and_password() -> T {
     assert_eq!(srv.logins.load(std::sync::atomic::Ordering::SeqCst), 1);
     Ok(())
 }
+
+/// The server drops a session (here: KILL from outside): the statement reports the lost
+/// connection, the next one runs on a new connection; an open transaction is reported lost
+/// and its COMMIT is not sent to the new connection.
+#[test]
+fn mysql_lost_connections_are_opened_again_without_repeating() -> T {
+    let Some((cfg, pass, db)) = mysql_target()? else {
+        return Ok(());
+    };
+    let mut killer = dbcraft_driver::connect(&cfg, Some(&pass)).map_err(|e| e.message)?;
+    let mut s = Session::new();
+    exec(&mut s, "conn.save", json!({"config": cfg, "password": pass}))?;
+    let a = exec(&mut s, "session.new", json!({"conn": 1}))?["session"].clone();
+    let q = |sql: &str| json!({"conn": 1, "session": a, "db": db, "sql": sql});
+    let id_of = |s: &mut Session| -> Result<i64, String> {
+        match rows_of(run(s, "query.run", q("SELECT CONNECTION_ID()"))?)?
+            .first()
+            .and_then(|r| r.first())
+        {
+            Some(Value::UInt(n)) => i64::try_from(*n).map_err(|e| e.to_string()),
+            Some(Value::Int(n)) => Ok(*n),
+            other => Err(format!("connection id: {other:?}")),
+        }
+    };
+    let kill = |k: &mut Box<dyn dbcraft_driver::Connection>, id: i64| {
+        k.execute(
+            "",
+            &format!("KILL {id}"),
+            &[],
+            &dbcraft_core::Limits::default(),
+            &dbcraft_driver::CancelToken::new(),
+        )
+        .map(|_| ())
+        .map_err(|e| e.message)
+    };
+
+    // Lost while idle: the next statement fails and says so; nothing is repeated.
+    let first = id_of(&mut s)?;
+    kill(&mut killer, first)?;
+    let lost = statements(run(&mut s, "query.run", q("SELECT 1"))?)?;
+    assert!(
+        lost.iter().any(|st| st
+            .outcome
+            .as_ref()
+            .is_err_and(|e| e.message.contains("repeats nothing"))),
+        "{lost:?}"
+    );
+    // The next statement runs on a new connection.
+    let second = id_of(&mut s)?;
+    assert_ne!(first, second);
+    assert!(
+        s.events
+            .iter()
+            .any(|e| matches!(e, crate::Event::Notice(m) if m.contains("opened again")))
+    );
+
+    // With an open transaction: lost, reported, COMMIT not sent.
+    let mut upd = q("UPDATE customers SET balance = balance WHERE id = 1");
+    upd["autocommit"] = json!(false);
+    run(&mut s, "query.run", upd)?;
+    assert_eq!(s.open_tx.get(&(1, a.as_u64().unwrap_or(0) as u32)), Some(&true));
+    kill(&mut killer, second)?;
+    // The UPDATE itself is part of the transaction: a statement in it fails at once.
+    let _ = run(&mut s, "query.run", q("SELECT 2"));
+    let commit = exec(&mut s, "tx.commit", json!({"conn": 1, "session": a, "db": db}))?;
+    let req = commit["request"].as_u64().unwrap_or(0);
+    let state = s.wait(req, WAIT).map_err(|e| e.0)?.clone();
+    assert!(
+        matches!(&state, ReqState::Failed(m) if m.contains("transaction")),
+        "{state:?}"
+    );
+    assert_eq!(s.open_tx.get(&(1, a.as_u64().unwrap_or(0) as u32)), Some(&false));
+    // And the connection works again.
+    let third = id_of(&mut s)?;
+    assert_ne!(third, second);
+    Ok(())
+}

@@ -949,7 +949,14 @@ impl App {
                 resp.context_menu(|ui| {
                     ui.set_min_width(220.0);
                     let ids: &[&'static str] = if online {
-                        &["query.new", "db.new", "-", "conn.edit", "conn.disconnect"]
+                        &[
+                            "query.new",
+                            "db.new",
+                            "-",
+                            "conn.edit",
+                            "conn.reconnect",
+                            "conn.disconnect",
+                        ]
                     } else {
                         &["conn.connect", "-", "conn.edit"]
                     };

@@ -137,6 +137,11 @@ pub trait Connection: Send {
     ) -> Vec<Result<Outcome>> {
         vec![self.execute(db, sql, params, limits, cancel)]
     }
+
+    /// Is the connection still alive? A short round trip; `Err` = gone (connect again).
+    fn ping(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Open a connection without SSH secrets. `secret` is the password (never logged, never
@@ -215,5 +220,11 @@ impl Connection for Tunneled {
         cancel: &CancelToken,
     ) -> Vec<Result<Outcome>> {
         self.inner.execute_all(db, sql, params, limits, cancel)
+    }
+    fn ping(&mut self) -> Result<()> {
+        if !self._tunnel.is_alive() {
+            return Err(DriverError::new(ErrorKind::Connect, "SSH tunnel closed"));
+        }
+        self.inner.ping()
     }
 }

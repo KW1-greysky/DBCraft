@@ -979,6 +979,192 @@ fn mysql_engine_end_to_end() -> T {
     Ok(())
 }
 
+/// Connection settings and password from `DBCRAFT_TEST_MSSQL` (see `script/test-mssql.sh`).
+fn mssql_target() -> Result<Option<(dbcraft_core::ConnConfig, String, String)>, String> {
+    let Some(url) = std::env::var("DBCRAFT_TEST_MSSQL").ok() else {
+        eprintln!("skipped: DBCRAFT_TEST_MSSQL is not set (script/test-mssql.sh test)");
+        return Ok(None);
+    };
+    let rest = url.strip_prefix("mssql://").ok_or("bad url")?;
+    let (auth, hostpart) = rest.rsplit_once('@').ok_or("bad url")?;
+    let (user, pass) = auth.split_once(':').ok_or("bad url")?;
+    let (hostport, db) = hostpart.split_once('/').ok_or("bad url")?;
+    let (host, port) = hostport.split_once(':').ok_or("bad url")?;
+    let mut cfg = dbcraft_core::ConnConfig::new(0, "Test", dbcraft_core::DbKind::MsSql, host, user);
+    cfg.port = port.parse().map_err(|_| "bad port")?;
+    cfg.database = db.into();
+    cfg.tls = dbcraft_core::TlsMode::Required;
+    Ok(Some((cfg, pass.to_string(), db.to_string())))
+}
+
+/// End to end against a real SQL Server (runs only with `DBCRAFT_TEST_MSSQL`): grid pages and
+/// changes with schemas, identity and NULL, GO scripts with several results, the plan, DDL
+/// behind an open transaction (lock limit, reset afterwards) and cancelling.
+#[test]
+fn mssql_engine_end_to_end() -> T {
+    let Some((cfg, pass, db)) = mssql_target()? else {
+        return Ok(());
+    };
+    let db = db.as_str();
+    let mut s = Session::new();
+    exec(&mut s, "conn.save", json!({"config": cfg, "password": pass}))?;
+    exec(&mut s, "conn.connect", json!({"conn": 1}))?;
+    s.settle(WAIT);
+    assert!(matches!(s.conn_state(1), ConnState::Open(i) if i.tls.is_some() && !i.tls_verified && !i.demo));
+    run(&mut s, "schema.databases", json!({"conn": 1}))?;
+    assert!(s.cache.databases.get(&1).is_some_and(|d| d.iter().any(|x| x == db)));
+    let q = |sql: &str| json!({"conn": 1, "db": db, "sql": sql});
+
+    // Grid: pages, an update with NULL, an insert that leaves identity and defaults to the server.
+    let customers = json!({"conn": 1, "db": db, "schema": "dbo", "table": "customers"});
+    run(&mut s, "table.describe", customers.clone())?;
+    let mut p = customers.clone();
+    p["pageSize"] = json!(2);
+    let page = statements(run(&mut s, "data.page", p)?)?;
+    assert!(
+        matches!(&page[..], [st] if matches!(&st.outcome, Ok(Outcome::Rows(r)) if r.rows.len() == 2)),
+        "{page:?}"
+    );
+    let mut p = customers.clone();
+    p["changes"] = json!({"updates": [{"key": {"id": 2}, "set": {"balance": "7.77", "note": null}}],
+                          "inserts": [{"email": "neu@example.org", "name": "Neu"}]});
+    let list = statements(run(&mut s, "data.apply", p)?)?;
+    assert!(list.iter().all(|st| st.outcome.is_ok()), "{list:?}");
+    let row = rows_of(run(
+        &mut s,
+        "query.run",
+        q("SELECT balance, note FROM dbo.customers WHERE id = 2"),
+    )?)?;
+    assert_eq!(row, vec![vec![Value::Dec("7.77".into()), Value::Null]]);
+    let row = rows_of(run(
+        &mut s,
+        "query.run",
+        q(
+            "SELECT CAST(CASE WHEN id > 3 THEN 1 ELSE 0 END AS int), balance FROM dbo.customers WHERE email = N'neu@example.org'",
+        ),
+    )?)?;
+    assert_eq!(row, vec![vec![Value::Int(1), Value::Dec("0.00".into())]]);
+    run(
+        &mut s,
+        "query.run",
+        q("DELETE FROM dbo.customers WHERE email = N'neu@example.org'; \
+           UPDATE dbo.customers SET balance = 0.00, note = N'Grüße, „Zitat“ & ''Apostroph''' WHERE id = 2"),
+    )?;
+    // Another schema.
+    let orders = json!({"conn": 1, "db": db, "schema": "sales", "table": "orders"});
+    run(&mut s, "table.describe", orders.clone())?;
+    let mut p = orders.clone();
+    p["changes"] = json!({"updates": [{"key": {"id": 2}, "set": {"total": "6.50"}}]});
+    let list = statements(run(&mut s, "data.apply", p)?)?;
+    assert!(list.iter().all(|st| st.outcome.is_ok()), "{list:?}");
+    let row = rows_of(run(
+        &mut s,
+        "query.run",
+        q("SELECT total FROM sales.orders WHERE id = 2"),
+    )?)?;
+    assert_eq!(row, vec![vec![Value::Dec("6.5000".into())]]);
+    run(
+        &mut s,
+        "query.run",
+        q("UPDATE sales.orders SET total = 5.00 WHERE id = 2"),
+    )?;
+
+    // A script with GO: variables live in their batch, every result comes back.
+    let list = statements(run(
+        &mut s,
+        "query.run",
+        q(
+            "DECLARE @n int = 2;\nSELECT @n AS n;\nSELECT 3 AS m\nGO\nSELECT 4 AS k;\nUPDATE sales.orders SET total = total WHERE id < 3",
+        ),
+    )?)?;
+    let kinds: Vec<String> = list
+        .iter()
+        .map(|st| match &st.outcome {
+            Ok(Outcome::Rows(r)) => format!("rows {:?}", r.rows),
+            Ok(Outcome::Affected { rows }) => format!("affected {rows}"),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["rows [[Int(2)]]", "rows [[Int(3)]]", "rows [[Int(4)]]", "affected 2"],
+        "{list:?}"
+    );
+    // The estimated plan comes as rows.
+    let mut p = q("SELECT * FROM dbo.customers WHERE id = 1");
+    p["explain"] = json!(true);
+    let list = statements(run(&mut s, "query.run", p)?)?;
+    assert!(
+        list.iter()
+            .any(|st| matches!(&st.outcome, Ok(Outcome::Rows(r)) if r.columns.iter().any(|c| c == "StmtText"))),
+        "{list:?}"
+    );
+
+    // DDL behind another session's open transaction gives up after the lock limit; afterwards
+    // the main connection waits for locks as before (limit reset).
+    let _ = run(&mut s, "query.run", q("DROP TABLE IF EXISTS dbo.dbc_lock"));
+    run(
+        &mut s,
+        "query.run",
+        q("CREATE TABLE dbo.dbc_lock (id int PRIMARY KEY, a int NULL)"),
+    )?;
+    let tab = exec(&mut s, "session.new", json!({"conn": 1}))?["session"].clone();
+    let mut p = q("INSERT INTO dbo.dbc_lock VALUES (1, 1)");
+    p["session"] = tab.clone();
+    p["autocommit"] = json!(false);
+    run(&mut s, "query.run", p)?;
+    let table = json!({"conn": 1, "db": db, "schema": "dbo", "table": "dbc_lock"});
+    run(&mut s, "table.describe", table.clone())?;
+    let t = s
+        .table(1, &ObjectPath::new(db, "dbo", "dbc_lock"))
+        .cloned()
+        .ok_or("described")?;
+    let mut d = dbcraft_core::TableDesign::from_table(&t);
+    if let Some(c) = d.columns.iter_mut().find(|c| c.column.name == "a") {
+        c.column.ty = "bigint".into();
+    }
+    let mut p = table.clone();
+    p["design"] = serde_json::to_value(&d).map_err(|e| e.to_string())?;
+    let started = std::time::Instant::now();
+    let list = statements(run(&mut s, "table.alter", p.clone())?)?;
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert!(
+        list.iter().any(|st| st
+            .outcome
+            .as_ref()
+            .is_err_and(|e| e.message.to_lowercase().contains("lock"))),
+        "{list:?}"
+    );
+    assert!(
+        !list.iter().any(|st| st.sql.starts_with("SET LOCK_TIMEOUT")),
+        "the engine's own statements are not shown: {list:?}"
+    );
+    let limit = rows_of(run(&mut s, "query.run", q("SELECT @@LOCK_TIMEOUT"))?)?;
+    assert_eq!(limit, vec![vec![Value::Int(-1)]], "reset after the failed DDL");
+    exec(&mut s, "tx.rollback", json!({"conn": 1, "session": tab}))?;
+    s.settle(WAIT);
+    run(&mut s, "table.describe", table.clone())?;
+    let list = statements(run(&mut s, "table.alter", p)?)?;
+    assert!(list.iter().all(|st| st.outcome.is_ok()), "{list:?}");
+    let limit = rows_of(run(&mut s, "query.run", q("SELECT @@LOCK_TIMEOUT"))?)?;
+    assert_eq!(limit, vec![vec![Value::Int(-1)]], "reset after the DDL");
+    run(&mut s, "query.run", q("DROP TABLE dbo.dbc_lock"))?;
+
+    // Cancel a slow statement in a query tab; the tab goes on afterwards.
+    let mut p = q("WAITFOR DELAY '00:00:20'");
+    p["session"] = tab.clone();
+    let slow = exec(&mut s, "query.run", p)?["request"].as_u64().unwrap_or(0);
+    std::thread::sleep(Duration::from_millis(300));
+    let start = std::time::Instant::now();
+    exec(&mut s, "query.cancel", json!({"request": slow}))?;
+    s.wait(slow, WAIT).map_err(|e| e.0)?;
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+    let mut p = q("SELECT 5");
+    p["session"] = tab.clone();
+    assert_eq!(rows_of(run(&mut s, "query.run", p)?)?, vec![vec![Value::Int(5)]]);
+    Ok(())
+}
+
 #[test]
 fn cancelling_marks_the_request() -> T {
     let mut s = demo::session();

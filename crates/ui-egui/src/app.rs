@@ -369,6 +369,28 @@ pub enum ConnSection {
     Agents,
 }
 
+/// What the SSH tunnel asks for: the password, or the passphrase of the key file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SshAsk {
+    pub passphrase: bool,
+    /// The last one was not accepted.
+    pub wrong: bool,
+}
+
+/// An SSH host key to confirm (`expected` = the key trusted so far, when it changed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostKeyAsk {
+    /// Connection to open afterwards; 0 = a connection test (run it again by hand).
+    pub conn: ConnId,
+    pub host: String,
+    pub port: u16,
+    pub key_type: String,
+    pub fingerprint: String,
+    pub expected: Option<String>,
+    /// Changed key: "I have checked the new key" must be ticked.
+    pub checked: bool,
+}
+
 /// The connection dialog's fields (text as typed; converted on save).
 pub struct ConnForm {
     pub editing: Option<ConnId>,
@@ -391,6 +413,11 @@ pub struct ConnForm {
     pub ssh_user: String,
     pub ssh_auth: SshAuth,
     pub ssh_key: String,
+    /// SSH password or key passphrase (empty when editing = unchanged).
+    pub ssh_secret: String,
+    pub save_ssh_secret: bool,
+    /// Seconds to wait when connecting (empty = default).
+    pub timeout: String,
     pub agent: AgentAccess,
     pub agent_login: String,
     pub redact: String,
@@ -424,6 +451,9 @@ impl ConnForm {
             ssh_user: String::new(),
             ssh_auth: SshAuth::Key,
             ssh_key: "~/.ssh/id_ed25519".into(),
+            ssh_secret: String::new(),
+            save_ssh_secret: true,
+            timeout: dbcraft_core::DEFAULT_CONNECT_TIMEOUT.to_string(),
             agent: AgentAccess::None,
             agent_login: String::new(),
             redact: dbcraft_core::default_redact().join(", "),
@@ -462,6 +492,7 @@ impl ConnForm {
             } else {
                 ssh.key_file
             },
+            timeout: c.connect_wait().as_secs().to_string(),
             agent: c.agent,
             agent_login: c.agent_login.clone(),
             redact: c.redact.join(", "),
@@ -492,6 +523,11 @@ impl ConnForm {
             auth: self.ssh_auth,
             key_file: self.ssh_key.trim().into(),
         });
+        // The default is not written: a later default change applies to it.
+        c.connect_timeout = match self.timeout.trim().parse::<u32>() {
+            Ok(n) if n != dbcraft_core::DEFAULT_CONNECT_TIMEOUT => n.clamp(1, 300),
+            _ => 0,
+        };
         c.agent = self.agent;
         c.agent_login = self.agent_login.trim().into();
         c.redact = self
@@ -559,11 +595,21 @@ pub enum Dialog {
         header: bool,
     },
     About,
-    /// The engine needs a password for this connection.
+    /// The engine needs a password for this connection (`ssh`: for its SSH tunnel).
     Password {
         conn: ConnId,
         password: String,
         save: bool,
+        ssh: Option<SshAsk>,
+    },
+    /// An SSH server shows a key that is not trusted yet, or another key than before.
+    HostKey(Box<HostKeyAsk>),
+    /// Production: statements of a query tab that may write, to confirm before they run.
+    ConfirmRun {
+        tab: usize,
+        params: Json,
+        statements: Vec<String>,
+        checked: bool,
     },
     /// The password is in the locked vault.
     VaultUnlock {
@@ -732,6 +778,8 @@ pub struct App {
     pub bottom_tab: BottomTab,
     pub jobs: Vec<Job>,
     pub dialog: Option<Dialog>,
+    /// Connection dialog put aside while a host key is confirmed (its test hit a new key).
+    pub parked_form: Option<Box<ConnForm>>,
     pub palette: Option<Palette>,
     pub notice: Option<(String, f64)>,
     pub now: f64,
@@ -756,6 +804,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     u("conn.edit", "Edit connection…", None),
     u("conn.connect", "Connect", None),
     u("conn.disconnect", "Disconnect", None),
+    u("conn.reconnect", "Reconnect", None),
     u("query.new", "New query", Some("Ctrl+T")),
     u("query.run", "Run statement at cursor", Some("Ctrl+Enter")),
     u("query.runAll", "Run all", Some("Ctrl+Shift+Enter")),
@@ -906,6 +955,7 @@ impl App {
             bottom_tab: BottomTab::Jobs,
             jobs: Vec::new(),
             dialog: None,
+            parked_form: None,
             palette: None,
             notice: None,
             now: 0.0,
@@ -1031,6 +1081,12 @@ impl App {
             "conn.edit" => sel_conn.is_some(),
             "conn.connect" => sel_conn.is_some_and(|c| !self.s.is_open(c)),
             "conn.disconnect" => sel_conn.is_some_and(|c| self.s.is_open(c)),
+            "conn.reconnect" => sel_conn.is_some_and(|c| {
+                matches!(
+                    self.s.conn_state(c),
+                    dbcraft_engine::ConnState::Open(_) | dbcraft_engine::ConnState::Failed(_)
+                )
+            }),
             "query.new" => !self.s.conns.is_empty(),
             "query.run" | "query.runAll" | "query.explain" | "query.complete" => query && !running,
             "query.stop" => running,
@@ -1072,6 +1128,14 @@ impl App {
             "conn.disconnect" => {
                 if let Some(i) = self.selected_conn() {
                     self.guarded(AfterUnsaved::Disconnect(i));
+                }
+            }
+            "conn.reconnect" => {
+                if let Some(i) = self.selected_conn() {
+                    self.retry_loads(i);
+                    if self.exec("conn.reconnect", json!({"conn": i})).is_some() {
+                        self.expanded.insert(format!("c/{i}"));
+                    }
                 }
             }
             "query.new" => {
@@ -1917,14 +1981,44 @@ impl App {
             "conn": q.conn, "session": q.session, "db": q.db, "sql": sql, "all": all, "cursor": q.cursor,
             "explain": explain, "autocommit": q.autocommit, "maxRows": q.max_rows,
         });
-        match self.s.execute("query.run", &p) {
+        // Production: statements that may write are shown and confirmed first (KONZEPT 4.7).
+        let (conn, cursor) = (q.conn, q.cursor);
+        if let Some(c) = self.conn(conn)
+            && c.production
+        {
+            let d = if c.kind == DbKind::MsSql {
+                dbcraft_sql::Dialect::MsSql
+            } else {
+                dbcraft_sql::Dialect::MySql
+            };
+            let writing: Vec<String> = dbcraft_engine::cmd::query_statements(&sql, d, all, cursor)
+                .into_iter()
+                .filter(|st| dbcraft_engine::cmd::writes(st, d, explain))
+                .map(|st| st.trim().to_string())
+                .collect();
+            if !writing.is_empty() {
+                self.dialog = Some(Dialog::ConfirmRun {
+                    tab: self.active,
+                    params: p,
+                    statements: writing,
+                    checked: false,
+                });
+                return;
+            }
+        }
+        self.send_query(self.active, &p);
+    }
+
+    /// Run `query.run` for the active query tab and remember the request.
+    pub fn send_query(&mut self, tab: usize, p: &Json) {
+        match self.s.execute("query.run", p) {
             Ok(r) => {
-                if let Some(Tab::Query(q)) = self.tabs.get_mut(self.active) {
+                if let Some(Tab::Query(q)) = self.tabs.get_mut(tab) {
                     q.req = r.get("request").and_then(Json::as_u64);
                 }
             }
             Err(e) => {
-                if let Some(Tab::Query(q)) = self.tabs.get_mut(self.active) {
+                if let Some(Tab::Query(q)) = self.tabs.get_mut(tab) {
                     q.results.clear();
                     q.result_tab = 0;
                     q.messages = vec![(MsgKind::Info, e.0)];

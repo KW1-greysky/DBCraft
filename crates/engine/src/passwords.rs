@@ -19,6 +19,19 @@ pub(crate) fn account(c: &ConnConfig) -> String {
     format!("{kind}://{}@{}:{}", c.user.trim(), c.host.trim(), c.port)
 }
 
+/// Account of the SSH secret: the password under `ssh://user@host:port`, a key passphrase
+/// under `sshkey://<key file>`; the agent needs none.
+pub(crate) fn ssh_account(s: &dbcraft_core::SshConfig) -> Option<String> {
+    match s.auth {
+        dbcraft_core::SshAuth::Password => Some(format!("ssh://{}@{}:{}", s.user.trim(), s.host.trim(), s.port)),
+        dbcraft_core::SshAuth::Key => Some(format!(
+            "sshkey://{}",
+            dbcraft_driver::keys::expand_home(&s.key_file).display()
+        )),
+        dbcraft_core::SshAuth::Agent => None,
+    }
+}
+
 /// Where a password ended up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Stored {

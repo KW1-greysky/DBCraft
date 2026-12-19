@@ -88,6 +88,10 @@ impl App {
                 about(ui, t)
             } else if matches!(d, Dialog::Password { .. }) {
                 self.password_dialog(ui, t, &mut d)
+            } else if let Dialog::HostKey(h) = &mut d {
+                self.host_key_dialog(ui, t, h)
+            } else if matches!(d, Dialog::ConfirmRun { .. }) {
+                self.confirm_run_dialog(ui, t, &mut d)
             } else if matches!(d, Dialog::VaultUnlock { .. }) {
                 self.vault_unlock_dialog(ui, t, &mut d)
             } else if let Dialog::Settings(f) = &mut d {
@@ -112,6 +116,12 @@ impl App {
         }
         if matches!(outcome, Outcome::Keep) && self.dialog.is_none() {
             self.dialog = Some(d);
+        }
+        // A connection dialog put aside for a host key question comes back.
+        if self.dialog.is_none()
+            && let Some(f) = self.parked_form.take()
+        {
+            self.dialog = Some(Dialog::Connection(f));
         }
     }
 
@@ -192,9 +202,14 @@ impl App {
                             ui.add(
                                 TextEdit::singleline(&mut f.database)
                                     .hint_text(tr("optional"))
-                                    .desired_width(380.0),
+                                    .desired_width(230.0),
                             )
                             .labelled_by(l);
+                            let w = ui.label(tr("Wait")).id;
+                            ui.add(TextEdit::singleline(&mut f.timeout).desired_width(36.0))
+                                .labelled_by(w)
+                                .on_hover_text(tr("Seconds to wait when connecting (SSH and database)"));
+                            ui.label(tr("s"));
                         });
                         form_row(ui, tr("Folder"), |ui, l| {
                             ui.add(
@@ -318,11 +333,34 @@ impl App {
                                 ui.add(TextEdit::singleline(&mut f.ssh_key).desired_width(380.0)).labelled_by(l);
                             });
                         }
+                        let editing = f.editing.is_some();
+                        let secret_label = match f.ssh_auth {
+                            SshAuth::Password => Some(tr("SSH password")),
+                            SshAuth::Key => Some(tr("Passphrase")),
+                            SshAuth::Agent => None,
+                        };
+                        if let Some(label) = secret_label {
+                            let hint = match (f.ssh_auth, editing) {
+                                (_, true) => tr("unchanged"),
+                                (SshAuth::Key, false) => tr("only for encrypted keys"),
+                                _ => "",
+                            };
+                            form_row(ui, label, |ui, l| {
+                                ui.add(
+                                    TextEdit::singleline(&mut f.ssh_secret)
+                                        .password(true)
+                                        .hint_text(hint)
+                                        .desired_width(240.0),
+                                )
+                                .labelled_by(l);
+                                ui.checkbox(&mut f.save_ssh_secret, tr("Save"));
+                            });
+                        }
                     });
                     ui.add_space(10.0);
                     ui.label(widgets::muted(
                         t,
-                        tr("The database host is then resolved on the SSH server (e.g. 127.0.0.1). OpenSSH and PuTTY (.ppk) keys, host key check as in FTPCraft."),
+                        tr("Host and port on the General page are seen from the SSH server (often 127.0.0.1). OpenSSH and PuTTY (.ppk) keys; the server's host key is shown on first contact and checked afterwards."),
                     ));
                 });
             }
@@ -437,6 +475,9 @@ impl App {
                 if !f.password.is_empty() {
                     p["password"] = json!(f.password);
                 }
+                if f.ssh && !f.ssh_secret.is_empty() {
+                    p["sshSecret"] = json!(f.ssh_secret);
+                }
                 f.test_result = None;
                 match self.s.execute("conn.test", &p) {
                     Ok(r) => f.test_req = r.get("request").and_then(Json::as_u64),
@@ -469,6 +510,10 @@ impl App {
         if !f.password.is_empty() || f.editing.is_none() {
             p["password"] = json!(f.password);
             p["savePassword"] = json!(f.save_password);
+        }
+        if f.ssh && f.ssh_auth != SshAuth::Agent && !f.ssh_secret.is_empty() {
+            p["sshSecret"] = json!(f.ssh_secret);
+            p["saveSshSecret"] = json!(f.save_ssh_secret);
         }
         let Some(r) = self.exec("conn.save", p) else {
             return false;
@@ -617,24 +662,45 @@ impl App {
     }
 
     fn password_dialog(&mut self, ui: &mut Ui, t: &Tokens, d: &mut Dialog) -> Outcome {
-        let Dialog::Password { conn, password, save } = d else {
+        let Dialog::Password {
+            conn,
+            password,
+            save,
+            ssh,
+        } = d
+        else {
             return Outcome::Close;
         };
         let conn = *conn;
+        let ssh = *ssh;
         let Some(c) = self.conn(conn).cloned() else {
             return Outcome::Close;
         };
         ui.set_width(W_MEDIUM);
-        header(
-            ui,
-            t,
-            Icon::Key,
-            t.accent,
-            &trf("Password for {name}", &[("name", &c.name)]),
-        );
-        ui.label(widgets::muted(t, format!("{}@{}:{}", c.user, c.host, c.port)));
+        let (title, target, field) = match (ssh, &c.ssh) {
+            (Some(a), Some(sc)) if a.passphrase => (
+                trf("Key passphrase for {name}", &[("name", &c.name)]),
+                sc.key_file.clone(),
+                tr("Passphrase"),
+            ),
+            (Some(_), Some(sc)) => (
+                trf("SSH password for {name}", &[("name", &c.name)]),
+                format!("ssh {}@{}:{}", sc.user, sc.host, sc.port),
+                tr("SSH password"),
+            ),
+            _ => (
+                trf("Password for {name}", &[("name", &c.name)]),
+                format!("{}@{}:{}", c.user, c.host, c.port),
+                tr("Password"),
+            ),
+        };
+        header(ui, t, Icon::Key, t.accent, &title);
+        ui.label(widgets::muted(t, target));
+        if ssh.is_some_and(|a| a.wrong) {
+            ui.label(RichText::new(tr("Not accepted; please try again.")).color(t.danger));
+        }
         ui.add_space(8.0);
-        let l = ui.label(tr("Password")).id;
+        let l = ui.label(field).id;
         let r = ui
             .add(
                 TextEdit::singleline(password)
@@ -664,12 +730,169 @@ impl App {
             });
         });
         if go {
-            let p = json!({"conn": conn, "password": password.as_str(), "savePassword": *save});
+            let p = match ssh {
+                Some(_) => json!({"conn": conn, "sshSecret": password.as_str(), "saveSshSecret": *save}),
+                None => json!({"conn": conn, "password": password.as_str(), "savePassword": *save}),
+            };
             self.retry_loads(conn);
             self.exec("conn.connect", p);
             self.expanded.insert(format!("c/{conn}"));
             out = Outcome::Close;
         }
+        out
+    }
+
+    /// Production: show the statements that may write and run them only after "checked".
+    /// Never by Enter; the button is red.
+    fn confirm_run_dialog(&mut self, ui: &mut Ui, t: &Tokens, d: &mut Dialog) -> Outcome {
+        let Dialog::ConfirmRun {
+            tab,
+            params,
+            statements,
+            checked,
+        } = d
+        else {
+            return Outcome::Close;
+        };
+        let conn = params
+            .get("conn")
+            .and_then(Json::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let Some(c) = self.conn(conn).cloned() else {
+            return Outcome::Close;
+        };
+        let dialect = if c.kind == dbcraft_core::DbKind::MsSql {
+            Dialect::MsSql
+        } else {
+            Dialect::MySql
+        };
+        ui.set_width(W_WIDE);
+        header(ui, t, Icon::Warning, t.danger, tr("Run on the production database?"));
+        ui.horizontal_wrapped(|ui| {
+            widgets::badge(ui, t, tr("PRODUCTION"), t.danger);
+            ui.label(trf(
+                "{name}: these statements may change data or structure:",
+                &[("name", &c.name)],
+            ));
+        });
+        ui.add_space(8.0);
+        sql_box(ui, t, statements, dialect);
+        ui.add_space(8.0);
+        ui.checkbox(checked, tr("I have checked the statements"));
+        ui.add_space(14.0);
+        let mut out = Outcome::Keep;
+        let mut go = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_enabled_ui(*checked, |ui| widgets::danger(ui, t, tr("Run on production")))
+                    .inner
+                    .clicked()
+                {
+                    go = true;
+                }
+                if widgets::secondary(ui, t, tr("Cancel")).clicked() {
+                    out = Outcome::Close;
+                }
+            });
+        });
+        if go {
+            let mut p = params.clone();
+            p["confirmed"] = json!(true);
+            let tab = *tab;
+            self.send_query(tab, &p);
+            out = Outcome::Close;
+        }
+        out
+    }
+
+    /// First contact with an SSH server, or its key changed: show the fingerprint and trust it
+    /// only on request. A changed key needs "checked" ticked and never goes by Enter.
+    fn host_key_dialog(&mut self, ui: &mut Ui, t: &Tokens, h: &mut crate::app::HostKeyAsk) -> Outcome {
+        ui.set_width(W_WIDE);
+        let changed = h.expected.is_some();
+        let (icon, color, title) = if changed {
+            (Icon::Warning, t.danger, tr("The SSH host key has changed"))
+        } else {
+            (Icon::Lock, t.accent, tr("Unknown SSH server"))
+        };
+        header(ui, t, icon, color, title);
+        ui.label(trf(
+            "{host}:{port} shows this {kind} key:",
+            &[("host", &h.host), ("port", &h.port.to_string()), ("kind", &h.key_type)],
+        ));
+        ui.add_space(6.0);
+        let mono = |text: &str| RichText::new(text.to_string()).monospace().size(13.0);
+        egui::Frame::new()
+            .fill(t.editor_bg)
+            .stroke(egui::Stroke::new(1.0, t.border))
+            .corner_radius(t.r_small())
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(mono(&h.fingerprint));
+                if let Some(old) = &h.expected {
+                    ui.add_space(4.0);
+                    ui.label(widgets::muted(t, trf("trusted until now: {old}", &[("old", old)])));
+                }
+            });
+        ui.add_space(8.0);
+        if changed {
+            ui.horizontal_wrapped(|ui| {
+                icons::show(ui, Icon::Warning, 14.0, t.danger);
+                ui.label(
+                    RichText::new(tr(
+                        "Someone may be intercepting the connection. Trust the new key only if the server administrator confirms it (e.g. the server was reinstalled).",
+                    ))
+                    .color(t.danger),
+                );
+            });
+            ui.add_space(6.0);
+            ui.checkbox(&mut h.checked, tr("I have checked the new key"));
+        } else {
+            ui.label(widgets::muted(
+                t,
+                tr("Compare it with the fingerprint from the server administrator (ssh-keygen -lf on the server). DBCraft remembers it and checks it on every connect."),
+            ));
+        }
+        ui.add_space(14.0);
+        let mut out = Outcome::Keep;
+        let mut trust = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if h.conn == 0 {
+                    tr("Trust key")
+                } else {
+                    tr("Trust key and connect")
+                };
+                let button = if changed {
+                    ui.add_enabled_ui(h.checked, |ui| widgets::danger(ui, t, label)).inner
+                } else {
+                    widgets::primary(ui, t, label)
+                };
+                if button.clicked() {
+                    trust = true;
+                }
+                if widgets::secondary(ui, t, tr("Cancel")).clicked() {
+                    out = Outcome::Close;
+                }
+            });
+        });
+        if trust {
+            let p = json!({"host": h.host, "port": h.port, "fingerprint": h.fingerprint, "replace": changed});
+            if self.exec("ssh.trust", p).is_some() {
+                if h.conn != 0 {
+                    self.retry_loads(h.conn);
+                    self.exec("conn.connect", json!({"conn": h.conn}));
+                    self.expanded.insert(format!("c/{}", h.conn));
+                } else {
+                    self.notify(tr("Key trusted; test the connection again."));
+                }
+            }
+            out = Outcome::Close;
+        }
+        // The parked connection dialog comes back in dialogs().
         out
     }
 

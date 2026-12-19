@@ -17,6 +17,7 @@
 //! marker name that becomes [`Outcome::Affected`]).
 
 use std::borrow::Cow;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use dbcraft_core::{
@@ -126,14 +127,23 @@ fn config(cfg: &ConnConfig, secret: Option<&str>, host: &str, port: u16) -> Conf
     c
 }
 
-async fn open(c: Config) -> std::result::Result<Cl, tiberius::error::Error> {
-    let tcp = TcpStream::connect(c.get_addr()).await?;
+/// `via` = local end of an SSH tunnel; the config keeps the real host for the TLS check.
+async fn open(c: Config, via: Option<SocketAddr>) -> std::result::Result<Cl, tiberius::error::Error> {
+    let tcp = match via {
+        Some(a) => TcpStream::connect(a).await?,
+        None => TcpStream::connect(c.get_addr()).await?,
+    };
     tcp.set_nodelay(true)?;
     Client::connect(c, tcp.compat_write()).await
 }
 
 impl MsSqlConn {
     pub fn connect(cfg: &ConnConfig, secret: Option<&str>) -> Result<Self> {
+        Self::connect_via(cfg, secret, None)
+    }
+
+    /// Like [`MsSqlConn::connect`]; `via` = local end of an SSH tunnel to connect to instead.
+    pub fn connect_via(cfg: &ConnConfig, secret: Option<&str>, via: Option<SocketAddr>) -> Result<Self> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -144,19 +154,27 @@ impl MsSqlConn {
         let mut client = None;
         for _ in 0..2 {
             let c = config(cfg, secret, &target.0, target.1);
-            let r = rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), open(c)).await });
+            let r = rt.block_on(async { tokio::time::timeout(cfg.connect_wait(), open(c, via)).await });
             match r {
                 Err(_) => {
                     return Err(err(
                         ErrorKind::Connect,
-                        format!("No answer from {}:{} within 20 s", target.0, target.1),
+                        format!(
+                            "No answer from {}:{} within {} s",
+                            target.0,
+                            target.1,
+                            cfg.connect_wait().as_secs()
+                        ),
                     ));
                 }
                 Ok(Ok(cl)) => {
                     client = Some(cl);
                     break;
                 }
-                Ok(Err(tiberius::error::Error::Routing { host, port })) if target.0 == cfg.host.trim() => {
+                // Through a tunnel only the configured host is reachable: no redirect.
+                Ok(Err(tiberius::error::Error::Routing { host, port }))
+                    if via.is_none() && target.0 == cfg.host.trim() =>
+                {
                     target = (host, port);
                 }
                 Ok(Err(e)) => return Err(map_err(e)),
@@ -809,6 +827,27 @@ pub fn full_type(name: &str, max_length: i64, precision: i64, scale: i64) -> Str
 }
 
 impl Connection for MsSqlConn {
+    fn ping(&mut self) -> Result<()> {
+        let rt = &self.rt;
+        let client = self.client.as_mut().ok_or_else(|| closed(&self.broken))?;
+        let r = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                client.simple_query("SELECT 1").await?.into_results().await
+            })
+            .await
+        });
+        match r {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(map_err(e)),
+            Err(_) => {
+                // No answer: the connection is in an unknown state, give it up.
+                self.client = None;
+                self.broken = Some("No answer to a ping within 10 s".into());
+                Err(err(ErrorKind::Connect, "No answer to a ping within 10 s"))
+            }
+        }
+    }
+
     fn info(&self) -> &ServerInfo {
         &self.info
     }

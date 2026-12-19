@@ -4,6 +4,7 @@
 #   script/check.sh                          fmt, build, clippy (Linux + Windows), tests, i18n, licences, audit
 #   script/check.sh --mariadb                plus the MySQL/MariaDB tests (script/test-mariadb.sh test)
 #   script/check.sh --mssql                  plus the SQL Server tests (script/test-mssql.sh test, Podman)
+#   script/check.sh --ssh                    plus the tunnel test against OpenSSH (script/test-ssh.sh test, Podman)
 #   script/check.sh --shots "design value"   plus screenshots of these scenes (light, German)
 #   script/check.sh --quick                  without the Windows clippy and cargo audit
 #
@@ -15,12 +16,14 @@ source "$HOME/.cargo/env" 2>/dev/null || true
 
 mariadb=0
 mssql=0
+ssh=0
 quick=0
 shots=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --mariadb) mariadb=1 ;;
     --mssql) mssql=1 ;;
+    --ssh) ssh=1 ;;
     --quick) quick=1 ;;
     --shots) shift; shots="${1:-}" ;;
     *) echo "unknown option: $1"; exit 2 ;;
@@ -50,7 +53,7 @@ step() {
 # Extra facts for a passing step (test counts, screenshots).
 summary() {
   case "$1" in
-    test*|mariadb*|mssql*)
+    test*|mariadb*|mssql*|ssh*)
       awk '/^test result:/ {p += $4; f += $6} END {if (p + f > 0) printf " (%d passed)", p}' "$log" ;;
     screenshots)
       printf ' (%s)' "$(grep -c '^screenshot:' "$log")" ;;
@@ -80,6 +83,9 @@ if [ "$mariadb" -eq 1 ]; then
 fi
 if [ "$mssql" -eq 1 ]; then
   step mssql script/test-mssql.sh test
+fi
+if [ "$ssh" -eq 1 ]; then
+  step ssh script/test-ssh.sh test
 fi
 if [ -n "$shots" ]; then
   step screenshots env SCENES="$shots" THEMES=light LANG_UI=de script/screenshots.sh

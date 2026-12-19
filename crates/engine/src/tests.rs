@@ -238,11 +238,20 @@ fn unknown_columns_are_refused_before_anything_is_sent() -> T {
 #[test]
 fn manual_transactions_open_and_close() -> T {
     let mut s = demo::session();
-    let list = statements(run(
+    // Connection 3 is marked production: writing needs a confirmation, reading does not.
+    let upd = json!({"conn": 3, "sql": "UPDATE dbo.orders SET note = 'x' WHERE id = 1", "autocommit": false});
+    let refused = exec(&mut s, "query.run", upd.clone());
+    assert!(refused.is_err_and(|e| e.contains("confirm")));
+    assert_eq!(s.open_tx.get(&(3, 0)), None, "nothing started");
+    run(&mut s, "query.run", json!({"conn": 3, "sql": "SELECT 1"}))?;
+    run(
         &mut s,
         "query.run",
-        json!({"conn": 3, "sql": "UPDATE dbo.orders SET note = 'x' WHERE id = 1", "autocommit": false}),
-    )?)?;
+        json!({"conn": 3, "sql": "UPDATE dbo.orders SET note = 'x'", "explain": true}),
+    )?;
+    let mut confirmed = upd;
+    confirmed["confirmed"] = json!(true);
+    let list = statements(run(&mut s, "query.run", confirmed)?)?;
     assert_eq!(list.first().map(|st| st.sql.as_str()), Some("BEGIN TRANSACTION"));
     assert_eq!(s.open_tx.get(&(3, 0)), Some(&true));
     run(&mut s, "tx.rollback", json!({"conn": 3}))?;
@@ -261,7 +270,7 @@ fn query_sessions_have_their_own_transactions_and_close_cleanly() -> T {
     run(
         &mut s,
         "query.run",
-        json!({"conn": 3, "session": a, "sql": "UPDATE dbo.orders SET note = 'x' WHERE id = 1", "autocommit": false}),
+        json!({"conn": 3, "session": a, "sql": "UPDATE dbo.orders SET note = 'x' WHERE id = 1", "autocommit": false, "confirmed": true}),
     )?;
     assert_eq!(s.open_transactions(3), vec![a as u32]);
     // Session b and the main connection are not in that transaction.
@@ -390,7 +399,7 @@ fn without_a_saved_password_the_engine_asks_instead_of_guessing() -> T {
 }
 
 #[test]
-fn sql_server_really_connects_and_ssh_says_it_comes_later() -> T {
+fn sql_server_really_connects_and_an_incomplete_ssh_tunnel_is_refused() -> T {
     let mut s = Session::new();
     exec(
         &mut s,
@@ -407,10 +416,17 @@ fn sql_server_really_connects_and_ssh_says_it_comes_later() -> T {
     );
     let mut ssh = closed_port_config(dbcraft_core::DbKind::MySql);
     ssh.ssh = Some(dbcraft_core::SshConfig::default());
-    exec(&mut s, "conn.save", json!({"config": ssh}))?;
+    // Saving refuses it; a file edited by hand still must not get far.
+    assert!(exec(&mut s, "conn.save", json!({"config": ssh})).is_err());
+    ssh.id = 2;
+    s.conns.push(ssh);
     exec(&mut s, "conn.connect", json!({"conn": 2, "password": "x"}))?;
     s.settle(WAIT);
-    assert!(matches!(s.conn_state(2), ConnState::Failed(e) if e.contains("M6")));
+    assert!(
+        matches!(s.conn_state(2), ConnState::Failed(e) if e.contains("host and user")),
+        "{:?}",
+        s.conn_state(2)
+    );
     Ok(())
 }
 
@@ -1191,4 +1207,163 @@ fn every_command_is_listed_once() {
     let n = ids.len();
     ids.dedup();
     assert_eq!(ids.len(), n);
+}
+
+/// The whole SSH flow through the engine against the in-process SSH server: unknown host key
+/// → trust → password asked → wrong password asked again → tunnel up (the database behind it
+/// is closed, which the message says).
+#[test]
+fn ssh_tunnel_asks_for_host_key_and_password() -> T {
+    use dbcraft_driver::testing;
+    let Some(srv) = testing::start() else {
+        return Err("test SSH server did not start".into());
+    };
+    let mut s = Session::new();
+    let mut cfg = closed_port_config(dbcraft_core::DbKind::MariaDb);
+    cfg.ssh = Some(dbcraft_core::SshConfig {
+        host: "127.0.0.1".into(),
+        port: srv.port,
+        user: testing::USER.into(),
+        auth: dbcraft_core::SshAuth::Password,
+        key_file: String::new(),
+    });
+    exec(&mut s, "conn.save", json!({"config": cfg, "password": "pw"}))?;
+    exec(&mut s, "conn.connect", json!({"conn": 1}))?;
+    s.settle(WAIT);
+    let key = s.events.iter().find_map(|e| match e {
+        crate::Event::SshHostKey {
+            conn: 1,
+            fingerprint,
+            expected: None,
+            ..
+        } => Some(fingerprint.clone()),
+        _ => None,
+    });
+    assert_eq!(key.as_deref(), Some(srv.fingerprint.as_str()), "{:?}", s.events);
+    // Only the fingerprint the server showed can be trusted.
+    let host = json!({"host": "127.0.0.1", "port": srv.port});
+    let mut wrong = host.clone();
+    wrong["fingerprint"] = json!("SHA256:nope");
+    assert!(exec(&mut s, "ssh.trust", wrong).is_err());
+    let mut right = host.clone();
+    right["fingerprint"] = json!(srv.fingerprint);
+    exec(&mut s, "ssh.trust", right)?;
+    assert_eq!(
+        s.known_hosts.fingerprint("127.0.0.1", srv.port),
+        Some(srv.fingerprint.as_str())
+    );
+
+    s.events.clear();
+    exec(&mut s, "conn.connect", json!({"conn": 1}))?;
+    s.settle(WAIT);
+    assert!(
+        s.events.contains(&crate::Event::NeedSshSecret {
+            conn: 1,
+            passphrase: false,
+            wrong: false
+        }),
+        "{:?}",
+        s.events
+    );
+    s.events.clear();
+    exec(&mut s, "conn.connect", json!({"conn": 1, "sshSecret": "nope"}))?;
+    s.settle(WAIT);
+    assert!(
+        s.events.contains(&crate::Event::NeedSshSecret {
+            conn: 1,
+            passphrase: false,
+            wrong: true
+        }),
+        "{:?}",
+        s.events
+    );
+    exec(
+        &mut s,
+        "conn.connect",
+        json!({"conn": 1, "sshSecret": testing::PASSWORD}),
+    )?;
+    s.settle(WAIT);
+    match s.conn_state(1) {
+        ConnState::Failed(m) => assert!(m.contains("SSH tunnel"), "{m}"),
+        other => return Err(format!("expected a failed connection, got {other:?}")),
+    }
+    assert_eq!(srv.logins.load(std::sync::atomic::Ordering::SeqCst), 1);
+    Ok(())
+}
+
+/// The server drops a session (here: KILL from outside): the statement reports the lost
+/// connection, the next one runs on a new connection; an open transaction is reported lost
+/// and its COMMIT is not sent to the new connection.
+#[test]
+fn mysql_lost_connections_are_opened_again_without_repeating() -> T {
+    let Some((cfg, pass, db)) = mysql_target()? else {
+        return Ok(());
+    };
+    let mut killer = dbcraft_driver::connect(&cfg, Some(&pass)).map_err(|e| e.message)?;
+    let mut s = Session::new();
+    exec(&mut s, "conn.save", json!({"config": cfg, "password": pass}))?;
+    let a = exec(&mut s, "session.new", json!({"conn": 1}))?["session"].clone();
+    let q = |sql: &str| json!({"conn": 1, "session": a, "db": db, "sql": sql});
+    let id_of = |s: &mut Session| -> Result<i64, String> {
+        match rows_of(run(s, "query.run", q("SELECT CONNECTION_ID()"))?)?
+            .first()
+            .and_then(|r| r.first())
+        {
+            Some(Value::UInt(n)) => i64::try_from(*n).map_err(|e| e.to_string()),
+            Some(Value::Int(n)) => Ok(*n),
+            other => Err(format!("connection id: {other:?}")),
+        }
+    };
+    let kill = |k: &mut Box<dyn dbcraft_driver::Connection>, id: i64| {
+        k.execute(
+            "",
+            &format!("KILL {id}"),
+            &[],
+            &dbcraft_core::Limits::default(),
+            &dbcraft_driver::CancelToken::new(),
+        )
+        .map(|_| ())
+        .map_err(|e| e.message)
+    };
+
+    // Lost while idle: the next statement fails and says so; nothing is repeated.
+    let first = id_of(&mut s)?;
+    kill(&mut killer, first)?;
+    let lost = statements(run(&mut s, "query.run", q("SELECT 1"))?)?;
+    assert!(
+        lost.iter().any(|st| st
+            .outcome
+            .as_ref()
+            .is_err_and(|e| e.message.contains("repeats nothing"))),
+        "{lost:?}"
+    );
+    // The next statement runs on a new connection.
+    let second = id_of(&mut s)?;
+    assert_ne!(first, second);
+    assert!(
+        s.events
+            .iter()
+            .any(|e| matches!(e, crate::Event::Notice(m) if m.contains("opened again")))
+    );
+
+    // With an open transaction: lost, reported, COMMIT not sent.
+    let mut upd = q("UPDATE customers SET balance = balance WHERE id = 1");
+    upd["autocommit"] = json!(false);
+    run(&mut s, "query.run", upd)?;
+    assert_eq!(s.open_tx.get(&(1, a.as_u64().unwrap_or(0) as u32)), Some(&true));
+    kill(&mut killer, second)?;
+    // The UPDATE itself is part of the transaction: a statement in it fails at once.
+    let _ = run(&mut s, "query.run", q("SELECT 2"));
+    let commit = exec(&mut s, "tx.commit", json!({"conn": 1, "session": a, "db": db}))?;
+    let req = commit["request"].as_u64().unwrap_or(0);
+    let state = s.wait(req, WAIT).map_err(|e| e.0)?.clone();
+    assert!(
+        matches!(&state, ReqState::Failed(m) if m.contains("transaction")),
+        "{state:?}"
+    );
+    assert_eq!(s.open_tx.get(&(1, a.as_u64().unwrap_or(0) as u32)), Some(&false));
+    // And the connection works again.
+    let third = id_of(&mut s)?;
+    assert_ne!(third, second);
+    Ok(())
 }

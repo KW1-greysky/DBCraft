@@ -24,3 +24,4 @@ getrandom.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+dbcraft-driver = { workspace = true, features = ["test-server"] }

@@ -336,8 +336,45 @@ impl App {
                         conn: id,
                         password: String::new(),
                         save: true,
+                        ssh: None,
                     });
                 }
+                Event::NeedSshSecret {
+                    conn,
+                    passphrase,
+                    wrong,
+                } if self.dialog.is_none() => {
+                    self.dialog = Some(Dialog::Password {
+                        conn,
+                        password: String::new(),
+                        save: false,
+                        ssh: Some(crate::app::SshAsk { passphrase, wrong }),
+                    });
+                }
+                // A host key question goes over the connection dialog (connection test) too;
+                // the connection dialog comes back afterwards.
+                Event::SshHostKey {
+                    conn,
+                    host,
+                    port,
+                    key_type,
+                    fingerprint,
+                    expected,
+                } if self.dialog.is_none() || matches!(self.dialog, Some(Dialog::Connection(_))) => {
+                    if let Some(Dialog::Connection(f)) = self.dialog.take() {
+                        self.parked_form = Some(f);
+                    }
+                    self.dialog = Some(Dialog::HostKey(Box::new(crate::app::HostKeyAsk {
+                        conn,
+                        host,
+                        port,
+                        key_type,
+                        fingerprint,
+                        expected,
+                        checked: false,
+                    })));
+                }
+                Event::NeedSshSecret { .. } | Event::SshHostKey { .. } => {}
                 Event::VaultLocked(id) if self.dialog.is_none() => {
                     self.dialog = Some(Dialog::VaultUnlock {
                         conn: Some(id),
@@ -752,6 +789,15 @@ impl App {
                 }
                 self.pump();
             }
+            // Production connection 1: the query asks before writing; red frame around the tab.
+            "prodrun" => {
+                self.open_query(
+                    1,
+                    "shop".into(),
+                    "SELECT COUNT(*) FROM orders WHERE status = 'new';\n\nUPDATE orders SET status = 'cancelled'\nWHERE status = 'new' AND created_at < '2026-01-01';\n\nDELETE FROM order_items WHERE order_id NOT IN (SELECT id FROM orders);".into(),
+                );
+                self.run("query.runAll");
+            }
             "query" | "history" => {
                 self.open_query(
                     2,
@@ -992,7 +1038,32 @@ impl App {
                     conn: 4,
                     password: String::new(),
                     save: true,
+                    ssh: None,
                 });
+            }
+            // Connection 1 of the demo has an SSH tunnel.
+            "sshpassword" => {
+                self.dialog = Some(Dialog::Password {
+                    conn: 1,
+                    password: String::new(),
+                    save: false,
+                    ssh: Some(crate::app::SshAsk {
+                        passphrase: true,
+                        wrong: true,
+                    }),
+                });
+            }
+            "hostkey" | "hostkeychanged" => {
+                let changed = scene == "hostkeychanged";
+                self.dialog = Some(Dialog::HostKey(Box::new(crate::app::HostKeyAsk {
+                    conn: 1,
+                    host: "bastion.example.com".into(),
+                    port: 22,
+                    key_type: "ssh-ed25519".into(),
+                    fingerprint: "SHA256:Xq2Jx0b9RqQm6v1nC8bWZ3kq0dH4p9sYtLrE7uM2fGc".into(),
+                    expected: changed.then(|| "SHA256:7hK1pVd0mQ3sZr8yLx5cN2wB9tE4fJ6gUaO1iR0kHnM".into()),
+                    checked: false,
+                })));
             }
             "settings" => {
                 self.run("app.settings");
@@ -1010,6 +1081,11 @@ impl App {
                     q.autocommit = false;
                 }
                 self.run("query.runAll");
+                // Connection 3 is production: confirm the UPDATE as the user would.
+                if let Some(Dialog::ConfirmRun { tab, mut params, .. }) = self.dialog.take() {
+                    params["confirmed"] = json!(true);
+                    self.send_query(tab, &params);
+                }
                 self.pump();
                 self.close_tab(self.active);
             }

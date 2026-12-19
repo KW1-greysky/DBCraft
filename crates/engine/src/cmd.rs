@@ -209,6 +209,12 @@ fn conn_save(s: &mut Session, p: &Json) -> Result<Json> {
     if c.name.len() > 200 || c.host.len() > 255 || c.user.len() > 255 || c.ca_file.len() > 4096 {
         return err(tr("Name, host or user is too long"));
     }
+    if let Some(ssh) = &c.ssh
+        && c.demo.is_none()
+        && (ssh.host.trim().is_empty() || ssh.user.trim().is_empty() || ssh.port == 0)
+    {
+        return err(tr("The SSH tunnel needs a host, a port and a user"));
+    }
     let before = s.conns.clone();
     match s.conns.iter_mut().find(|x| x.id == c.id && c.id != 0) {
         Some(existing) => {
@@ -220,11 +226,15 @@ fn conn_save(s: &mut Session, p: &Json) -> Result<Json> {
                 &existing.demo,
             ) != (c.kind, &c.host, c.port, &c.user, &c.demo);
             let tls_changed = (existing.tls, &existing.ca_file) != (c.tls, &c.ca_file);
+            let ssh_changed = existing.ssh != c.ssh;
             *existing = c.clone();
             if changed_target {
                 s.session_password_forget(c.id);
             }
-            if changed_target || tls_changed {
+            if ssh_changed {
+                s.ssh_secret_forget(c.id);
+            }
+            if changed_target || tls_changed || ssh_changed {
                 s.close(c.id);
             }
         }
@@ -244,7 +254,26 @@ fn conn_save(s: &mut Session, p: &Json) -> Result<Json> {
             s.save_password(c.id, &account, pw);
         }
     }
+    remember_ssh(s, c.id, p, "saveSshSecret", true);
     Ok(json!({ "id": c.id }))
+}
+
+/// `sshSecret` (SSH password or key passphrase) for this session, saved if `save_key` says so.
+/// Returns whether one was given.
+fn remember_ssh(s: &mut Session, id: ConnId, p: &Json, save_key: &str, save_default: bool) -> bool {
+    let Some(secret) = p.get("sshSecret").and_then(Json::as_str) else {
+        return false;
+    };
+    s.remember_ssh_secret(id, secret);
+    if opt_bool(p, save_key, save_default)
+        && let Some(account) = s
+            .conn(id)
+            .and_then(|c| c.ssh.as_ref())
+            .and_then(crate::passwords::ssh_account)
+    {
+        s.save_password(id, &account, secret);
+    }
+    true
 }
 
 fn conn_delete(s: &mut Session, p: &Json) -> Result<Json> {
@@ -259,6 +288,7 @@ fn conn_delete(s: &mut Session, p: &Json) -> Result<Json> {
     }
     s.state.remove(&id);
     s.session_password_forget(id);
+    s.ssh_secret_forget(id);
     // The saved password goes too, unless another connection uses the same login.
     if let Some(a) = account
         && !s.conns.iter().any(|c| crate::passwords::account(c) == a)
@@ -282,6 +312,9 @@ fn conn_connect(s: &mut Session, p: &Json) -> Result<Json> {
         if matches!(s.conn_state(id), crate::ConnState::Failed(_)) {
             s.close(id);
         }
+    }
+    if remember_ssh(s, id, p, "saveSshSecret", false) && matches!(s.conn_state(id), crate::ConnState::Failed(_)) {
+        s.close(id);
     }
     s.open(id)?;
     let state = match s.conn_state(id) {
@@ -326,7 +359,33 @@ fn conn_test(s: &mut Session, p: &Json) -> Result<Json> {
         Some(pw) => Some(pw.to_string()),
         None => s.saved_password(&crate::passwords::account(&c)).ok().flatten(),
     };
-    Ok(request(s.test_connection(c, pw)))
+    let ssh = p.get("sshSecret").and_then(Json::as_str).map(str::to_string);
+    Ok(request(s.test_connection(c, pw, ssh)))
+}
+
+fn ssh_trust(s: &mut Session, p: &Json) -> Result<Json> {
+    let host = req_str(p, "host")?.to_string();
+    let port = p
+        .get("port")
+        .and_then(Json::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .ok_or_else(|| missing("port"))?;
+    let fp = req_str(p, "fingerprint")?.to_string();
+    s.trust_host_key(&host, port, &fp, opt_bool(p, "replace", false))?;
+    Ok(json!({}))
+}
+
+fn ssh_forget(s: &mut Session, p: &Json) -> Result<Json> {
+    let host = req_str(p, "host")?.to_string();
+    let port = p
+        .get("port")
+        .and_then(Json::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .ok_or_else(|| missing("port"))?;
+    s.known_hosts
+        .forget(&host, port)
+        .map_err(|e| EngineError(e.to_string()))?;
+    Ok(json!({}))
 }
 
 // ---- vault and settings --------------------------------------------------------------------
@@ -403,6 +462,12 @@ fn settings_set(s: &mut Session, p: &Json) -> Result<Json> {
 fn conn_disconnect(s: &mut Session, p: &Json) -> Result<Json> {
     let id = req_conn(s, p)?;
     s.close(id);
+    Ok(json!({}))
+}
+
+fn conn_reconnect(s: &mut Session, p: &Json) -> Result<Json> {
+    let id = req_conn(s, p)?;
+    s.reconnect(id)?;
     Ok(json!({}))
 }
 
@@ -885,6 +950,30 @@ fn db_drop(s: &mut Session, p: &Json) -> Result<Json> {
 
 // ---- queries -------------------------------------------------------------------------------
 
+/// May this statement change something when `query.run` sends it (`explain`: as a plan only)?
+pub fn writes(st: &str, d: Dialect, explain: bool) -> bool {
+    if explain {
+        dbcraft_sql::explain_runs(st, d)
+    } else {
+        !dbcraft_sql::is_read_only(st, d)
+    }
+}
+
+/// The statements `query.run` sends: all of `sql` (`all`), else the one at `cursor`.
+pub fn query_statements(sql: &str, d: Dialect, all: bool, cursor: usize) -> Vec<String> {
+    if all {
+        dbcraft_sql::split_statements(sql, d)
+            .iter()
+            .filter_map(|st| sql.get(st.range.clone()).map(str::to_string))
+            .collect()
+    } else {
+        dbcraft_sql::statement_at(sql, d, cursor)
+            .and_then(|st| sql.get(st.range).map(str::to_string))
+            .into_iter()
+            .collect()
+    }
+}
+
 fn query_run(s: &mut Session, p: &Json) -> Result<Json> {
     let conn = req_conn(s, p)?;
     let sql = req_str(p, "sql")?;
@@ -896,27 +985,31 @@ fn query_run(s: &mut Session, p: &Json) -> Result<Json> {
         db => db.to_string(),
     };
     let d = dialect(s, conn);
-    let parts = dbcraft_sql::split_statements(sql, d);
-    let picked: Vec<String> = if opt_bool(p, "all", true) {
-        parts
-            .iter()
-            .filter_map(|st| sql.get(st.range.clone()).map(str::to_string))
-            .collect()
-    } else {
-        let cursor = p.get("cursor").and_then(Json::as_u64).unwrap_or(0) as usize;
-        dbcraft_sql::statement_at(sql, d, cursor)
-            .and_then(|st| sql.get(st.range).map(str::to_string))
-            .into_iter()
-            .collect()
-    };
+    let cursor = p.get("cursor").and_then(Json::as_u64).unwrap_or(0) as usize;
+    let picked = query_statements(sql, d, opt_bool(p, "all", true), cursor);
     if picked.is_empty() {
         return err(tr("Nothing to run"));
     }
+    // Production (KONZEPT 4.7): statements that are not clearly read only need a confirmation.
+    // EXPLAIN / SHOWPLAN does not run the statement, unless ANALYZE or SET is in it.
+    let production = s.conn(conn).is_some_and(|c| c.production);
+    if production && !opt_bool(p, "confirmed", false) {
+        let writing = picked
+            .iter()
+            .filter(|st| writes(st, d, opt_bool(p, "explain", false)))
+            .count();
+        if writing > 0 {
+            return err(trf(
+                "Production connection: {n} statement(s) may change data or structure; confirm them first (confirmed: true)",
+                &[("n", &writing.to_string())],
+            ));
+        }
+    }
     let session = session_param(p);
     let mut list: Vec<(String, Vec<Value>)> = Vec::new();
-    if !opt_bool(p, "autocommit", true) && !s.open_tx.get(&(conn, session)).copied().unwrap_or(false) {
+    let begins = !opt_bool(p, "autocommit", true) && !s.open_tx.get(&(conn, session)).copied().unwrap_or(false);
+    if begins {
         list.push((tx_words(d).0.to_string(), Vec::new()));
-        s.open_tx.insert((conn, session), true);
     }
     for st in picked {
         if opt_bool(p, "explain", false) {
@@ -941,8 +1034,12 @@ fn query_run(s: &mut Session, p: &Json) -> Result<Json> {
         ..Limits::default()
     };
     let statements: Vec<String> = list.iter().map(|(s, _)| s.clone()).collect();
-    let id = run_statements(s, (conn, session), &db, Purpose::Query, list, limits, None)?;
-    Ok(json!({ "request": id, "statements": statements }))
+    let id = run_statements(s, (conn, session), &db, Purpose::Query, list, limits, None);
+    // Marked open after queueing: the BEGIN itself is not part of an earlier transaction.
+    if begins {
+        s.open_tx.insert((conn, session), true);
+    }
+    Ok(json!({ "request": id?, "statements": statements }))
 }
 
 fn query_cancel(s: &mut Session, p: &Json) -> Result<Json> {
@@ -965,9 +1062,9 @@ fn tx_end(s: &mut Session, p: &Json, commit: bool) -> Result<Json> {
         "" => db,
         x => x.to_string(),
     };
-    s.open_tx.insert((conn, session), false);
     let sql = if commit { c } else { r };
-    run_statements(
+    // Queued while still marked open: after a lost connection COMMIT must fail, not run empty.
+    let id = run_statements(
         s,
         (conn, session),
         &db,
@@ -975,8 +1072,9 @@ fn tx_end(s: &mut Session, p: &Json, commit: bool) -> Result<Json> {
         vec![(sql.to_string(), Vec::new())],
         Limits::default(),
         None,
-    )
-    .map(request)
+    );
+    s.open_tx.insert((conn, session), false);
+    id.map(request)
 }
 
 /// `session` parameter: 0 (the main connection) when missing.
@@ -1185,16 +1283,23 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec!(
         "conn.save",
         "Save connection",
-        "{config: ConnConfig (id 0 = new), password?, savePassword? (default true)}",
+        "{config: ConnConfig (id 0 = new), password?, savePassword? (default true), sshSecret?, saveSshSecret? (default true)}",
         conn_save
     ),
     spec!("conn.delete", "Delete connection", "{conn}", conn_delete),
     spec!(
         "conn.connect",
         "Connect",
-        "{conn, password?, savePassword? (default false)}",
+        "{conn, password?, savePassword? (default false), sshSecret? (SSH password or key passphrase), saveSshSecret? (default false)}",
         conn_connect
     ),
+    spec!(
+        "ssh.trust",
+        "Trust SSH host key",
+        "{host, port, fingerprint (as shown by the server in this session), replace? (key changed)}",
+        ssh_trust
+    ),
+    spec!("ssh.forget", "Forget SSH host key", "{host, port}", ssh_forget),
     spec!(
         "conn.setPassword",
         "Set password",
@@ -1210,7 +1315,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec!(
         "conn.test",
         "Test connection settings",
-        "{config: ConnConfig, password?}",
+        "{config: ConnConfig, password?, sshSecret?}",
         conn_test
     ),
     spec!("vault.status", "Password vault status", "{}", vault_status),
@@ -1225,6 +1330,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         settings_set
     ),
     spec!("conn.disconnect", "Disconnect", "{conn}", conn_disconnect),
+    spec!(
+        "conn.reconnect",
+        "Reconnect",
+        "{conn} (refused while a transaction is open)",
+        conn_reconnect
+    ),
     spec!("schema.databases", "List databases", "{conn}", schema_databases),
     spec!("schema.schemas", "List schemas", "{conn, db}", schema_schemas),
     spec!(
@@ -1314,7 +1425,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec!(
         "query.run",
         "Run SQL",
-        "{conn, sql, session?, db?, all? (default true), cursor?, explain?, autocommit? (default true), maxRows?}",
+        "{conn, sql, session?, db?, all? (default true), cursor?, explain?, autocommit? (default true), maxRows?, confirmed? (required on production for statements that are not read only)}",
         query_run
     ),
     spec!("query.cancel", "Cancel a running request", "{request}", query_cancel),

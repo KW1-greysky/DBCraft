@@ -10,16 +10,26 @@
 //! stop (T-SQL: Attention packet via `Client::cancel_query`, MySQL: `KILL QUERY` on a second
 //! connection). Findings of the M1 spike are in docs/KONZEPT.md.
 
+pub mod keys;
 pub mod memory;
 pub mod mssql;
 pub mod mysql;
+pub mod tunnel;
 
 #[cfg(test)]
 mod mssql_tests;
 #[cfg(test)]
 mod mysql_tests;
+/// In-process SSH server for tests (also for the engine's tests: feature `test-server`).
+#[cfg(any(test, feature = "test-server"))]
+pub mod testing;
+#[cfg(test)]
+mod tunnel_tests;
+
+pub use tunnel::{SshAccess, SshProblem};
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -42,6 +52,8 @@ pub enum ErrorKind {
 pub struct DriverError {
     pub kind: ErrorKind,
     pub message: String,
+    /// SSH tunnel: something the user can resolve (host key, password, passphrase).
+    pub ssh: Option<Box<SshProblem>>,
 }
 
 impl DriverError {
@@ -49,6 +61,7 @@ impl DriverError {
         Self {
             kind,
             message: message.into(),
+            ssh: None,
         }
     }
 }
@@ -124,24 +137,94 @@ pub trait Connection: Send {
     ) -> Vec<Result<Outcome>> {
         vec![self.execute(db, sql, params, limits, cancel)]
     }
+
+    /// Is the connection still alive? A short round trip; `Err` = gone (connect again).
+    fn ping(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
-/// Open a connection. `secret` is the password (never logged, never stored here).
+/// Open a connection without SSH secrets. `secret` is the password (never logged, never
+/// stored here).
 pub fn connect(cfg: &ConnConfig, secret: Option<&str>) -> Result<Box<dyn Connection>> {
+    connect_with(cfg, secret, &SshAccess::default())
+}
+
+/// Open a connection, through the SSH tunnel when the connection has one.
+pub fn connect_with(cfg: &ConnConfig, secret: Option<&str>, ssh: &SshAccess) -> Result<Box<dyn Connection>> {
     if let Some(set) = &cfg.demo {
         return memory::MemoryDb::open(set, cfg.kind).map(|c| Box::new(c) as Box<dyn Connection>);
     }
-    if cfg.ssh.is_some() {
-        return Err(DriverError::new(
-            ErrorKind::Unsupported,
-            "SSH tunnels are not built in yet (planned for M6).",
-        ));
+    let Some(sc) = &cfg.ssh else {
+        return direct(cfg, secret, None);
+    };
+    let tunnel = tunnel::shared(cfg, sc, ssh)?;
+    match direct(cfg, secret, Some(tunnel.local())) {
+        Ok(inner) => Ok(Box::new(Tunneled { inner, _tunnel: tunnel })),
+        Err(e) => Err(tunnel.explain(e)),
     }
+}
+
+/// Connect to the server, or to `via` (the tunnel's local end) in its place.
+fn direct(cfg: &ConnConfig, secret: Option<&str>, via: Option<SocketAddr>) -> Result<Box<dyn Connection>> {
     if mysql::handles(cfg.kind) {
-        return mysql::MySqlConn::connect(cfg, secret).map(|c| Box::new(c) as Box<dyn Connection>);
+        return mysql::MySqlConn::connect_via(cfg, secret, via).map(|c| Box::new(c) as Box<dyn Connection>);
     }
     if mssql::handles(cfg.kind) {
-        return mssql::MsSqlConn::connect(cfg, secret).map(|c| Box::new(c) as Box<dyn Connection>);
+        return mssql::MsSqlConn::connect_via(cfg, secret, via).map(|c| Box::new(c) as Box<dyn Connection>);
     }
     Err(DriverError::new(ErrorKind::Unsupported, "Unknown database kind"))
+}
+
+/// A connection through an SSH tunnel; keeps the tunnel open while it lives.
+struct Tunneled {
+    inner: Box<dyn Connection>,
+    _tunnel: Arc<tunnel::Tunnel>,
+}
+
+impl Connection for Tunneled {
+    fn info(&self) -> &ServerInfo {
+        self.inner.info()
+    }
+    fn databases(&mut self) -> Result<Vec<String>> {
+        self.inner.databases()
+    }
+    fn schemas(&mut self, db: &str) -> Result<Vec<String>> {
+        self.inner.schemas(db)
+    }
+    fn objects(&mut self, db: &str, schema: &str) -> Result<ObjectList> {
+        self.inner.objects(db, schema)
+    }
+    fn describe(&mut self, path: &ObjectPath) -> Result<TableInfo> {
+        self.inner.describe(path)
+    }
+    fn ddl(&mut self, path: &ObjectPath) -> Result<String> {
+        self.inner.ddl(path)
+    }
+    fn execute(
+        &mut self,
+        db: &str,
+        sql: &str,
+        params: &[Value],
+        limits: &Limits,
+        cancel: &CancelToken,
+    ) -> Result<Outcome> {
+        self.inner.execute(db, sql, params, limits, cancel)
+    }
+    fn execute_all(
+        &mut self,
+        db: &str,
+        sql: &str,
+        params: &[Value],
+        limits: &Limits,
+        cancel: &CancelToken,
+    ) -> Vec<Result<Outcome>> {
+        self.inner.execute_all(db, sql, params, limits, cancel)
+    }
+    fn ping(&mut self) -> Result<()> {
+        if !self._tunnel.is_alive() {
+            return Err(DriverError::new(ErrorKind::Connect, "SSH tunnel closed"));
+        }
+        self.inner.ping()
+    }
 }

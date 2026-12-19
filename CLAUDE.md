@@ -7,3 +7,4 @@ Alle Regeln stehen in [AGENTS.md](AGENTS.md).
 2. Dann [docs/UEBERGABE.md](docs/UEBERGABE.md) (Gesamtstand).
 3. `docs/HANDOFF.md` nach **jedem erfolgreichen Zwischenschritt** überschreiben: Aufgabe, erledigt (mit Commits),
    nächster Schritt.
+4. Docs in `docs/` nur token-sparend schreiben (Englisch, Stichworte, nichts was Code/Git zeigt): AGENTS.md „Docs“.

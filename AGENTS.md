@@ -6,9 +6,20 @@ Zuerst lesen: `docs/HANDOFF.md` (letzter Arbeitsschritt, nach jedem Zwischenschr
 ## Arbeitsweise
 - Mit dem Inhaber auf Deutsch kommunizieren. Code, Bezeichner und Kommentare auf Englisch.
 - Ein Branch pro Feature. Nach `main` wird nur mit ausdrücklicher Freigabe des Inhabers gemergt.
-- Nach jedem abgeschlossenen Schritt: `docs/UEBERGABE.md` aktualisieren und einen kurzen Eintrag an `docs/VERLAUF.md` **anhängen** (dort nie etwas löschen oder umschreiben).
+- Nach jedem erfolgreichen Zwischenschritt: `docs/HANDOFF.md` überschreiben (Aufgabe, erledigt, nächster Schritt).
+  Nach jedem abgeschlossenen Schritt: `docs/UEBERGABE.md` aktualisieren und eine Zeile an `docs/VERLAUF.md`
+  **anhängen** (dort nie etwas löschen oder umschreiben).
 - Nur melden, was wirklich gelaufen ist: Build, Clippy, Tests und Screenshots. Was nicht lief, auch so benennen.
 - Nicht unterstützte oder Platzhalter-Funktionen nie als Erfolg darstellen, weder in der GUI noch in CLI oder MCP.
+
+## Docs (private files in `docs/`: HANDOFF, UEBERGABE, KONZEPT, VERLAUF) – token-lean, binding for every agent
+- English, telegraph style: no full sentences, no filler, minimal markdown. Not meant for humans; explain to the
+  owner in German on request.
+- Store only what code and git do not show: decisions + reasons, non-obvious facts, pitfalls, untested items,
+  work rules, test-server access. No module/file descriptions, no commit lists (`git log`), no test counts per run
+  (only the last check).
+- No private abbreviations a fresh agent could not decode.
+- Old long versions: `docs/archiv/` (read only when needed).
 
 ## Code
 - Nur Rust. Kein Webview, kein Electron, kein Tauri, kein handgeschriebenes JS/TS.

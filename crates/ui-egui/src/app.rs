@@ -369,6 +369,28 @@ pub enum ConnSection {
     Agents,
 }
 
+/// What the SSH tunnel asks for: the password, or the passphrase of the key file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SshAsk {
+    pub passphrase: bool,
+    /// The last one was not accepted.
+    pub wrong: bool,
+}
+
+/// An SSH host key to confirm (`expected` = the key trusted so far, when it changed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostKeyAsk {
+    /// Connection to open afterwards; 0 = a connection test (run it again by hand).
+    pub conn: ConnId,
+    pub host: String,
+    pub port: u16,
+    pub key_type: String,
+    pub fingerprint: String,
+    pub expected: Option<String>,
+    /// Changed key: "I have checked the new key" must be ticked.
+    pub checked: bool,
+}
+
 /// The connection dialog's fields (text as typed; converted on save).
 pub struct ConnForm {
     pub editing: Option<ConnId>,
@@ -391,6 +413,9 @@ pub struct ConnForm {
     pub ssh_user: String,
     pub ssh_auth: SshAuth,
     pub ssh_key: String,
+    /// SSH password or key passphrase (empty when editing = unchanged).
+    pub ssh_secret: String,
+    pub save_ssh_secret: bool,
     pub agent: AgentAccess,
     pub agent_login: String,
     pub redact: String,
@@ -424,6 +449,8 @@ impl ConnForm {
             ssh_user: String::new(),
             ssh_auth: SshAuth::Key,
             ssh_key: "~/.ssh/id_ed25519".into(),
+            ssh_secret: String::new(),
+            save_ssh_secret: true,
             agent: AgentAccess::None,
             agent_login: String::new(),
             redact: dbcraft_core::default_redact().join(", "),
@@ -559,12 +586,15 @@ pub enum Dialog {
         header: bool,
     },
     About,
-    /// The engine needs a password for this connection.
+    /// The engine needs a password for this connection (`ssh`: for its SSH tunnel).
     Password {
         conn: ConnId,
         password: String,
         save: bool,
+        ssh: Option<SshAsk>,
     },
+    /// An SSH server shows a key that is not trusted yet, or another key than before.
+    HostKey(Box<HostKeyAsk>),
     /// The password is in the locked vault.
     VaultUnlock {
         conn: Option<ConnId>,
@@ -732,6 +762,8 @@ pub struct App {
     pub bottom_tab: BottomTab,
     pub jobs: Vec<Job>,
     pub dialog: Option<Dialog>,
+    /// Connection dialog put aside while a host key is confirmed (its test hit a new key).
+    pub parked_form: Option<Box<ConnForm>>,
     pub palette: Option<Palette>,
     pub notice: Option<(String, f64)>,
     pub now: f64,
@@ -906,6 +938,7 @@ impl App {
             bottom_tab: BottomTab::Jobs,
             jobs: Vec::new(),
             dialog: None,
+            parked_form: None,
             palette: None,
             notice: None,
             now: 0.0,

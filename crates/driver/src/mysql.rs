@@ -8,6 +8,7 @@
 //! TLS (KONZEPT 9.8): Verify = public CA or CA file with host name check; Required/Preferred =
 //! encrypted without certificate check (reported as unverified); Off.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -70,12 +71,17 @@ fn map_err(e: mysql_async::Error) -> DriverError {
     }
 }
 
-fn ssl_opts(cfg: &ConnConfig, checked: bool) -> SslOpts {
+fn ssl_opts(cfg: &ConnConfig, checked: bool, via: Option<SocketAddr>) -> SslOpts {
     let opts = SslOpts::default();
     if checked {
         let mut o = opts;
         if !cfg.ca_file.trim().is_empty() {
             o = o.with_root_certs(vec![std::path::PathBuf::from(cfg.ca_file.trim()).into()]);
+        }
+        // Through a tunnel the TCP target is 127.0.0.1; the certificate is still checked
+        // against the database host name.
+        if via.is_some() {
+            o = o.with_danger_tls_hostname_override(Some(cfg.host.trim().to_string()));
         }
         o
     } else {
@@ -84,11 +90,15 @@ fn ssl_opts(cfg: &ConnConfig, checked: bool) -> SslOpts {
     }
 }
 
-fn opts(cfg: &ConnConfig, secret: Option<&str>, tls: Option<SslOpts>) -> Opts {
+fn opts(cfg: &ConnConfig, secret: Option<&str>, tls: Option<SslOpts>, via: Option<SocketAddr>) -> Opts {
     let db = Some(cfg.database.trim().to_string()).filter(|d| !d.is_empty());
+    let (host, port) = match via {
+        Some(a) => (a.ip().to_string(), a.port()),
+        None => (cfg.host.trim().to_string(), cfg.port),
+    };
     OptsBuilder::default()
-        .ip_or_hostname(cfg.host.trim())
-        .tcp_port(cfg.port)
+        .ip_or_hostname(host)
+        .tcp_port(port)
         .user(Some(cfg.user.clone()))
         .pass(secret.map(str::to_string))
         .db_name(db)
@@ -106,25 +116,36 @@ fn is_tls_unsupported(e: &mysql_async::Error) -> bool {
 
 impl MySqlConn {
     pub fn connect(cfg: &ConnConfig, secret: Option<&str>) -> Result<Self> {
+        Self::connect_via(cfg, secret, None)
+    }
+
+    /// Like [`MySqlConn::connect`]; `via` = local end of an SSH tunnel to connect to instead.
+    pub fn connect_via(cfg: &ConnConfig, secret: Option<&str>, via: Option<SocketAddr>) -> Result<Self> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| err(ErrorKind::Connect, e.to_string()))?;
         let attempts: Vec<(Option<SslOpts>, bool)> = match cfg.tls {
             TlsMode::Off => vec![(None, false)],
-            TlsMode::Verify => vec![(Some(ssl_opts(cfg, true)), true)],
-            TlsMode::Required => vec![(Some(ssl_opts(cfg, false)), false)],
-            TlsMode::Preferred => vec![(Some(ssl_opts(cfg, false)), false), (None, false)],
+            TlsMode::Verify => vec![(Some(ssl_opts(cfg, true, via)), true)],
+            TlsMode::Required => vec![(Some(ssl_opts(cfg, false, via)), false)],
+            TlsMode::Preferred => vec![(Some(ssl_opts(cfg, false, via)), false), (None, false)],
         };
         let mut last = None;
         for (i, (tls, checked)) in attempts.iter().enumerate() {
-            let o = opts(cfg, secret, tls.clone());
+            let o = opts(cfg, secret, tls.clone(), via);
             let r = rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), Conn::new(o.clone())).await });
             match r {
                 Err(_) => {
                     return Err(err(
                         ErrorKind::Connect,
-                        format!("No answer from {}:{} within 20 s", cfg.host, cfg.port),
+                        match via {
+                            Some(_) => format!(
+                                "No answer from {}:{} through the SSH tunnel within 20 s",
+                                cfg.host, cfg.port
+                            ),
+                            None => format!("No answer from {}:{} within 20 s", cfg.host, cfg.port),
+                        },
                     ));
                 }
                 Ok(Ok(conn)) => {

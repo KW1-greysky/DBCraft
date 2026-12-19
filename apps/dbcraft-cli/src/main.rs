@@ -26,8 +26,9 @@ const USAGE: &str = "dbcraft-cli [--demo] <command>
 CONN is a connection id or name. Without --demo the saved connections are used;
 --demo uses the built-in demo connections.
 Passwords come from the keychain or vault. For scripts: DBCRAFT_PASSWORD (connection
-password) and DBCRAFT_VAULT_PASSWORD (master password) in the environment, never as
-arguments (they would show up in the process list).";
+password), DBCRAFT_SSH_PASSWORD (SSH password or key passphrase) and DBCRAFT_VAULT_PASSWORD
+(master password) in the environment, never as arguments (they would show up in the
+process list). An unknown SSH host key is shown with the command that trusts it.";
 
 const WAIT: Duration = Duration::from_secs(300);
 
@@ -155,6 +156,48 @@ fn connect(s: &mut Session, conn: u32) -> Result<(), Fail> {
         }
     }
     s.settle(WAIT);
+    // The SSH tunnel asks only after trying: host key first, then password or passphrase.
+    let events = std::mem::take(&mut s.events);
+    for e in &events {
+        if let dbcraft_engine::Event::SshHostKey {
+            host,
+            port,
+            key_type,
+            fingerprint,
+            expected,
+            ..
+        } = e
+        {
+            let what = match expected {
+                Some(old) => format!(
+                    "the SSH host key of {host}:{port} has CHANGED (trusted: {old}, now: {key_type} {fingerprint})"
+                ),
+                None => format!("unknown SSH host key of {host}:{port}: {key_type} {fingerprint}"),
+            };
+            let replace = if expected.is_some() { ", \"replace\": true" } else { "" };
+            return Err(Fail(
+                format!(
+                    "{name}: {what}\nCheck it with the server administrator, then trust it:\n  dbcraft-cli exec ssh.trust '{{\"host\": \"{host}\", \"port\": {port}, \"fingerprint\": \"{fingerprint}\"{replace}}}'"
+                ),
+                1,
+            ));
+        }
+    }
+    if events
+        .iter()
+        .any(|e| matches!(e, dbcraft_engine::Event::NeedSshSecret { conn: c, .. } if *c == conn))
+    {
+        let pw = std::env::var("DBCRAFT_SSH_PASSWORD").map_err(|_| {
+            Fail(
+                format!(
+                    "{name}: SSH password or key passphrase needed; save it in the app or set DBCRAFT_SSH_PASSWORD"
+                ),
+                1,
+            )
+        })?;
+        exec(s, "conn.connect", &json!({ "conn": conn, "sshSecret": pw }))?;
+        s.settle(WAIT);
+    }
     match s.conn_state(conn) {
         dbcraft_engine::ConnState::Open(_) => Ok(()),
         dbcraft_engine::ConnState::Failed(e) => Err(Fail(format!("{name}: {e}"), 1)),

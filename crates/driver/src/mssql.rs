@@ -17,6 +17,7 @@
 //! marker name that becomes [`Outcome::Affected`]).
 
 use std::borrow::Cow;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use dbcraft_core::{
@@ -126,14 +127,23 @@ fn config(cfg: &ConnConfig, secret: Option<&str>, host: &str, port: u16) -> Conf
     c
 }
 
-async fn open(c: Config) -> std::result::Result<Cl, tiberius::error::Error> {
-    let tcp = TcpStream::connect(c.get_addr()).await?;
+/// `via` = local end of an SSH tunnel; the config keeps the real host for the TLS check.
+async fn open(c: Config, via: Option<SocketAddr>) -> std::result::Result<Cl, tiberius::error::Error> {
+    let tcp = match via {
+        Some(a) => TcpStream::connect(a).await?,
+        None => TcpStream::connect(c.get_addr()).await?,
+    };
     tcp.set_nodelay(true)?;
     Client::connect(c, tcp.compat_write()).await
 }
 
 impl MsSqlConn {
     pub fn connect(cfg: &ConnConfig, secret: Option<&str>) -> Result<Self> {
+        Self::connect_via(cfg, secret, None)
+    }
+
+    /// Like [`MsSqlConn::connect`]; `via` = local end of an SSH tunnel to connect to instead.
+    pub fn connect_via(cfg: &ConnConfig, secret: Option<&str>, via: Option<SocketAddr>) -> Result<Self> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -144,7 +154,7 @@ impl MsSqlConn {
         let mut client = None;
         for _ in 0..2 {
             let c = config(cfg, secret, &target.0, target.1);
-            let r = rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), open(c)).await });
+            let r = rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), open(c, via)).await });
             match r {
                 Err(_) => {
                     return Err(err(
@@ -156,7 +166,10 @@ impl MsSqlConn {
                     client = Some(cl);
                     break;
                 }
-                Ok(Err(tiberius::error::Error::Routing { host, port })) if target.0 == cfg.host.trim() => {
+                // Through a tunnel only the configured host is reachable: no redirect.
+                Ok(Err(tiberius::error::Error::Routing { host, port }))
+                    if via.is_none() && target.0 == cfg.host.trim() =>
+                {
                     target = (host, port);
                 }
                 Ok(Err(e)) => return Err(map_err(e)),

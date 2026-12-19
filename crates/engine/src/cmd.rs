@@ -209,6 +209,12 @@ fn conn_save(s: &mut Session, p: &Json) -> Result<Json> {
     if c.name.len() > 200 || c.host.len() > 255 || c.user.len() > 255 || c.ca_file.len() > 4096 {
         return err(tr("Name, host or user is too long"));
     }
+    if let Some(ssh) = &c.ssh
+        && c.demo.is_none()
+        && (ssh.host.trim().is_empty() || ssh.user.trim().is_empty() || ssh.port == 0)
+    {
+        return err(tr("The SSH tunnel needs a host, a port and a user"));
+    }
     let before = s.conns.clone();
     match s.conns.iter_mut().find(|x| x.id == c.id && c.id != 0) {
         Some(existing) => {
@@ -220,11 +226,15 @@ fn conn_save(s: &mut Session, p: &Json) -> Result<Json> {
                 &existing.demo,
             ) != (c.kind, &c.host, c.port, &c.user, &c.demo);
             let tls_changed = (existing.tls, &existing.ca_file) != (c.tls, &c.ca_file);
+            let ssh_changed = existing.ssh != c.ssh;
             *existing = c.clone();
             if changed_target {
                 s.session_password_forget(c.id);
             }
-            if changed_target || tls_changed {
+            if ssh_changed {
+                s.ssh_secret_forget(c.id);
+            }
+            if changed_target || tls_changed || ssh_changed {
                 s.close(c.id);
             }
         }
@@ -244,7 +254,26 @@ fn conn_save(s: &mut Session, p: &Json) -> Result<Json> {
             s.save_password(c.id, &account, pw);
         }
     }
+    remember_ssh(s, c.id, p, "saveSshSecret", true);
     Ok(json!({ "id": c.id }))
+}
+
+/// `sshSecret` (SSH password or key passphrase) for this session, saved if `save_key` says so.
+/// Returns whether one was given.
+fn remember_ssh(s: &mut Session, id: ConnId, p: &Json, save_key: &str, save_default: bool) -> bool {
+    let Some(secret) = p.get("sshSecret").and_then(Json::as_str) else {
+        return false;
+    };
+    s.remember_ssh_secret(id, secret);
+    if opt_bool(p, save_key, save_default)
+        && let Some(account) = s
+            .conn(id)
+            .and_then(|c| c.ssh.as_ref())
+            .and_then(crate::passwords::ssh_account)
+    {
+        s.save_password(id, &account, secret);
+    }
+    true
 }
 
 fn conn_delete(s: &mut Session, p: &Json) -> Result<Json> {
@@ -259,6 +288,7 @@ fn conn_delete(s: &mut Session, p: &Json) -> Result<Json> {
     }
     s.state.remove(&id);
     s.session_password_forget(id);
+    s.ssh_secret_forget(id);
     // The saved password goes too, unless another connection uses the same login.
     if let Some(a) = account
         && !s.conns.iter().any(|c| crate::passwords::account(c) == a)
@@ -282,6 +312,9 @@ fn conn_connect(s: &mut Session, p: &Json) -> Result<Json> {
         if matches!(s.conn_state(id), crate::ConnState::Failed(_)) {
             s.close(id);
         }
+    }
+    if remember_ssh(s, id, p, "saveSshSecret", false) && matches!(s.conn_state(id), crate::ConnState::Failed(_)) {
+        s.close(id);
     }
     s.open(id)?;
     let state = match s.conn_state(id) {
@@ -326,7 +359,33 @@ fn conn_test(s: &mut Session, p: &Json) -> Result<Json> {
         Some(pw) => Some(pw.to_string()),
         None => s.saved_password(&crate::passwords::account(&c)).ok().flatten(),
     };
-    Ok(request(s.test_connection(c, pw)))
+    let ssh = p.get("sshSecret").and_then(Json::as_str).map(str::to_string);
+    Ok(request(s.test_connection(c, pw, ssh)))
+}
+
+fn ssh_trust(s: &mut Session, p: &Json) -> Result<Json> {
+    let host = req_str(p, "host")?.to_string();
+    let port = p
+        .get("port")
+        .and_then(Json::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .ok_or_else(|| missing("port"))?;
+    let fp = req_str(p, "fingerprint")?.to_string();
+    s.trust_host_key(&host, port, &fp, opt_bool(p, "replace", false))?;
+    Ok(json!({}))
+}
+
+fn ssh_forget(s: &mut Session, p: &Json) -> Result<Json> {
+    let host = req_str(p, "host")?.to_string();
+    let port = p
+        .get("port")
+        .and_then(Json::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .ok_or_else(|| missing("port"))?;
+    s.known_hosts
+        .forget(&host, port)
+        .map_err(|e| EngineError(e.to_string()))?;
+    Ok(json!({}))
 }
 
 // ---- vault and settings --------------------------------------------------------------------
@@ -1185,16 +1244,23 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec!(
         "conn.save",
         "Save connection",
-        "{config: ConnConfig (id 0 = new), password?, savePassword? (default true)}",
+        "{config: ConnConfig (id 0 = new), password?, savePassword? (default true), sshSecret?, saveSshSecret? (default true)}",
         conn_save
     ),
     spec!("conn.delete", "Delete connection", "{conn}", conn_delete),
     spec!(
         "conn.connect",
         "Connect",
-        "{conn, password?, savePassword? (default false)}",
+        "{conn, password?, savePassword? (default false), sshSecret? (SSH password or key passphrase), saveSshSecret? (default false)}",
         conn_connect
     ),
+    spec!(
+        "ssh.trust",
+        "Trust SSH host key",
+        "{host, port, fingerprint (as shown by the server in this session), replace? (key changed)}",
+        ssh_trust
+    ),
+    spec!("ssh.forget", "Forget SSH host key", "{host, port}", ssh_forget),
     spec!(
         "conn.setPassword",
         "Set password",
@@ -1210,7 +1276,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec!(
         "conn.test",
         "Test connection settings",
-        "{config: ConnConfig, password?}",
+        "{config: ConnConfig, password?, sshSecret?}",
         conn_test
     ),
     spec!("vault.status", "Password vault status", "{}", vault_status),

@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Instant;
 
 use dbcraft_core::{ConnConfig, Limits, ObjectList, ObjectPath, Outcome, ServerInfo, TableInfo, Value};
-use dbcraft_driver::{CancelToken, Connection, DriverError, ErrorKind};
+use dbcraft_driver::{CancelToken, Connection, DriverError, ErrorKind, SshAccess};
 
 pub(crate) enum Job {
     Databases,
@@ -52,13 +52,13 @@ pub(crate) struct Worker {
 
 impl Worker {
     /// Connect in a new thread; the first answer (request 0) says whether it worked.
-    pub(crate) fn start(cfg: ConnConfig, secret: Option<String>) -> Self {
+    pub(crate) fn start(cfg: ConnConfig, secret: Option<String>, ssh: SshAccess) -> Self {
         let (jobs, job_rx) = mpsc::channel::<(u64, Job)>();
         let (answer_tx, answers) = mpsc::channel();
         let name = format!("db-{}", cfg.id);
         let spawned = thread::Builder::new()
             .name(name)
-            .spawn(move || run(cfg, secret, job_rx, answer_tx.clone()));
+            .spawn(move || run(cfg, secret, ssh, job_rx, answer_tx.clone()));
         if let Err(e) = spawned {
             // Without a thread the receiver gets nothing; report the failure through a
             // channel of our own so tick() sees it like any other answer.
@@ -89,8 +89,14 @@ impl Worker {
     }
 }
 
-fn run(cfg: ConnConfig, secret: Option<String>, jobs: Receiver<(u64, Job)>, answers: Sender<(u64, Answer)>) {
-    let mut conn: Box<dyn Connection> = match dbcraft_driver::connect(&cfg, secret.as_deref()) {
+fn run(
+    cfg: ConnConfig,
+    secret: Option<String>,
+    ssh: SshAccess,
+    jobs: Receiver<(u64, Job)>,
+    answers: Sender<(u64, Answer)>,
+) {
+    let mut conn: Box<dyn Connection> = match dbcraft_driver::connect_with(&cfg, secret.as_deref(), &ssh) {
         Ok(c) => c,
         Err(e) => {
             let _ = answers.send((0, Answer::ConnectFailed(e)));
@@ -98,6 +104,7 @@ fn run(cfg: ConnConfig, secret: Option<String>, jobs: Receiver<(u64, Job)>, answ
         }
     };
     drop(secret);
+    drop(ssh);
     if answers.send((0, Answer::Connected(conn.info().clone()))).is_err() {
         return;
     }

@@ -261,10 +261,6 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Key file", "Schlüsseldatei"),
     ("SSH agent", "SSH-Agent"),
     (
-        "The database host is then resolved on the SSH server (e.g. 127.0.0.1). OpenSSH and PuTTY (.ppk) keys, host key check as in FTPCraft.",
-        "Der Datenbank-Host wird dann auf dem SSH-Server aufgelöst (z. B. 127.0.0.1). OpenSSH- und PuTTY-Schlüssel (.ppk), Host-Key-Prüfung wie in FTPCraft.",
-    ),
-    (
         "What may AI agents (MCP) do with this connection?",
         "Was dürfen KI-Agenten (MCP) mit dieser Verbindung?",
     ),
@@ -974,4 +970,60 @@ pub const TABLE: &[(&str, &str)] = &[
     ("design changed", "Entwurf geändert"),
     ("{n} changes", "{n} Änderungen"),
     ("{n} characters", "{n} Zeichen"),
+    (
+        "Host and port on the General page are seen from the SSH server (often 127.0.0.1). OpenSSH and PuTTY (.ppk) keys; the server's host key is shown on first contact and checked afterwards.",
+        "Host und Port auf der Seite „Allgemein“ gelten vom SSH-Server aus gesehen (oft 127.0.0.1). OpenSSH- und PuTTY-Schlüssel (.ppk); der Host-Schlüssel des Servers wird beim ersten Kontakt gezeigt und danach geprüft.",
+    ),
+    ("I have checked the new key", "Ich habe den neuen Schlüssel geprüft"),
+    ("Key passphrase for {name}", "Passphrase des Schlüssels für {name}"),
+    (
+        "Key trusted; test the connection again.",
+        "Schlüssel vertraut; bitte die Verbindung erneut testen.",
+    ),
+    (
+        "Not accepted; please try again.",
+        "Nicht angenommen, bitte noch einmal.",
+    ),
+    ("Passphrase", "Passphrase"),
+    ("SSH password", "SSH-Passwort"),
+    ("SSH password for {name}", "SSH-Passwort für {name}"),
+    (
+        "Someone may be intercepting the connection. Trust the new key only if the server administrator confirms it (e.g. the server was reinstalled).",
+        "Möglicherweise hört jemand die Verbindung ab. Dem neuen Schlüssel nur vertrauen, wenn die Server-Verwaltung ihn bestätigt (z. B. nach einer Neuinstallation).",
+    ),
+    (
+        "The SSH host key has changed",
+        "Der SSH-Host-Schlüssel hat sich geändert",
+    ),
+    (
+        "The SSH tunnel needs a host, a port and a user",
+        "Der SSH-Tunnel braucht Host, Port und Benutzer",
+    ),
+    (
+        "The fingerprint does not match the key the server showed ({fingerprint})",
+        "Der Fingerabdruck passt nicht zum Schlüssel, den der Server gezeigt hat ({fingerprint})",
+    ),
+    (
+        "Another key is trusted for this server; confirm the change with replace: true",
+        "Für diesen Server ist ein anderer Schlüssel hinterlegt; die Änderung mit replace: true bestätigen",
+    ),
+    ("Trust SSH host key", "SSH-Host-Schlüssel vertrauen"),
+    ("Forget SSH host key", "SSH-Host-Schlüssel vergessen"),
+    ("Trust key", "Schlüssel vertrauen"),
+    ("Trust key and connect", "Vertrauen und verbinden"),
+    ("Unknown SSH server", "Unbekannter SSH-Server"),
+    ("only for encrypted keys", "nur bei verschlüsselten Schlüsseln"),
+    ("trusted until now: {old}", "bisher vertraut: {old}"),
+    (
+        "{host}:{port} shows this {kind} key:",
+        "{host}:{port} zeigt diesen {kind}-Schlüssel:",
+    ),
+    (
+        "Compare it with the fingerprint from the server administrator (ssh-keygen -lf on the server). DBCraft remembers it and checks it on every connect.",
+        "Mit dem Fingerabdruck der Server-Verwaltung vergleichen (ssh-keygen -lf auf dem Server). DBCraft merkt ihn sich und prüft ihn bei jeder Verbindung.",
+    ),
+    (
+        "Give the fingerprint as SHA256:… (connect once to see it)",
+        "Fingerabdruck als SHA256:… angeben (einmal verbinden, dann wird er angezeigt)",
+    ),
 ];

@@ -6,6 +6,7 @@
 
 pub mod cmd;
 pub mod demo;
+pub mod known_hosts;
 mod passwords;
 pub mod store;
 pub mod vault;
@@ -19,7 +20,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use dbcraft_core::{ConnConfig, ConnId, ObjectList, ObjectPath, Outcome, ServerInfo, TableInfo};
-use dbcraft_driver::CancelToken;
+use dbcraft_driver::{CancelToken, DriverError, SshAccess, SshProblem};
 use jiff::Timestamp;
 use zeroize::Zeroizing;
 
@@ -121,6 +122,23 @@ pub enum Event {
     VaultLocked(ConnId),
     /// Something the user should know (e.g. the keychain is missing).
     Notice(String),
+    /// The SSH server's key is unknown (`expected: None`) or changed: show the fingerprint,
+    /// then `ssh.trust` and connect again. `conn` 0 = a connection test.
+    SshHostKey {
+        conn: ConnId,
+        host: String,
+        port: u16,
+        key_type: String,
+        fingerprint: String,
+        expected: Option<String>,
+    },
+    /// SSH password (or key passphrase) missing or wrong: ask, then `conn.connect` with
+    /// `sshSecret`.
+    NeedSshSecret {
+        conn: ConnId,
+        passphrase: bool,
+        wrong: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +222,13 @@ pub struct Session {
     pub vault: Option<vault::Vault>,
     /// Passwords typed in this session (also when they are not saved).
     session_passwords: HashMap<ConnId, Zeroizing<String>>,
+    /// SSH passwords or key passphrases typed in this session.
+    ssh_secrets: HashMap<ConnId, Zeroizing<String>>,
+    /// Trusted SSH server keys (`known_hosts` in the config folder).
+    pub known_hosts: known_hosts::KnownHosts,
+    /// Host keys SSH servers presented and that are not trusted yet, by `host:port`:
+    /// `ssh.trust` accepts only one of these.
+    ssh_seen: HashMap<String, (String, String)>,
     /// Running "test connection" workers by request.
     testers: HashMap<u64, Worker>,
     /// Saved queries (queries.json).
@@ -246,6 +271,9 @@ impl Session {
             settings: store::Settings::default(),
             vault: None,
             session_passwords: HashMap::new(),
+            ssh_secrets: HashMap::new(),
+            known_hosts: known_hosts::KnownHosts::default(),
+            ssh_seen: HashMap::new(),
             testers: HashMap::new(),
             saved: Vec::new(),
             history_dirty: false,
@@ -274,6 +302,7 @@ impl Session {
         s.settings = st.load_settings();
         s.vault = vault::Vault::load(&st.vault_path()).ok();
         s.saved = st.load_queries();
+        s.known_hosts = known_hosts::KnownHosts::load(&st.dir().join("known_hosts"));
         if s.settings.keep_history {
             s.history = st.load_history();
         }
@@ -348,16 +377,156 @@ impl Session {
             LogKind::Info,
             format!("Connecting to {}:{} as {}", cfg.host, cfg.port, cfg.user),
         );
-        let secret = match self.secret(&cfg) {
+        let secrets = self.secret(&cfg).and_then(|s| self.ssh_access(&cfg).map(|a| (s, a)));
+        let (secret, ssh) = match secrets {
             Ok(s) => s,
             Err(e) => {
                 self.events.push(e);
                 return Ok(());
             }
         };
+        if let Some(sc) = &cfg.ssh {
+            self.log(
+                id,
+                LogKind::Info,
+                format!("SSH tunnel via {}@{}:{}", sc.user.trim(), sc.host.trim(), sc.port),
+            );
+        }
         self.state.insert(id, ConnState::Connecting);
-        self.workers.insert(id, Worker::start(cfg, secret));
+        self.workers.insert(id, Worker::start(cfg, secret, ssh));
         Ok(())
+    }
+
+    /// What the SSH tunnel needs: trusted host key and the password or key passphrase typed in
+    /// this session or saved. A missing password is not asked for here: the tunnel checks the
+    /// host key first and then reports [`Event::NeedSshSecret`].
+    fn ssh_access(&mut self, cfg: &ConnConfig) -> std::result::Result<SshAccess, Event> {
+        let Some(sc) = &cfg.ssh else {
+            return Ok(SshAccess::default());
+        };
+        if cfg.demo.is_some() {
+            return Ok(SshAccess::default());
+        }
+        let known = self.known_hosts.fingerprint(&sc.host, sc.port).map(str::to_string);
+        let secret = match self.ssh_secrets.get(&cfg.id) {
+            Some(s) => Some(s.to_string()),
+            None => match passwords::ssh_account(sc) {
+                Some(account) => match self.saved_password(&account) {
+                    Ok(p) => p,
+                    Err(()) => return Err(Event::VaultLocked(cfg.id)),
+                },
+                None => None,
+            },
+        };
+        Ok(SshAccess { secret, known })
+    }
+
+    /// Remember an SSH password or key passphrase for this session.
+    pub(crate) fn remember_ssh_secret(&mut self, id: ConnId, secret: &str) {
+        self.ssh_secrets.insert(id, Zeroizing::new(secret.to_string()));
+    }
+
+    pub(crate) fn ssh_secret_forget(&mut self, id: ConnId) {
+        self.ssh_secrets.remove(&id);
+    }
+
+    /// Trust an SSH server key. If the server showed a key in this session, only that one is
+    /// accepted; otherwise (CLI: connect and trust are two processes) the given `SHA256:…`
+    /// fingerprint is taken as checked by the caller. `replace` is needed when another key is
+    /// trusted for that server (the key changed).
+    pub(crate) fn trust_host_key(&mut self, host: &str, port: u16, fingerprint: &str, replace: bool) -> Result<()> {
+        let k = format!("{}:{port}", host.trim().to_ascii_lowercase());
+        let fingerprint = fingerprint.trim();
+        let (key_type, seen) = match self.ssh_seen.get(&k).cloned() {
+            Some(s) => s,
+            None if fingerprint.starts_with("SHA256:") && fingerprint.len() > 20 && !fingerprint.contains(' ') => {
+                ("ssh".to_string(), fingerprint.to_string())
+            }
+            None => {
+                return err(dbcraft_i18n::tr(
+                    "Give the fingerprint as SHA256:… (connect once to see it)",
+                ));
+            }
+        };
+        if seen != fingerprint {
+            return err(dbcraft_i18n::trf(
+                "The fingerprint does not match the key the server showed ({fingerprint})",
+                &[("fingerprint", &seen)],
+            ));
+        }
+        if let Some(old) = self.known_hosts.fingerprint(host, port)
+            && old != seen
+            && !replace
+        {
+            return err(dbcraft_i18n::tr(
+                "Another key is trusted for this server; confirm the change with replace: true",
+            ));
+        }
+        self.known_hosts
+            .trust(host, port, &key_type, &seen)
+            .map_err(|e| EngineError(e.to_string()))?;
+        self.ssh_seen.remove(&k);
+        Ok(())
+    }
+
+    /// A connection failed on the SSH side with something the user can resolve: ask.
+    fn ssh_problem(&mut self, conn: ConnId, e: &DriverError) {
+        match e.ssh.as_deref() {
+            Some(SshProblem::HostKeyUnknown {
+                host,
+                port,
+                key_type,
+                fingerprint,
+            }) => {
+                self.ssh_seen.insert(
+                    format!("{}:{port}", host.to_ascii_lowercase()),
+                    (key_type.clone(), fingerprint.clone()),
+                );
+                self.events.push(Event::SshHostKey {
+                    conn,
+                    host: host.clone(),
+                    port: *port,
+                    key_type: key_type.clone(),
+                    fingerprint: fingerprint.clone(),
+                    expected: None,
+                });
+            }
+            Some(SshProblem::HostKeyChanged {
+                host,
+                port,
+                key_type,
+                expected,
+                got,
+            }) => {
+                self.ssh_seen.insert(
+                    format!("{}:{port}", host.to_ascii_lowercase()),
+                    (key_type.clone(), got.clone()),
+                );
+                self.events.push(Event::SshHostKey {
+                    conn,
+                    host: host.clone(),
+                    port: *port,
+                    key_type: key_type.clone(),
+                    fingerprint: got.clone(),
+                    expected: Some(expected.clone()),
+                });
+            }
+            Some(SshProblem::SecretNeeded { wrong }) if conn != 0 => {
+                if *wrong {
+                    self.ssh_secrets.remove(&conn);
+                }
+                let passphrase = self
+                    .conn(conn)
+                    .and_then(|c| c.ssh.as_ref())
+                    .is_some_and(|s| s.auth == dbcraft_core::SshAuth::Key);
+                self.events.push(Event::NeedSshSecret {
+                    conn,
+                    passphrase,
+                    wrong: *wrong,
+                });
+            }
+            _ => {}
+        }
     }
 
     /// Password for a connection: none for demo connections, else the one typed in this
@@ -420,10 +589,24 @@ impl Session {
     }
 
     /// Start a test connection with unsaved settings; the answer is a request result.
-    pub(crate) fn test_connection(&mut self, cfg: ConnConfig, secret: Option<String>) -> u64 {
+    /// `ssh_secret` = typed SSH password or passphrase, else the saved one.
+    pub(crate) fn test_connection(
+        &mut self,
+        cfg: ConnConfig,
+        secret: Option<String>,
+        ssh_secret: Option<String>,
+    ) -> u64 {
         let id = self.next_req;
         self.next_req += 1;
-        self.testers.insert(id, Worker::start(cfg, secret));
+        let ssh = match &cfg.ssh {
+            Some(sc) => SshAccess {
+                secret: ssh_secret
+                    .or_else(|| passwords::ssh_account(sc).and_then(|a| self.saved_password(&a).ok().flatten())),
+                known: self.known_hosts.fingerprint(&sc.host, sc.port).map(str::to_string),
+            },
+            None => SshAccess::default(),
+        };
+        self.testers.insert(id, Worker::start(cfg, secret, ssh));
         self.requests.insert(
             id,
             Request {
@@ -475,10 +658,10 @@ impl Session {
         let mut refused = None;
         if session != 0 && !self.sides.contains_key(&(conn, session)) {
             match self.conn(conn).cloned() {
-                Some(cfg) => match self.secret(&cfg) {
-                    Ok(secret) => {
+                Some(cfg) => match self.secret(&cfg).and_then(|s| self.ssh_access(&cfg).map(|a| (s, a))) {
+                    Ok((secret, ssh)) => {
                         self.log(conn, LogKind::Info, format!("Query session {session}: connecting"));
-                        self.sides.insert((conn, session), Worker::start(cfg, secret));
+                        self.sides.insert((conn, session), Worker::start(cfg, secret, ssh));
                     }
                     // The main connection's open() already asked the user.
                     Err(_) => refused = Some(dbcraft_i18n::tr("A password is needed first").to_string()),
@@ -571,7 +754,10 @@ impl Session {
             for (_, a) in answers {
                 match a {
                     Answer::Connected(info) => result = Some(ReqState::Done(Reply::Tested(info))),
-                    Answer::ConnectFailed(e) => result = Some(ReqState::Failed(e.message)),
+                    Answer::ConnectFailed(e) => {
+                        self.ssh_problem(0, &e);
+                        result = Some(ReqState::Failed(e.message));
+                    }
                     _ => {}
                 }
             }
@@ -661,6 +847,7 @@ impl Session {
             }
             Answer::ConnectFailed(e) => {
                 self.log(conn, LogKind::Error, e.message.clone());
+                self.ssh_problem(conn, &e);
                 self.state.insert(conn, ConnState::Failed(e.message.clone()));
                 self.events.push(Event::ConnectFailed(conn, e.message));
                 self.workers.remove(&conn);

@@ -390,7 +390,7 @@ fn without_a_saved_password_the_engine_asks_instead_of_guessing() -> T {
 }
 
 #[test]
-fn sql_server_really_connects_and_ssh_says_it_comes_later() -> T {
+fn sql_server_really_connects_and_an_incomplete_ssh_tunnel_is_refused() -> T {
     let mut s = Session::new();
     exec(
         &mut s,
@@ -407,10 +407,17 @@ fn sql_server_really_connects_and_ssh_says_it_comes_later() -> T {
     );
     let mut ssh = closed_port_config(dbcraft_core::DbKind::MySql);
     ssh.ssh = Some(dbcraft_core::SshConfig::default());
-    exec(&mut s, "conn.save", json!({"config": ssh}))?;
+    // Saving refuses it; a file edited by hand still must not get far.
+    assert!(exec(&mut s, "conn.save", json!({"config": ssh})).is_err());
+    ssh.id = 2;
+    s.conns.push(ssh);
     exec(&mut s, "conn.connect", json!({"conn": 2, "password": "x"}))?;
     s.settle(WAIT);
-    assert!(matches!(s.conn_state(2), ConnState::Failed(e) if e.contains("M6")));
+    assert!(
+        matches!(s.conn_state(2), ConnState::Failed(e) if e.contains("host and user")),
+        "{:?}",
+        s.conn_state(2)
+    );
     Ok(())
 }
 
@@ -1191,4 +1198,86 @@ fn every_command_is_listed_once() {
     let n = ids.len();
     ids.dedup();
     assert_eq!(ids.len(), n);
+}
+
+/// The whole SSH flow through the engine against the in-process SSH server: unknown host key
+/// → trust → password asked → wrong password asked again → tunnel up (the database behind it
+/// is closed, which the message says).
+#[test]
+fn ssh_tunnel_asks_for_host_key_and_password() -> T {
+    use dbcraft_driver::testing;
+    let Some(srv) = testing::start() else {
+        return Err("test SSH server did not start".into());
+    };
+    let mut s = Session::new();
+    let mut cfg = closed_port_config(dbcraft_core::DbKind::MariaDb);
+    cfg.ssh = Some(dbcraft_core::SshConfig {
+        host: "127.0.0.1".into(),
+        port: srv.port,
+        user: testing::USER.into(),
+        auth: dbcraft_core::SshAuth::Password,
+        key_file: String::new(),
+    });
+    exec(&mut s, "conn.save", json!({"config": cfg, "password": "pw"}))?;
+    exec(&mut s, "conn.connect", json!({"conn": 1}))?;
+    s.settle(WAIT);
+    let key = s.events.iter().find_map(|e| match e {
+        crate::Event::SshHostKey {
+            conn: 1,
+            fingerprint,
+            expected: None,
+            ..
+        } => Some(fingerprint.clone()),
+        _ => None,
+    });
+    assert_eq!(key.as_deref(), Some(srv.fingerprint.as_str()), "{:?}", s.events);
+    // Only the fingerprint the server showed can be trusted.
+    let host = json!({"host": "127.0.0.1", "port": srv.port});
+    let mut wrong = host.clone();
+    wrong["fingerprint"] = json!("SHA256:nope");
+    assert!(exec(&mut s, "ssh.trust", wrong).is_err());
+    let mut right = host.clone();
+    right["fingerprint"] = json!(srv.fingerprint);
+    exec(&mut s, "ssh.trust", right)?;
+    assert_eq!(
+        s.known_hosts.fingerprint("127.0.0.1", srv.port),
+        Some(srv.fingerprint.as_str())
+    );
+
+    s.events.clear();
+    exec(&mut s, "conn.connect", json!({"conn": 1}))?;
+    s.settle(WAIT);
+    assert!(
+        s.events.contains(&crate::Event::NeedSshSecret {
+            conn: 1,
+            passphrase: false,
+            wrong: false
+        }),
+        "{:?}",
+        s.events
+    );
+    s.events.clear();
+    exec(&mut s, "conn.connect", json!({"conn": 1, "sshSecret": "nope"}))?;
+    s.settle(WAIT);
+    assert!(
+        s.events.contains(&crate::Event::NeedSshSecret {
+            conn: 1,
+            passphrase: false,
+            wrong: true
+        }),
+        "{:?}",
+        s.events
+    );
+    exec(
+        &mut s,
+        "conn.connect",
+        json!({"conn": 1, "sshSecret": testing::PASSWORD}),
+    )?;
+    s.settle(WAIT);
+    match s.conn_state(1) {
+        ConnState::Failed(m) => assert!(m.contains("SSH tunnel"), "{m}"),
+        other => return Err(format!("expected a failed connection, got {other:?}")),
+    }
+    assert_eq!(srv.logins.load(std::sync::atomic::Ordering::SeqCst), 1);
+    Ok(())
 }

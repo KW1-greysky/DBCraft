@@ -24,16 +24,12 @@ pub(crate) enum Job {
         limits: Limits,
         cancel: CancelToken,
         on_error: Option<String>,
-        /// Belongs to a transaction opened by an earlier job (also COMMIT/ROLLBACK).
-        in_tx: bool,
     },
 }
 
-impl Job {
-    fn in_tx(&self) -> bool {
-        matches!(self, Job::Execute { in_tx: true, .. })
-    }
-}
+/// A job and whether a transaction of its session was open when it was queued (set by the
+/// engine for every job; COMMIT/ROLLBACK count as inside).
+type Queued = (u64, Job, bool);
 
 /// Result of one statement.
 #[derive(Clone, Debug, PartialEq)]
@@ -61,14 +57,14 @@ pub(crate) enum Answer {
 }
 
 pub(crate) struct Worker {
-    jobs: Sender<(u64, Job)>,
+    jobs: Sender<Queued>,
     answers: Receiver<(u64, Answer)>,
 }
 
 impl Worker {
     /// Connect in a new thread; the first answer (request 0) says whether it worked.
     pub(crate) fn start(cfg: ConnConfig, secret: Option<String>, ssh: SshAccess) -> Self {
-        let (jobs, job_rx) = mpsc::channel::<(u64, Job)>();
+        let (jobs, job_rx) = mpsc::channel::<Queued>();
         let (answer_tx, answers) = mpsc::channel();
         let name = format!("db-{}", cfg.id);
         let spawned = thread::Builder::new()
@@ -87,8 +83,8 @@ impl Worker {
         Self { jobs, answers }
     }
 
-    pub(crate) fn send(&self, req: u64, job: Job) -> bool {
-        self.jobs.send((req, job)).is_ok()
+    pub(crate) fn send(&self, req: u64, job: Job, in_tx: bool) -> bool {
+        self.jobs.send((req, job, in_tx)).is_ok()
     }
 
     /// Answers received so far; `Err(())` once the thread is gone.
@@ -112,7 +108,7 @@ fn run(
     cfg: ConnConfig,
     secret: Option<String>,
     ssh: SshAccess,
-    jobs: Receiver<(u64, Job)>,
+    jobs: Receiver<Queued>,
     answers: Sender<(u64, Answer)>,
 ) {
     // The secrets stay in this thread to connect again after the connection was lost.
@@ -136,7 +132,7 @@ fn run(
 fn serve(
     mut connect: impl FnMut() -> dbcraft_driver::Result<Box<dyn Connection>>,
     idle_check: Duration,
-    jobs: &Receiver<(u64, Job)>,
+    jobs: &Receiver<Queued>,
     answers: &Sender<(u64, Answer)>,
 ) {
     let mut conn = match connect() {
@@ -151,8 +147,14 @@ fn serve(
     }
     let mut last = Instant::now();
     let mut broken = false;
+    // A transaction was lost with a connection: every job still queued inside it is refused
+    // until the engine has noticed (its next jobs come without `in_tx`).
+    let mut tx_gone = false;
     // Ends when the session drops its sender (disconnect) or stops listening.
-    while let Ok((req, job)) = jobs.recv() {
+    while let Ok((req, job, in_tx)) = jobs.recv() {
+        if !in_tx {
+            tx_gone = false;
+        }
         if !broken && last.elapsed() >= idle_check && conn.ping().is_err() {
             broken = true;
         }
@@ -161,23 +163,10 @@ fn serve(
                 Ok(c) => {
                     conn = c;
                     broken = false;
-                    let tx_lost = job.in_tx();
+                    tx_gone = in_tx;
                     let info = conn.info().clone();
-                    if answers.send((0, Answer::Reconnected { info, tx_lost })).is_err() {
+                    if answers.send((0, Answer::Reconnected { info, tx_lost: in_tx })).is_err() {
                         return;
-                    }
-                    if tx_lost {
-                        let e = DriverError::new(
-                            ErrorKind::Connect,
-                            dbcraft_i18n::tr(
-                                "The connection was lost and the open transaction with it (the server rolled it back). Nothing was run; DBCraft is connected again.",
-                            ),
-                        );
-                        if answers.send((req, Answer::Failed(e))).is_err() {
-                            return;
-                        }
-                        last = Instant::now();
-                        continue;
                     }
                 }
                 Err(e) => {
@@ -186,6 +175,19 @@ fn serve(
                     return;
                 }
             }
+        }
+        if tx_gone {
+            let e = DriverError::new(
+                ErrorKind::Connect,
+                dbcraft_i18n::tr(
+                    "The connection was lost and the open transaction with it (the server rolled it back). Nothing was run; DBCraft is connected again.",
+                ),
+            );
+            if answers.send((req, Answer::Failed(e))).is_err() {
+                return;
+            }
+            last = Instant::now();
+            continue;
         }
         let mut answer = handle(conn.as_mut(), job);
         if lost_connection(&answer) && conn.ping().is_err() {
@@ -246,7 +248,6 @@ fn handle(conn: &mut dyn Connection, job: Job) -> Answer {
             limits,
             cancel,
             on_error,
-            in_tx: _,
         } => {
             let mut out = Vec::new();
             for (sql, params) in statements {
@@ -337,7 +338,6 @@ mod tests {
             limits: Limits::default(),
             cancel: CancelToken::new(),
             on_error: Some("ROLLBACK".into()),
-            in_tx: false,
         };
         let sqls: Vec<String> = match handle(&mut c, job) {
             Answer::Statements(list) => list.into_iter().map(|s| s.sql).collect(),
@@ -403,14 +403,13 @@ mod tests {
         }
     }
 
-    fn exec_job(sql: &str, in_tx: bool) -> Job {
+    fn exec_job(sql: &str) -> Job {
         Job::Execute {
             db: "d".into(),
             statements: vec![(sql.to_string(), Vec::new())],
             limits: Limits::default(),
             cancel: CancelToken::new(),
             on_error: None,
-            in_tx,
         }
     }
 
@@ -448,34 +447,57 @@ mod tests {
 
         // 1: dead while idle: the ping notices, reconnect, then the job runs once.
         cut.store(true, Ordering::SeqCst);
-        let _ = job_tx.send((1, exec_job("UPDATE a", false)));
+        let _ = job_tx.send((1, exec_job("UPDATE a"), false));
         assert!(matches!(next(), Some((0, Answer::Reconnected { tx_lost: false, .. }))));
         assert!(matches!(next(), Some((1, Answer::Statements(_)))));
         // 1b: lost while the statement runs: the error says so; not repeated.
-        let _ = job_tx.send((11, exec_job("CUT b", false)));
+        let _ = job_tx.send((11, exec_job("CUT b"), false));
         let noted = matches!(next(), Some((11, Answer::Statements(list)))
             if list.iter().any(|s| s.outcome.as_ref().is_err_and(|e| e.message.contains("repeats nothing"))));
         assert!(noted, "the error must say that the connection was lost");
         // The next job reconnects first.
-        let _ = job_tx.send((12, exec_job("SELECT 0", false)));
+        let _ = job_tx.send((12, exec_job("SELECT 0"), false));
         assert!(matches!(next(), Some((0, Answer::Reconnected { tx_lost: false, .. }))));
         assert!(matches!(next(), Some((12, Answer::Statements(_)))));
         // 2: dead while idle, job inside a transaction: reconnect, job not run.
         cut.store(true, Ordering::SeqCst);
-        let _ = job_tx.send((2, exec_job("COMMIT", true)));
+        let _ = job_tx.send((2, exec_job("COMMIT"), true));
         assert!(matches!(next(), Some((0, Answer::Reconnected { tx_lost: true, .. }))));
         assert!(matches!(next(), Some((2, Answer::Failed(e))) if e.message.contains("transaction")));
         // 3: a normal job afterwards runs on the new connection.
-        let _ = job_tx.send((3, exec_job("SELECT 1", false)));
+        let _ = job_tx.send((3, exec_job("SELECT 1"), false));
         assert!(matches!(next(), Some((3, Answer::Statements(_)))));
+        // 4: several jobs of the lost transaction already queued: all refused, until the first
+        // job from outside it.
+        cut.store(true, Ordering::SeqCst);
+        let _ = job_tx.send((20, exec_job("UPDATE q"), true));
+        let _ = job_tx.send((21, exec_job("COMMIT"), true));
+        let _ = job_tx.send((22, exec_job("SELECT 2"), false));
+        assert!(matches!(next(), Some((0, Answer::Reconnected { tx_lost: true, .. }))));
+        assert!(matches!(next(), Some((20, Answer::Failed(_)))));
+        assert!(matches!(next(), Some((21, Answer::Failed(_)))));
+        assert!(matches!(next(), Some((22, Answer::Statements(_)))));
+        // 5: a schema job of that session notices first: the transaction is still reported lost
+        // and the COMMIT behind it is refused.
+        cut.store(true, Ordering::SeqCst);
+        let _ = job_tx.send((30, Job::Databases, true));
+        let _ = job_tx.send((31, exec_job("COMMIT"), true));
+        assert!(matches!(next(), Some((0, Answer::Reconnected { tx_lost: true, .. }))));
+        assert!(matches!(next(), Some((30, Answer::Failed(_)))));
+        assert!(matches!(next(), Some((31, Answer::Failed(_)))));
         drop(job_tx);
         let _ = t.join();
         let ran = ran.lock().map(|r| r.clone()).unwrap_or_default();
         assert_eq!(
             ran,
-            vec!["UPDATE a".to_string(), "SELECT 0".into(), "SELECT 1".into()],
-            "UPDATE once, CUT never arrived, COMMIT never ran"
+            vec![
+                "UPDATE a".to_string(),
+                "SELECT 0".into(),
+                "SELECT 1".into(),
+                "SELECT 2".into()
+            ],
+            "UPDATE once, CUT never arrived, no statement of a lost transaction ran"
         );
-        assert_eq!(connects.load(Ordering::SeqCst), 4);
+        assert_eq!(connects.load(Ordering::SeqCst), 6);
     }
 }

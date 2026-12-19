@@ -485,12 +485,12 @@ impl Session {
         let msg = if tx_lost {
             self.open_tx.insert((conn, session), false);
             dbcraft_i18n::trf(
-                "{name}: the connection was lost; the open transaction was rolled back by the server. Connected again.",
+                "{name}: the connection was lost; the open transaction was rolled back by the server. Connected again; session settings (SET, temporary tables, variables) start fresh.",
                 &[("name", &name)],
             )
         } else {
             dbcraft_i18n::trf(
-                "{name}: the connection was lost and has been opened again.",
+                "{name}: the connection was lost and has been opened again. Session settings (SET, temporary tables, variables) start fresh.",
                 &[("name", &name)],
             )
         };
@@ -720,7 +720,11 @@ impl Session {
         } else {
             self.sides.get(&(conn, session))
         };
-        let sent = refused.is_none() && worker.is_some_and(|w| w.send(id, job));
+        // Part of a transaction opened earlier (also COMMIT/ROLLBACK, also schema jobs of that
+        // session): after a lost connection the worker refuses it instead of running it on a new
+        // connection outside the transaction.
+        let in_tx = self.open_tx.get(&(conn, session)).copied().unwrap_or(false);
+        let sent = refused.is_none() && worker.is_some_and(|w| w.send(id, job, in_tx));
         let state = match (sent, refused) {
             (true, _) => ReqState::Pending,
             (false, Some(why)) => ReqState::Failed(why),

@@ -1046,14 +1046,6 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Wait", "Warten"),
     ("s", "s"),
     (
-        "{name}: the connection was lost and has been opened again.",
-        "{name}: Die Verbindung war abgerissen und ist wieder offen.",
-    ),
-    (
-        "{name}: the connection was lost; the open transaction was rolled back by the server. Connected again.",
-        "{name}: Die Verbindung war abgerissen; die offene Transaktion hat der Server zurückgerollt. Wieder verbunden.",
-    ),
-    (
         "Production connection: {n} statement(s) may change data or structure; confirm them first (confirmed: true)",
         "Produktions-Verbindung: {n} Anweisung(en) können Daten oder Struktur ändern; zuerst bestätigen (confirmed: true)",
     ),
@@ -1065,5 +1057,13 @@ pub const TABLE: &[(&str, &str)] = &[
     (
         "{name}: these statements may change data or structure:",
         "{name}: Diese Anweisungen können Daten oder Struktur ändern:",
+    ),
+    (
+        "{name}: the connection was lost and has been opened again. Session settings (SET, temporary tables, variables) start fresh.",
+        "{name}: Die Verbindung war abgerissen und ist wieder offen. Sitzungseinstellungen (SET, temporäre Tabellen, Variablen) beginnen neu.",
+    ),
+    (
+        "{name}: the connection was lost; the open transaction was rolled back by the server. Connected again; session settings (SET, temporary tables, variables) start fresh.",
+        "{name}: Die Verbindung war abgerissen; die offene Transaktion hat der Server zurückgerollt. Wieder verbunden; Sitzungseinstellungen (SET, temporäre Tabellen, Variablen) beginnen neu.",
     ),
 ];

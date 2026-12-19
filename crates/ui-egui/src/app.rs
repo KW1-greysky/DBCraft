@@ -1983,8 +1983,7 @@ impl App {
         });
         // Production: statements that may write are shown and confirmed first (KONZEPT 4.7).
         let (conn, cursor) = (q.conn, q.cursor);
-        if !explain
-            && let Some(c) = self.conn(conn)
+        if let Some(c) = self.conn(conn)
             && c.production
         {
             let d = if c.kind == DbKind::MsSql {
@@ -1994,7 +1993,7 @@ impl App {
             };
             let writing: Vec<String> = dbcraft_engine::cmd::query_statements(&sql, d, all, cursor)
                 .into_iter()
-                .filter(|st| !dbcraft_sql::is_read_only(st, d))
+                .filter(|st| dbcraft_engine::cmd::writes(st, d, explain))
                 .map(|st| st.trim().to_string())
                 .collect();
             if !writing.is_empty() {

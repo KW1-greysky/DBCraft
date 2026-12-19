@@ -11,22 +11,68 @@ const READING: &[&str] = &[
 /// … unless one of these words appears anywhere in them (outside strings, comments and
 /// quoted names): `WITH … DELETE`, `SELECT … INTO` (new table / file / variable),
 /// `EXPLAIN ANALYZE` (runs the statement), `SELECT … FOR UPDATE` (locks rows).
+/// A T-SQL batch needs no `;` between statements (`SELECT 1 KILL 55` is two), so these also
+/// count anywhere.
 const WRITING_INSIDE: &[&str] = &[
-    "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "INTO", "ANALYZE", "CREATE", "ALTER", "DROP", "TRUNCATE", "EXEC",
-    "EXECUTE", "CALL",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "MERGE",
+    "REPLACE",
+    "INTO",
+    "ANALYZE",
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "TRUNCATE",
+    "EXEC",
+    "EXECUTE",
+    "CALL",
+    "GRANT",
+    "REVOKE",
+    "DENY",
+    "KILL",
+    "COMMIT",
+    "ROLLBACK",
+    "BEGIN",
+    "BACKUP",
+    "RESTORE",
+    "DBCC",
+    "SHUTDOWN",
+    "RECONFIGURE",
+    "CHECKPOINT",
 ];
+/// T-SQL only: `SELECT 1 SET …` (in MySQL `SET` also appears in `CHARACTER SET`).
+const WRITING_INSIDE_TSQL: &[&str] = &["SET"];
 
-/// `true` if the statement only reads (empty and comment-only text also count as reading).
-pub fn is_read_only(sql: &str, d: Dialect) -> bool {
-    let words: Vec<String> = tokenize(sql, d)
+fn words(sql: &str, d: Dialect) -> Vec<String> {
+    tokenize(sql, d)
         .into_iter()
         .filter(|t| matches!(t.kind, TokenKind::Keyword | TokenKind::Ident))
         .filter_map(|t| sql.get(t.range).map(str::to_ascii_uppercase))
-        .collect();
+        .collect()
+}
+
+/// `true` if the statement only reads (empty and comment-only text also count as reading).
+pub fn is_read_only(sql: &str, d: Dialect) -> bool {
+    let words = words(sql, d);
     let Some(first) = words.first() else {
         return true;
     };
-    READING.contains(&first.as_str()) && !words.iter().any(|w| WRITING_INSIDE.contains(&w.as_str()))
+    let writing = |w: &String| {
+        WRITING_INSIDE.contains(&w.as_str()) || (d == Dialect::MsSql && WRITING_INSIDE_TSQL.contains(&w.as_str()))
+    };
+    READING.contains(&first.as_str()) && !words.iter().any(writing)
+}
+
+/// Would "explain" this statement run it? MySQL/MariaDB `EXPLAIN ANALYZE` / `ANALYZE` do;
+/// T-SQL plans are made with SHOWPLAN on, unless the batch switches it off (`SET SHOWPLAN_… OFF`).
+pub fn explain_runs(sql: &str, d: Dialect) -> bool {
+    let words = words(sql, d);
+    match d {
+        Dialect::MySql => words.iter().any(|w| w == "ANALYZE"),
+        Dialect::MsSql => words.iter().any(|w| w.starts_with("SHOWPLAN")),
+    }
 }
 
 /// The statements of `sql` (split by dialect) that are not read only.
@@ -79,9 +125,36 @@ mod tests {
             ("DROP DATABASE shop", Dialect::MySql),
             ("GRANT ALL ON *.* TO x", Dialect::MySql),
             ("BEGIN TRANSACTION", Dialect::MsSql),
+            // T-SQL batches without semicolons.
+            ("SELECT 1 KILL 55", Dialect::MsSql),
+            ("SELECT 1 GRANT CONTROL TO x", Dialect::MsSql),
+            ("SELECT 1 REVOKE SELECT ON t FROM x", Dialect::MsSql),
+            ("SELECT 1 DENY SELECT ON t TO x", Dialect::MsSql),
+            ("SELECT 1 SET IDENTITY_INSERT t ON", Dialect::MsSql),
+            ("SELECT 1 COMMIT", Dialect::MsSql),
+            ("SELECT 1 ROLLBACK", Dialect::MsSql),
+            ("SELECT 1 BACKUP DATABASE d TO DISK = 'x'", Dialect::MsSql),
+            ("SELECT 1 RESTORE DATABASE d FROM DISK = 'x'", Dialect::MsSql),
+            ("SELECT 1 DBCC SHRINKDATABASE(d)", Dialect::MsSql),
+            ("SELECT 1 SHUTDOWN", Dialect::MsSql),
         ] {
             assert!(!is_read_only(sql, d), "{sql}");
         }
+        // MySQL: CHARACTER SET inside a SELECT is not a write.
+        assert!(is_read_only(
+            "SELECT CAST(a AS CHAR CHARACTER SET utf8mb4) FROM t",
+            Dialect::MySql
+        ));
+    }
+
+    #[test]
+    fn explaining_runs_only_with_analyze_or_showplan_off() {
+        assert!(!explain_runs("SELECT 1", Dialect::MySql));
+        assert!(!explain_runs("UPDATE t SET a = 1", Dialect::MySql));
+        assert!(explain_runs("ANALYZE SELECT 1", Dialect::MySql));
+        assert!(!explain_runs("DELETE FROM t", Dialect::MsSql));
+        assert!(!explain_runs("UPDATE t SET a = 1", Dialect::MsSql));
+        assert!(explain_runs("SET SHOWPLAN_ALL OFF DELETE FROM t", Dialect::MsSql));
     }
 
     #[test]

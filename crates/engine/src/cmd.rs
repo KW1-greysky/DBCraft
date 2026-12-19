@@ -530,9 +530,6 @@ fn run_statements(
         };
         s.log(conn, LogKind::Sent, format!("{}{extra}", shorten(sql)));
     }
-    // Part of a transaction opened earlier (also COMMIT/ROLLBACK): after a lost connection
-    // these statements must not run on a new one.
-    let in_tx = s.open_tx.get(&(conn, session)).copied().unwrap_or(false);
     s.submit_to(
         conn,
         session,
@@ -546,7 +543,6 @@ fn run_statements(
             limits,
             cancel: CancelToken::new(),
             on_error,
-            in_tx,
         },
     )
 }
@@ -954,6 +950,15 @@ fn db_drop(s: &mut Session, p: &Json) -> Result<Json> {
 
 // ---- queries -------------------------------------------------------------------------------
 
+/// May this statement change something when `query.run` sends it (`explain`: as a plan only)?
+pub fn writes(st: &str, d: Dialect, explain: bool) -> bool {
+    if explain {
+        dbcraft_sql::explain_runs(st, d)
+    } else {
+        !dbcraft_sql::is_read_only(st, d)
+    }
+}
+
 /// The statements `query.run` sends: all of `sql` (`all`), else the one at `cursor`.
 pub fn query_statements(sql: &str, d: Dialect, all: bool, cursor: usize) -> Vec<String> {
     if all {
@@ -986,10 +991,13 @@ fn query_run(s: &mut Session, p: &Json) -> Result<Json> {
         return err(tr("Nothing to run"));
     }
     // Production (KONZEPT 4.7): statements that are not clearly read only need a confirmation.
-    // EXPLAIN / SHOWPLAN does not run the statement.
+    // EXPLAIN / SHOWPLAN does not run the statement, unless ANALYZE or SET is in it.
     let production = s.conn(conn).is_some_and(|c| c.production);
-    if production && !opt_bool(p, "explain", false) && !opt_bool(p, "confirmed", false) {
-        let writing = picked.iter().filter(|st| !dbcraft_sql::is_read_only(st, d)).count();
+    if production && !opt_bool(p, "confirmed", false) {
+        let writing = picked
+            .iter()
+            .filter(|st| writes(st, d, opt_bool(p, "explain", false)))
+            .count();
         if writing > 0 {
             return err(trf(
                 "Production connection: {n} statement(s) may change data or structure; confirm them first (confirmed: true)",

@@ -693,6 +693,13 @@ impl Session {
             })
         {
             list.remove(0);
+            // …and on SQL Server ends with lifting it again (after success or an error).
+            if list
+                .last()
+                .is_some_and(|s| s.outcome.is_ok() && s.sql == dbcraft_sql::ddl::LOCK_RESET_MSSQL)
+            {
+                list.pop();
+            }
         }
         match (&reply, &kind) {
             (Reply::Databases(v), _) => {

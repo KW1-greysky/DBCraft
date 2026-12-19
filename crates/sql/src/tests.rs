@@ -19,7 +19,9 @@ mod generators {
         let s = delete(&p, Dialect::MsSql, &[("id", &id)]);
         assert_eq!(s.sql, "DELETE FROM [dbo].[orders] WHERE [id] = @P1");
         let s = insert(&p, Dialect::MsSql, &[("a", &Value::Null), ("b", &v)]);
-        assert_eq!(s.sql, "INSERT INTO [dbo].[orders] ([a], [b]) VALUES (@P1, @P2)");
+        // T-SQL: NULL as the keyword (a typed NULL parameter would not fit varbinary columns).
+        assert_eq!(s.sql, "INSERT INTO [dbo].[orders] ([a], [b]) VALUES (NULL, @P1)");
+        assert_eq!(s.params, vec![v.clone()]);
         assert_eq!(
             s.display,
             "INSERT INTO [dbo].[orders] ([a], [b]) VALUES (NULL, 'it''s')"
@@ -212,6 +214,7 @@ mod ddl {
             ref_columns: vec!["name".into()],
             on_delete: "CASCADE".into(),
             on_update: "RESTRICT".into(),
+            ref_schema: String::new(),
         });
         d.checks[0].expr = "char_length(`name`) > 1".into();
         d.comment = "Kunden – it's \\ ok".into();
@@ -263,6 +266,7 @@ mod ddl {
             ref_columns: vec!["no".into()],
             on_delete: "RESTRICT".into(),
             on_update: String::new(),
+            ref_schema: String::new(),
         });
         assert_eq!(
             alter(&t, &d, Dialect::MsSql),
@@ -271,11 +275,64 @@ mod ddl {
                 "EXEC sp_rename N'dbo.customers.name', N'full_name', N'COLUMN'".to_string(),
                 "ALTER TABLE [dbo].[customers] ALTER COLUMN [full_name] varchar(100) NULL".to_string(),
                 "ALTER TABLE [dbo].[customers] ADD [phone] nvarchar(30) NULL".to_string(),
-                "ALTER TABLE [dbo].[customers] ADD CONSTRAINT [fk_x] FOREIGN KEY ([phone]) REFERENCES [phones] ([no]) \
-                 ON DELETE NO ACTION"
+                "ALTER TABLE [dbo].[customers] ADD CONSTRAINT [fk_x] FOREIGN KEY ([phone]) \
+                 REFERENCES [dbo].[phones] ([no]) ON DELETE NO ACTION"
                     .to_string(),
             ]
         );
+    }
+
+    /// SQL Server: a default is a named constraint; it goes before the column changes and comes
+    /// back afterwards. Comments are extended properties.
+    #[test]
+    fn tsql_defaults_and_comments() {
+        let mut t = customers("dbo");
+        let name = t.columns.iter().position(|c| c.name == "name").unwrap_or(0);
+        t.columns[name].default = "N'?'".into();
+        t.columns[name].default_name = "DF_name".into();
+        let mut d = TableDesign::from_table(&t);
+        let n = position(&d, "name");
+        // Wider type: the default must go first and come back.
+        d.columns[n].column.ty = "varchar(200)".into();
+        let e = position(&d, "email");
+        d.columns[e].column.default = "N'x@y'".into();
+        d.columns[e].column.comment = "Mail 'address'".into();
+        d.comment = "Kunden".into();
+        assert_eq!(
+            alter(&t, &d, Dialect::MsSql),
+            vec![
+                "ALTER TABLE [dbo].[customers] ADD DEFAULT N'x@y' FOR [email]".to_string(),
+                "EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'Mail ''address''', \
+                 @level0type = N'SCHEMA', @level0name = N'dbo', @level1type = N'TABLE', @level1name = N'customers', \
+                 @level2type = N'COLUMN', @level2name = N'email'"
+                    .to_string(),
+                "ALTER TABLE [dbo].[customers] DROP CONSTRAINT [DF_name]".to_string(),
+                "ALTER TABLE [dbo].[customers] ALTER COLUMN [name] varchar(200) NOT NULL".to_string(),
+                "ALTER TABLE [dbo].[customers] ADD CONSTRAINT [DF_name] DEFAULT N'?' FOR [name]".to_string(),
+                "EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'Kunden', \
+                 @level0type = N'SCHEMA', @level0name = N'dbo', @level1type = N'TABLE', @level1name = N'customers'"
+                    .to_string(),
+            ]
+        );
+        // Removing the column drops its default first.
+        let mut d = TableDesign::from_table(&t);
+        d.columns.remove(position(&d, "name"));
+        assert_eq!(
+            alter(&t, &d, Dialect::MsSql),
+            vec![
+                "ALTER TABLE [dbo].[customers] DROP CONSTRAINT [DF_name]".to_string(),
+                "ALTER TABLE [dbo].[customers] DROP COLUMN [name]".to_string(),
+            ]
+        );
+        // What SQL Server cannot do is a problem, not a silent no-op.
+        let mut d = TableDesign::from_table(&t);
+        let id = position(&d, "id");
+        d.columns[id].column.auto = false;
+        d.columns.swap(1, 2);
+        let p = alter_problems(&t, &d, Dialect::MsSql);
+        assert!(p.contains(&Problem::IdentityChange("id".into())), "{p:?}");
+        assert!(p.contains(&Problem::ColumnOrder), "{p:?}");
+        assert!(alter_problems(&t, &d, Dialect::MySql).is_empty());
     }
 
     #[test]
@@ -486,6 +543,39 @@ fn split_tsql_on_go_lines() {
             "INSERT INTO t VALUES (2)",
             "SELECT goal FROM t"
         ]
+    );
+}
+
+#[test]
+fn split_tsql_keeps_blocks_variables_and_modules_together() {
+    // BEGIN…END and CASE…END hold their `;`; BEGIN TRAN is no block.
+    let src = "BEGIN TRAN; IF 1 = 1 BEGIN UPDATE t SET a = 1; DELETE FROM u; END; \
+               SELECT CASE WHEN a = 1 THEN 'x' END FROM t; COMMIT";
+    assert_eq!(
+        texts(src, Dialect::MsSql),
+        vec![
+            "BEGIN TRAN",
+            "IF 1 = 1 BEGIN UPDATE t SET a = 1; DELETE FROM u; END",
+            "SELECT CASE WHEN a = 1 THEN 'x' END FROM t",
+            "COMMIT"
+        ]
+    );
+    // Variables live for the batch: a batch with DECLARE runs as one.
+    let src = "DECLARE @x int = 1;\nSELECT @x;\nGO\nSELECT 1; SELECT 2";
+    assert_eq!(
+        texts(src, Dialect::MsSql),
+        vec!["DECLARE @x int = 1;\nSELECT @x;", "SELECT 1", "SELECT 2"]
+    );
+    // A procedure body runs to the end of its batch.
+    let src = "CREATE OR ALTER PROCEDURE p AS\nSET NOCOUNT ON;\nSELECT 1;\nGO\nEXEC p;";
+    assert_eq!(
+        texts(src, Dialect::MsSql),
+        vec!["CREATE OR ALTER PROCEDURE p AS\nSET NOCOUNT ON;\nSELECT 1;", "EXEC p"]
+    );
+    // MySQL is unchanged by this.
+    assert_eq!(
+        texts("SELECT 1; DECLARE x", Dialect::MySql),
+        vec!["SELECT 1", "DECLARE x"]
     );
 }
 

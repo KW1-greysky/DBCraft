@@ -38,6 +38,7 @@ const SCENES: &[&str] = &[
     "newrow",
     "designix",
     "designfk",
+    "designms",
     "newtable",
     "newdb",
     "rename",

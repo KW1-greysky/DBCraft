@@ -906,6 +906,23 @@ impl App {
                     d.selected = Some(1);
                 }
             }
+            "designms" => {
+                // SQL Server: a comment (extended property) and a moved column, which SQL Server
+                // cannot do (shown as a problem).
+                self.open_design(erp("orders"));
+                self.pump();
+                if let Some(Tab::Design(d)) = self.tabs.get_mut(self.active) {
+                    if let Some(c) = d.design.columns.get_mut(1) {
+                        c.column.comment = "Kundennummer aus dem ERP".into();
+                    }
+                    if d.design.columns.len() > 2 {
+                        d.design.columns.swap(1, 2);
+                    }
+                    d.design.comment = "Aufträge".into();
+                    d.selected = Some(2);
+                }
+                self.pump();
+            }
             "ddl" => {
                 self.open_design(erp("orders"));
                 if let Some(Tab::Design(d)) = self.tabs.get_mut(self.active) {

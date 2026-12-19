@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*"]
+# Patched dependencies (vendor/README.md); not part of our checks.
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.0.1"
@@ -26,6 +28,11 @@ eframe = { version = "0.37", default-features = false }
 # tiberius needs aws-lc-rs anyway); pure-Rust zlib.
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
+# SQL Server driver (KONZEPT section 10): TDS 7.4/8.0, rustls; no winauth (RUSTSEC-2026-0097),
+# no chrono/time features (dates are converted in the driver with jiff).
+tiberius = { version = "0.13", default-features = false, features = ["tds80", "rustls"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Passwords: system keychain or DBCraft's vault (code from FTPCraft).
 keyring = "4"
 argon2 = "0.6"
@@ -46,6 +53,10 @@ panic = "deny"
 unimplemented = "deny"
 todo = "deny"
 unreachable = "deny"
+
+[patch.crates-io]
+# tiberius 0.13.0 with a fix for cancelling (vendor/README.md). Remove once upstream has it.
+tiberius = { path = "vendor/tiberius" }
 
 [profile.release]
 lto = "thin"

@@ -70,6 +70,12 @@ impl Builder {
     }
 
     fn value(&mut self, v: &Value) {
+        // T-SQL: a NULL parameter has a type (nvarchar), and SQL Server refuses to convert that
+        // to varbinary. The keyword NULL fits every column.
+        if self.d == Dialect::MsSql && v.is_null() {
+            self.text("NULL");
+            return;
+        }
         self.params.push(v.clone());
         self.sql.push_str(&placeholder(self.d, self.params.len()));
         self.display.push_str(&literal(v));

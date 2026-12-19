@@ -4,10 +4,11 @@
 //! Commands that need the server answer `{"request": id}` at once; the result arrives through
 //! `Session::tick` (GUI) or `Session::wait` (CLI) and is read with `request.get`.
 
-use dbcraft_core::{ConnConfig, ConnId, DbKind, Limits, ObjectPath, Outcome, TableInfo, Value};
+use dbcraft_core::{ConnConfig, ConnId, DbKind, Limits, ObjectPath, Outcome, TableDesign, TableInfo, Value};
 use dbcraft_driver::CancelToken;
 use dbcraft_i18n::{tr, trf};
 use dbcraft_sql::Dialect;
+use dbcraft_sql::ddl::{self, Problem};
 use dbcraft_sql::generate::{self, Stmt};
 use serde::Serialize;
 use serde_json::{Value as Json, json};
@@ -610,6 +611,59 @@ fn data_preview(s: &mut Session, p: &Json) -> Result<Json> {
     Ok(json!({ "statements": stmts.iter().map(|s| s.display.clone()).collect::<Vec<_>>() }))
 }
 
+/// The full value of one cell (data pages cut long values): `{conn, db, schema?, table, key,
+/// column}`; up to 16 MB.
+fn data_cell(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let path = path(p)?;
+    let t = described(s, conn, &path)?;
+    let column = req_str(p, "column")?;
+    if !t.columns.iter().any(|c| c.name == column) {
+        return err(trf("Unknown column {name}", &[("name", column)]));
+    }
+    let key_names: Vec<String> = t
+        .key_columns()
+        .into_iter()
+        .filter_map(|i| t.columns.get(i).map(|c| c.name.clone()))
+        .collect();
+    let given = p.get("key").and_then(Json::as_object).ok_or_else(|| missing("key"))?;
+    if key_names.is_empty() || key_names.len() != given.len() || key_names.iter().any(|k| !given.contains_key(k)) {
+        return err(trf(
+            "The key must name exactly: {cols}",
+            &[("cols", &key_names.join(", "))],
+        ));
+    }
+    let key: Vec<(String, Value)> = key_names
+        .iter()
+        .filter_map(|k| {
+            let ty = t
+                .columns
+                .iter()
+                .find(|c| &c.name == k)
+                .map(|c| c.ty.as_str())
+                .unwrap_or("");
+            given.get(k).map(|v| (k.clone(), typed(json_to_value(v), ty)))
+        })
+        .collect();
+    let key_r: Vec<(&str, &Value)> = key.iter().map(|(c, v)| (c.as_str(), v)).collect();
+    let st = generate::select_cell(&path, dialect(s, conn), column, &key_r);
+    let limits = Limits {
+        max_rows: 1,
+        max_cell_bytes: 16 * 1024 * 1024,
+        ..Limits::default()
+    };
+    let id = run_statements(
+        s,
+        (conn, 0),
+        &path.db,
+        Purpose::Page,
+        vec![(st.sql, st.params)],
+        limits,
+        None,
+    )?;
+    Ok(request(id))
+}
+
 fn tx_words(d: Dialect) -> (&'static str, &'static str, &'static str) {
     match d {
         Dialect::MySql => ("START TRANSACTION", "COMMIT", "ROLLBACK"),
@@ -647,6 +701,160 @@ fn data_apply(s: &mut Session, p: &Json) -> Result<Json> {
         Some(rollback.to_string()),
     )?;
     Ok(request(id))
+}
+
+// ---- structure (designer, tree) ------------------------------------------------------------
+
+/// The designer's problems in words (for the engine's errors and the designer itself).
+pub fn problem_text(p: &Problem) -> String {
+    match p {
+        Problem::NoTableName => tr("The table needs a name").into(),
+        Problem::NoColumns => tr("The table needs at least one column").into(),
+        Problem::ColumnWithoutName(n) => trf("Column {n} needs a name", &[("n", &n.to_string())]),
+        Problem::DuplicateColumn(c) => trf("Column {name} exists twice", &[("name", c)]),
+        Problem::ColumnWithoutType(c) => trf("Column {name} needs a type", &[("name", c)]),
+        Problem::AutoNeedsKey(c) => trf(
+            "Auto increment column {name} must be the (first) column of a key",
+            &[("name", c)],
+        ),
+        Problem::TwoAutoColumns => tr("Only one column can be auto increment").into(),
+        Problem::IndexWithoutName => tr("An index needs a name").into(),
+        Problem::DuplicateIndex(n) => trf("Index {name} exists twice", &[("name", n)]),
+        Problem::IndexWithoutColumns(n) => trf("Index {name} needs columns", &[("name", n)]),
+        Problem::UnknownColumn { owner, column } => trf(
+            "{owner} names column {column}, which the table does not have",
+            &[("owner", owner), ("column", column)],
+        ),
+        Problem::ForeignKeyIncomplete(n) => trf(
+            "Foreign key {name} needs columns, a table and as many referenced columns",
+            &[("name", n)],
+        ),
+        Problem::CheckWithoutExpr(n) => trf("Check {name} needs an expression", &[("name", n)]),
+    }
+}
+
+fn design_param(p: &Json) -> Result<TableDesign> {
+    let v = p.get("design").ok_or_else(|| missing("design"))?;
+    serde_json::from_value(v.clone())
+        .map_err(|e| EngineError(trf("Invalid design: {error}", &[("error", &e.to_string())])))
+}
+
+/// Writes to the structure need `confirmed: true` on production connections; destructive ones
+/// (`always`) need it everywhere.
+fn confirm(s: &Session, conn: ConnId, p: &Json, always: bool) -> Result<()> {
+    let production = s.conn(conn).is_some_and(|c| c.production);
+    if (always || production) && !opt_bool(p, "confirmed", false) {
+        return err(if always {
+            tr("This deletes data: confirm it first (confirmed: true)")
+        } else {
+            tr("Production connection: confirm the statements first (confirmed: true)")
+        });
+    }
+    Ok(())
+}
+
+/// Preview (`preview: true`) or run DDL statements on the main connection, one after the
+/// other, stopping at the first error. The schema cache is reloaded afterwards.
+fn run_ddl(s: &mut Session, conn: ConnId, db: &str, p: &Json, statements: Vec<String>, always: bool) -> Result<Json> {
+    if opt_bool(p, "preview", false) {
+        return Ok(json!({ "statements": statements }));
+    }
+    if statements.is_empty() {
+        return err(tr("No changes"));
+    }
+    confirm(s, conn, p, always)?;
+    // First a lock limit: behind another connection's open transaction DDL waits only briefly
+    // (the engine removes this statement from the result again).
+    let mut list = vec![(ddl::lock_limit(dialect(s, conn)).to_string(), Vec::new())];
+    list.extend(statements.iter().map(|sql| (sql.clone(), Vec::new())));
+    let id = run_statements(s, (conn, 0), db, Purpose::Ddl, list, Limits::default(), None)?;
+    Ok(json!({ "request": id, "statements": statements }))
+}
+
+fn problems_or_err(design: &TableDesign) -> Result<()> {
+    let list = ddl::problems(design);
+    if list.is_empty() {
+        Ok(())
+    } else {
+        err(list.iter().map(problem_text).collect::<Vec<_>>().join("\n"))
+    }
+}
+
+fn table_alter(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let old = described(s, conn, &path(p)?)?;
+    let design = design_param(p)?;
+    let problems: Vec<String> = ddl::problems(&design).iter().map(problem_text).collect();
+    let statements = ddl::alter(&old, &design, dialect(s, conn));
+    // Removing columns deletes data: confirmed like dropping a table.
+    let dropped = ddl::dropped_columns(&old, &design);
+    if opt_bool(p, "preview", false) {
+        return Ok(json!({ "statements": statements, "problems": problems, "dropped": dropped }));
+    }
+    problems_or_err(&design)?;
+    run_ddl(s, conn, &old.path.db, p, statements, !dropped.is_empty())
+}
+
+fn table_create(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let design = design_param(p)?;
+    let problems: Vec<String> = ddl::problems(&design).iter().map(problem_text).collect();
+    let statements = ddl::create_design(&design, dialect(s, conn));
+    if opt_bool(p, "preview", false) {
+        return Ok(json!({ "statements": statements, "problems": problems }));
+    }
+    problems_or_err(&design)?;
+    run_ddl(s, conn, &design.path.db, p, statements, false)
+}
+
+fn table_rename(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let path = path(p)?;
+    let name = req_str(p, "name")?.trim();
+    if name.is_empty() || name.len() > 64 {
+        return err(tr("The table needs a name"));
+    }
+    let sql = ddl::rename_table(&path, name, dialect(s, conn));
+    run_ddl(s, conn, &path.db, p, vec![sql], false)
+}
+
+fn table_truncate(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let path = path(p)?;
+    let sql = ddl::truncate_table(&path, dialect(s, conn));
+    run_ddl(s, conn, &path.db, p, vec![sql], true)
+}
+
+fn table_drop(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let path = path(p)?;
+    let sql = ddl::drop_table(&path, dialect(s, conn));
+    run_ddl(s, conn, &path.db, p, vec![sql], true)
+}
+
+fn db_name(p: &Json) -> Result<&str> {
+    let name = req_str(p, "name")?.trim();
+    if name.is_empty() || name.len() > 64 {
+        return err(tr("The database needs a name"));
+    }
+    Ok(name)
+}
+
+fn db_create(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let sql = ddl::create_database(
+        db_name(p)?,
+        opt_str(p, "charset"),
+        opt_str(p, "collation"),
+        dialect(s, conn),
+    );
+    run_ddl(s, conn, "", p, vec![sql], false)
+}
+
+fn db_drop(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let sql = ddl::drop_database(db_name(p)?, dialect(s, conn));
+    run_ddl(s, conn, "", p, vec![sql], true)
 }
 
 // ---- queries -------------------------------------------------------------------------------
@@ -1010,6 +1218,54 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Show CREATE statement",
         "{conn, db, schema?, table}",
         table_ddl
+    ),
+    spec!(
+        "data.cell",
+        "The full value of one cell (pages cut long values)",
+        "{conn, db, schema?, table, key: {column: value}, column}",
+        data_cell
+    ),
+    spec!(
+        "table.alter",
+        "Change a table (designer)",
+        "{conn, db, schema?, table, design: TableDesign, preview?, confirmed? (required on production and when columns are removed)}",
+        table_alter
+    ),
+    spec!(
+        "table.create",
+        "Create a table (designer)",
+        "{conn, design: TableDesign (path = db, schema, table), preview?, confirmed? (required on production)}",
+        table_create
+    ),
+    spec!(
+        "table.rename",
+        "Rename a table",
+        "{conn, db, schema?, table, name, preview?, confirmed? (required on production)}",
+        table_rename
+    ),
+    spec!(
+        "table.truncate",
+        "Empty a table (deletes all rows)",
+        "{conn, db, schema?, table, preview?, confirmed (required)}",
+        table_truncate
+    ),
+    spec!(
+        "table.drop",
+        "Drop a table",
+        "{conn, db, schema?, table, preview?, confirmed (required)}",
+        table_drop
+    ),
+    spec!(
+        "db.create",
+        "Create a database",
+        "{conn, name, charset?, collation?, preview?, confirmed? (required on production)}",
+        db_create
+    ),
+    spec!(
+        "db.drop",
+        "Drop a database",
+        "{conn, name, preview?, confirmed (required)}",
+        db_drop
     ),
     spec!(
         "data.page",

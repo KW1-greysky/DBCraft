@@ -5,9 +5,10 @@ use dbcraft_i18n::{tr, trf};
 use egui::{Align, Color32, Id, Key, Layout, Margin, RichText, TextEdit, Ui, vec2};
 
 use dbcraft_core::{AgentAccess, Mark, SshAuth, TlsMode};
+use dbcraft_sql::Dialect;
 use serde_json::{Value as Json, json};
 
-use crate::app::{AfterTx, App, ConnForm, ConnSection, Dialog, ExportFormat, Follow, Job, JobState, Tab};
+use crate::app::{AfterTx, App, ConnForm, ConnSection, Dialog, ExportFormat, Follow, Job, JobState, StructOp, Tab};
 use crate::editor::sql_view;
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
@@ -75,8 +76,12 @@ impl App {
         let resp = modal.show(&ctx, |ui| {
             outcome = if let Dialog::Connection(f) = &mut d {
                 self.connection_dialog(ui, t, f)
-            } else if matches!(d, Dialog::Drop { .. }) {
-                self.drop_dialog(ui, t, &mut d)
+            } else if matches!(d, Dialog::Structure { .. }) {
+                self.structure_dialog(ui, t, &mut d)
+            } else if matches!(d, Dialog::Unsaved { .. }) {
+                self.unsaved_dialog(ui, t, &d)
+            } else if let Dialog::Value(v) = &mut d {
+                self.value_dialog(ui, t, v)
             } else if matches!(d, Dialog::Export { .. }) {
                 self.export_dialog(ui, t, &mut d)
             } else if matches!(d, Dialog::About) {
@@ -828,11 +833,17 @@ impl App {
     }
 
     fn apply_dialog(&mut self, ui: &mut Ui, t: &Tokens, d: &mut Dialog) -> Outcome {
-        let (tab, sql, confirmed, design) = match d {
-            Dialog::ApplyEdits { tab, sql, confirmed } => (*tab, sql.clone(), confirmed, false),
-            Dialog::ApplyDesign { tab, sql, confirmed } => (*tab, sql.clone(), confirmed, true),
+        let (tab, sql, confirmed, design, dropped) = match d {
+            Dialog::ApplyEdits { tab, sql, confirmed } => (*tab, sql.clone(), confirmed, false, Vec::new()),
+            Dialog::ApplyDesign {
+                tab,
+                sql,
+                confirmed,
+                dropped,
+            } => (*tab, sql.clone(), confirmed, true, dropped.clone()),
             _ => return Outcome::Close,
         };
+        let destructive = !dropped.is_empty();
         let Some(conn_i) = self.tabs.get(tab).map(Tab::conn) else {
             return Outcome::Close;
         };
@@ -862,13 +873,40 @@ impl App {
         ui.add_space(6.0);
         sql_box(ui, t, &sql, dialect);
         ui.add_space(6.0);
-        ui.label(
-            widgets::muted(
-                t,
-                tr("Values are sent as parameters, not as SQL text; the preview shows them inline."),
-            )
-            .size(12.0),
-        );
+        let note = if design && dialect == Dialect::MySql {
+            tr("Structure changes take effect one by one; MySQL cannot roll them back.")
+        } else if design {
+            tr("The statements run one after the other and stop at the first error.")
+        } else {
+            tr("Values are sent as parameters, not as SQL text; the preview shows them inline.")
+        };
+        ui.label(widgets::muted(t, note).size(12.0));
+        if destructive {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                icons::show(ui, Icon::Warning, 16.0, t.danger);
+                ui.label(
+                    RichText::new(trf(
+                        "Removed with all their data: {cols}",
+                        &[("cols", &dropped.join(", "))],
+                    ))
+                    .color(t.danger)
+                    .strong(),
+                );
+            });
+        }
+        if design && !self.s.open_transactions(conn_i).is_empty() {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                icons::show(ui, Icon::Warning, 16.0, t.warning);
+                ui.label(
+                    RichText::new(tr(
+                        "A query tab has an open transaction on this connection; the change waits at most 8 seconds for it.",
+                    ))
+                    .color(t.warning),
+                );
+            });
+        }
         if conn.production {
             ui.add_space(10.0);
             egui::Frame::new()
@@ -894,24 +932,29 @@ impl App {
         let mut apply = false;
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = if design { tr("Save") } else { tr("Apply") };
-                if ui
-                    .add_enabled_ui(ok_enabled, |ui| widgets::primary(ui, t, label))
-                    .inner
-                    .clicked()
-                {
-                    apply = true;
-                }
+                let clicked = if destructive {
+                    ui.add_enabled_ui(ok_enabled, |ui| widgets::danger(ui, t, tr("Save and delete columns")))
+                        .inner
+                        .clicked()
+                } else {
+                    let label = if design { tr("Save") } else { tr("Apply") };
+                    ui.add_enabled_ui(ok_enabled, |ui| widgets::primary(ui, t, label))
+                        .inner
+                        .clicked()
+                };
+                apply |= clicked;
                 if widgets::secondary(ui, t, tr("Cancel")).clicked() {
                     out = Outcome::Close;
                 }
             });
         });
-        if ok_enabled && !conn.production && ui.input(|i| i.key_pressed(Key::Enter)) {
+        // Enter only when nothing is deleted.
+        if ok_enabled && !conn.production && !destructive && ui.input(|i| i.key_pressed(Key::Enter)) {
             apply = true;
         }
         if apply {
-            let confirmed = *confirmed;
+            // Clicking the red button is the confirmation the engine asks for.
+            let confirmed = *confirmed || destructive;
             let req = match self.tabs.get(tab) {
                 Some(Tab::Data(_)) => self.pending_changes().and_then(|changes| {
                     let Some(Tab::Data(dt)) = self.tabs.get(tab) else {
@@ -923,9 +966,11 @@ impl App {
                     self.exec("data.apply", p)
                 }),
                 Some(Tab::Design(dt)) => {
-                    let script: String = sql.iter().map(|s| format!("{s};\n")).collect();
-                    let p = json!({"conn": dt.obj.conn, "db": dt.obj.db, "sql": script});
-                    self.exec("query.run", p)
+                    // The engine generates the statements again from the design (the same as
+                    // previewed) and runs them one by one.
+                    let (cmd, mut p) = crate::design::save_params(dt, false);
+                    p["confirmed"] = json!(confirmed);
+                    self.exec(cmd, p)
                 }
                 _ => None,
             };
@@ -940,76 +985,351 @@ impl App {
         out
     }
 
-    fn drop_dialog(&mut self, ui: &mut Ui, t: &Tokens, d: &mut Dialog) -> Outcome {
-        let Dialog::Drop { obj, typed } = d else {
-            return Outcome::Close;
-        };
-        let Some(conn) = self.conn(obj.conn).cloned() else {
-            return Outcome::Close;
-        };
-        let dialect = self.dialect(obj.conn);
-        ui.set_width(W_MEDIUM);
+    /// One cell in a large editor. Long values are loaded in full first; binary data is shown,
+    /// not edited. "Apply" puts the value into the tab's pending changes.
+    fn value_dialog(&mut self, ui: &mut Ui, t: &Tokens, v: &mut crate::app::ValueEdit) -> Outcome {
+        ui.set_width(W_WIDE);
         header(
             ui,
             t,
-            Icon::Warning,
-            t.danger,
-            &trf("Drop table {table}?", &[("table", &obj.table)]),
+            Icon::Design,
+            t.accent,
+            &trf("Value of {column}", &[("column", &v.column)]),
         );
-        ui.label(trf(
-            "The table and all its rows are deleted on {conn}. This cannot be undone.",
-            &[("conn", &conn.name)],
-        ));
-        ui.add_space(8.0);
-        let q = |s: &str| dbcraft_sql::quote_ident(s, dialect);
-        let name = if obj.schema.is_empty() {
-            format!("{}.{}", q(&obj.db), q(&obj.table))
-        } else {
-            format!("{}.{}.{}", q(&obj.db), q(&obj.schema), q(&obj.table))
-        };
-        let drop = format!("DROP TABLE {name}");
-        sql_box(ui, t, std::slice::from_ref(&drop), dialect);
-        let mut ok = true;
-        let mut confirm_label = None;
-        if conn.production {
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                widgets::badge(ui, t, tr("PRODUCTION"), t.danger);
-                confirm_label = Some(ui.label(trf("Type {table} to confirm:", &[("table", &obj.table)])).id);
-            });
-            let te = ui.add(
-                TextEdit::singleline(typed)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(obj.table.as_str()),
-            );
-            if let Some(l) = confirm_label {
-                te.labelled_by(l);
-            }
-            ok = *typed == obj.table;
+        ui.label(widgets::muted(t, RichText::new(&v.ty).monospace().text()).size(12.0));
+        ui.add_space(6.0);
+        if let Some(e) = &v.error {
+            ui.label(RichText::new(e).color(t.danger));
+            ui.add_space(6.0);
         }
+        let mut out = Outcome::Keep;
+        if v.req.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(tr("Loading the full value …"));
+            });
+        } else if let Some((len, head)) = &v.blob {
+            ui.label(trf(
+                "Binary data, {n} bytes.",
+                &[("n", &crate::view::group_digits(*len))],
+            ));
+            ui.add_space(6.0);
+            let hex: String = head
+                .chunks(16)
+                .enumerate()
+                .map(|(i, chunk)| {
+                    let bytes: Vec<String> = chunk.iter().map(|b| format!("{b:02X}")).collect();
+                    format!("{:08X}  {}\n", i * 16, bytes.join(" "))
+                })
+                .collect();
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                ui.label(RichText::new(hex.trim_end()).monospace().size(12.0));
+            });
+            if (head.len() as u64) < *len {
+                ui.label(widgets::muted(t, tr("Only the beginning is shown.")).size(12.0));
+            }
+            ui.label(
+                widgets::muted(
+                    t,
+                    tr("Loading and saving binary content as files comes with import and export (M7)."),
+                )
+                .size(12.0),
+            );
+        } else {
+            let json = v.ty.to_ascii_lowercase().contains("json")
+                || matches!(v.text.trim_start().chars().next(), Some('{' | '['));
+            if json && v.editable {
+                ui.horizontal(|ui| {
+                    if widgets::secondary(ui, t, tr("Format JSON")).clicked() {
+                        match serde_json::from_str::<Json>(&v.text) {
+                            Ok(j) => {
+                                v.text = serde_json::to_string_pretty(&j).unwrap_or_else(|_| v.text.clone());
+                                v.error = None;
+                            }
+                            Err(e) => v.error = Some(trf("Not valid JSON: {error}", &[("error", &e.to_string())])),
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            // A fixed width: INFINITY inside a scroll area would widen the dialog without end.
+            let w = ui.available_width();
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                ui.add_enabled(
+                    v.editable,
+                    TextEdit::multiline(&mut v.text)
+                        .font(egui::FontId::monospace(12.5))
+                        .desired_width(w - 16.0)
+                        .desired_rows(14),
+                )
+                .accessible_name(trf("Value of {column}", &[("column", &v.column)]));
+            });
+            ui.label(
+                widgets::muted(
+                    t,
+                    trf(
+                        "{n} characters",
+                        &[("n", &crate::view::group_digits(v.text.chars().count() as u64))],
+                    ),
+                )
+                .size(11.5),
+            );
+        }
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_text = v.editable && v.blob.is_none() && v.req.is_none();
+                if can_text && widgets::primary(ui, t, tr("Apply")).clicked() {
+                    let value = Some(v.text.clone());
+                    self.set_cell(v.tab, v.row, v.col, value);
+                    out = Outcome::Close;
+                }
+                // NULL works for binary data too (that needs no content).
+                let null_ok = v.nullable && v.req.is_none() && (v.editable || v.blob.is_some());
+                if null_ok && widgets::secondary(ui, t, tr("Set to NULL")).clicked() {
+                    self.set_cell(v.tab, v.row, v.col, None);
+                    out = Outcome::Close;
+                }
+                if widgets::secondary(ui, t, tr("Close")).clicked() {
+                    out = Outcome::Close;
+                }
+            });
+        });
+        out
+    }
+
+    /// Changes not applied or saved would be lost: discard them, look at them, or cancel.
+    fn unsaved_dialog(&mut self, ui: &mut Ui, t: &Tokens, d: &Dialog) -> Outcome {
+        let Dialog::Unsaved { tabs, then } = d else {
+            return Outcome::Close;
+        };
+        ui.set_width(W_MEDIUM);
+        header(ui, t, Icon::Warning, t.warning, tr("Unsaved changes"));
+        let names: Vec<String> = tabs
+            .iter()
+            .filter_map(|i| self.tabs.get(*i))
+            .map(|tab| {
+                let n = match tab {
+                    Tab::Data(d) => trf("{n} changes", &[("n", &d.pending().to_string())]),
+                    _ => tr("design changed").to_string(),
+                };
+                format!("{} ({n})", tab.title())
+            })
+            .collect();
+        ui.label(trf(
+            "These tabs have changes that are not applied yet: {tabs}. They are lost if you go on.",
+            &[("tabs", &names.join(", "))],
+        ));
         ui.add_space(14.0);
         let mut out = Outcome::Keep;
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add_enabled_ui(ok, |ui| widgets::danger(ui, t, tr("Drop table")))
-                    .inner
-                    .clicked()
-                {
-                    let p = json!({"conn": obj.conn, "db": obj.db, "sql": drop});
-                    if let Some(req) = self
-                        .exec("query.run", p)
-                        .and_then(|r| r.get("request").and_then(Json::as_u64))
-                    {
-                        self.follow.insert(req, Follow::Drop(obj.clone()));
-                    }
+                if widgets::danger(ui, t, tr("Discard changes")).clicked() {
+                    let (tabs, then) = (tabs.clone(), *then);
+                    self.discard_and(&tabs, then);
                     out = Outcome::Close;
+                }
+                // One tab: show its preview (apply or save from there, then go on again).
+                if let [one] = tabs.as_slice()
+                    && widgets::secondary(ui, t, tr("Review and save…")).clicked()
+                {
+                    self.active = *one;
+                    let cmd = match self.tabs.get(*one) {
+                        Some(Tab::Design(_)) => "design.save",
+                        _ => "data.apply",
+                    };
+                    out = Outcome::Close;
+                    self.run(cmd);
                 }
                 if widgets::secondary(ui, t, tr("Cancel")).clicked() {
                     out = Outcome::Close;
                 }
             });
         });
+        out
+    }
+
+    fn structure_dialog(&mut self, ui: &mut Ui, t: &Tokens, d: &mut Dialog) -> Outcome {
+        let Dialog::Structure { op, typed, checked } = d else {
+            return Outcome::Close;
+        };
+        let Some(conn) = self.conn(op.conn()).cloned() else {
+            return Outcome::Close;
+        };
+        let dialect = self.dialect(op.conn());
+        ui.set_width(W_MEDIUM);
+        let (icon, color, title, text, button) = match &*op {
+            StructOp::DropTable(o) => (
+                Icon::Warning,
+                t.danger,
+                trf("Drop table {table}?", &[("table", &o.table)]),
+                trf(
+                    "The table and all its rows are deleted on {conn}. This cannot be undone.",
+                    &[("conn", &conn.name)],
+                ),
+                tr("Drop table"),
+            ),
+            StructOp::Truncate(o) => (
+                Icon::Warning,
+                t.danger,
+                trf("Empty table {table}?", &[("table", &o.table)]),
+                trf(
+                    "All rows are deleted on {conn}; the table and its structure stay. This cannot be undone.",
+                    &[("conn", &conn.name)],
+                ),
+                tr("Empty table"),
+            ),
+            StructOp::Rename { obj, .. } => (
+                Icon::Design,
+                t.accent,
+                trf("Rename table {table}", &[("table", &obj.table)]),
+                tr("Queries, views and code that use the old name do not follow the rename.").to_string(),
+                tr("Rename"),
+            ),
+            StructOp::NewDb { .. } => (
+                Icon::Database,
+                t.accent,
+                tr("New database").to_string(),
+                trf("A new, empty database on {conn}.", &[("conn", &conn.name)]),
+                tr("Create"),
+            ),
+            StructOp::DropDb { name, .. } => (
+                Icon::Warning,
+                t.danger,
+                trf("Drop database {db}?", &[("db", name)]),
+                trf(
+                    "The database with all its tables and data is deleted on {conn}. This cannot be undone.",
+                    &[("conn", &conn.name)],
+                ),
+                tr("Drop database"),
+            ),
+        };
+        header(ui, t, icon, color, &title);
+        ui.label(text);
+        ui.add_space(8.0);
+        // Inputs.
+        let mono = egui::FontId::monospace(13.0);
+        match op {
+            StructOp::Rename { name, .. } => {
+                let l = ui.label(tr("New name")).id;
+                ui.add(
+                    TextEdit::singleline(name)
+                        .font(mono.clone())
+                        .desired_width(f32::INFINITY),
+                )
+                .labelled_by(l);
+                ui.add_space(6.0);
+            }
+            StructOp::NewDb {
+                name,
+                charset,
+                collation,
+                ..
+            } => {
+                egui::Grid::new("new-db")
+                    .num_columns(2)
+                    .spacing(vec2(12.0, 8.0))
+                    .show(ui, |ui| {
+                        let l = ui.label(tr("Name")).id;
+                        ui.add_sized([300.0, 24.0], TextEdit::singleline(name).font(mono.clone()))
+                            .labelled_by(l);
+                        ui.end_row();
+                        if dialect == Dialect::MySql {
+                            let l = ui.label(tr("Character set")).id;
+                            ui.add_sized([300.0, 24.0], TextEdit::singleline(charset).font(mono.clone()))
+                                .labelled_by(l);
+                            ui.end_row();
+                        }
+                        let l = ui.label(tr("Collation")).id;
+                        ui.add_sized([300.0, 24.0], TextEdit::singleline(collation).font(mono.clone()))
+                            .labelled_by(l)
+                            .on_hover_text(tr("Empty = the server's default"));
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+            }
+            _ => {}
+        }
+        // The statement the engine will run.
+        let (cmd, p) = op.command(true);
+        let sql: Vec<String> = match self.s.execute(cmd, &p) {
+            Ok(r) => r
+                .get("statements")
+                .and_then(Json::as_array)
+                .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
+            Err(e) => {
+                ui.label(RichText::new(e.0).color(t.danger));
+                Vec::new()
+            }
+        };
+        if !sql.is_empty() {
+            sql_box(ui, t, &sql, dialect);
+        }
+        let named = match &*op {
+            StructOp::Rename { obj, name } => !name.trim().is_empty() && name.trim() != obj.table,
+            StructOp::NewDb { name, .. } => !name.trim().is_empty(),
+            _ => true,
+        };
+        let mut ok = named && !sql.is_empty();
+        if conn.production && op.destructive() {
+            ui.add_space(10.0);
+            let target = op.target().to_string();
+            let mut label = None;
+            ui.horizontal(|ui| {
+                widgets::badge(ui, t, tr("PRODUCTION"), t.danger);
+                label = Some(ui.label(trf("Type {table} to confirm:", &[("table", &target)])).id);
+            });
+            let te = ui.add(
+                TextEdit::singleline(typed)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(target.as_str()),
+            );
+            if let Some(l) = label {
+                te.labelled_by(l);
+            }
+            ok &= *typed == target;
+        } else if conn.production {
+            // Renaming a live table breaks whatever uses it: checked by hand, like the designer.
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                widgets::badge(ui, t, tr("PRODUCTION"), t.danger);
+                ui.checkbox(checked, tr("I have checked the statements"));
+            });
+            ok &= *checked;
+        }
+        ui.add_space(14.0);
+        let mut out = Outcome::Keep;
+        let mut go = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let clicked = if op.destructive() {
+                    ui.add_enabled_ui(ok, |ui| widgets::danger(ui, t, button))
+                        .inner
+                        .clicked()
+                } else {
+                    ui.add_enabled_ui(ok, |ui| widgets::primary(ui, t, button))
+                        .inner
+                        .clicked()
+                };
+                go |= clicked;
+                if widgets::secondary(ui, t, tr("Cancel")).clicked() {
+                    out = Outcome::Close;
+                }
+            });
+        });
+        // Enter only for changes that delete nothing, and never on production connections.
+        if ok && !op.destructive() && !conn.production && ui.input(|i| i.key_pressed(Key::Enter)) {
+            go = true;
+        }
+        if go {
+            let (cmd, mut p) = op.command(false);
+            p["confirmed"] = json!(true);
+            if let Some(req) = self.exec(cmd, p).and_then(|r| r.get("request").and_then(Json::as_u64)) {
+                self.follow.insert(req, Follow::Structure(op.clone()));
+            }
+            out = Outcome::Close;
+        }
         out
     }
 

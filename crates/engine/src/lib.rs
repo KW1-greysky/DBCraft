@@ -72,6 +72,9 @@ pub enum Purpose {
     Query,
     Page,
     Apply,
+    /// Structure changes (designer, tree): afterwards the cached schema of the connection is
+    /// stale and loaded again.
+    Ddl,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -161,6 +164,18 @@ impl Cache {
         self.schemas.retain(|k, _| k.0 != c);
         self.objects.retain(|k, _| k.0 != c);
         self.tables.retain(|k, _| k.0 != c);
+    }
+
+    /// After DDL in `db`: its schemas, objects and tables load again, and the database list
+    /// (a database may be new or gone). An empty `db` (CREATE/DROP DATABASE) forgets the list.
+    fn forget_db(&mut self, c: ConnId, db: &str) {
+        self.databases.remove(&c);
+        if db.is_empty() {
+            return;
+        }
+        self.schemas.retain(|k, _| !(k.0 == c && k.1 == db));
+        self.objects.retain(|k, _| !(k.0 == c && k.1 == db));
+        self.tables.retain(|k, _| !(k.0 == c && k.1.db == db));
     }
 }
 
@@ -664,6 +679,21 @@ impl Session {
             }
         };
         let kind = self.requests.get(&req).map(|r| r.kind.clone());
+        // DDL starts with the engine's own lock limit; callers see only their statements.
+        let mut reply = reply;
+        if let (
+            Reply::Statements(list),
+            Some(ReqKind::Execute {
+                purpose: Purpose::Ddl, ..
+            }),
+        ) = (&mut reply, &kind)
+            && list.first().is_some_and(|s| {
+                s.outcome.is_ok()
+                    && (s.sql == dbcraft_sql::ddl::LOCK_LIMIT_MYSQL || s.sql == dbcraft_sql::ddl::LOCK_LIMIT_MSSQL)
+            })
+        {
+            list.remove(0);
+        }
         match (&reply, &kind) {
             (Reply::Databases(v), _) => {
                 self.cache.databases.insert(conn, v.clone());
@@ -698,6 +728,10 @@ impl Session {
                 }
                 if *purpose == Purpose::Query {
                     self.history_dirty = true;
+                }
+                // DDL is not transactional: even after an error, earlier statements took effect.
+                if *purpose == Purpose::Ddl {
+                    self.cache.forget_db(conn, db);
                 }
             }
             _ => {}

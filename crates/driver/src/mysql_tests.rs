@@ -107,6 +107,69 @@ fn mysql_wrong_password_is_a_connect_error() -> T {
     }
 }
 
+/// Checks belong to their table (MariaDB names the JSON check after the column, so two tables
+/// share the name), and ON UPDATE, generated columns and collations survive a designer round
+/// trip without any statement.
+#[test]
+fn mysql_describe_reads_what_alter_must_keep() -> T {
+    let (cfg, pass) = need_server!();
+    let mut c = open(&cfg, &pass)?;
+    run(&mut c, "DROP TABLE IF EXISTS dbc_j1, dbc_j2", &[])?;
+    for t in ["dbc_j1", "dbc_j2"] {
+        run(
+            &mut c,
+            &format!(
+                "CREATE TABLE {t} (id INT PRIMARY KEY, data JSON NULL, a INT NOT NULL DEFAULT 1, \
+                 doubled INT AS (a * 2) STORED, code VARCHAR(10) COLLATE utf8mb4_bin NOT NULL DEFAULT '', \
+                 changed TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP)"
+            ),
+            &[],
+        )?;
+    }
+    let t = c
+        .describe(&ObjectPath::new("dbcraft_test", "", "dbc_j1"))
+        .map_err(|e| e.message)?;
+    let json_checks = t.checks.iter().filter(|k| k.expr.contains("json_valid")).count();
+    assert!(json_checks <= 1, "only this table's check: {:?}", t.checks);
+    let col = |n: &str| t.columns.iter().find(|c| c.name == n).cloned().unwrap_or_default();
+    assert!(!col("changed").on_update.is_empty(), "{:?}", col("changed"));
+    assert!(
+        col("doubled").generated.contains('a') && col("doubled").stored,
+        "{:?}",
+        col("doubled")
+    );
+    assert_eq!(col("code").collation, "utf8mb4_bin");
+    let same = dbcraft_sql::ddl::alter(
+        &t,
+        &dbcraft_core::TableDesign::from_table(&t),
+        dbcraft_sql::Dialect::MySql,
+    );
+    assert!(same.is_empty(), "{same:?}");
+    // Changing one column keeps everything else of it.
+    let mut d = dbcraft_core::TableDesign::from_table(&t);
+    if let Some(c) = d.columns.iter_mut().find(|c| c.column.name == "changed") {
+        c.column.comment = "last change".into();
+    }
+    for sql in dbcraft_sql::ddl::alter(&t, &d, dbcraft_sql::Dialect::MySql) {
+        run(&mut c, &sql, &[])?;
+    }
+    let t2 = c
+        .describe(&ObjectPath::new("dbcraft_test", "", "dbc_j1"))
+        .map_err(|e| e.message)?;
+    let changed = t2
+        .columns
+        .iter()
+        .find(|c| c.name == "changed")
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !changed.on_update.is_empty() && changed.comment == "last change",
+        "{changed:?}"
+    );
+    run(&mut c, "DROP TABLE dbc_j1, dbc_j2", &[])?;
+    Ok(())
+}
+
 #[test]
 fn mysql_schema_browsing() -> T {
     let (cfg, pass) = need_server!();
@@ -115,7 +178,13 @@ fn mysql_schema_browsing() -> T {
     assert!(dbs.contains(&"dbcraft_test".to_string()) && dbs.contains(&"dbcraft_other".to_string()));
     assert_eq!(c.schemas("dbcraft_test").ok(), Some(vec![String::new()]));
     let o = c.objects("dbcraft_test", "").map_err(|e| e.message)?;
-    let tables: Vec<&str> = o.tables.iter().map(|(t, _)| t.as_str()).collect();
+    // Other tests (running at the same time) create scratch tables named dbc_…
+    let tables: Vec<&str> = o
+        .tables
+        .iter()
+        .map(|(t, _)| t.as_str())
+        .filter(|t| !t.starts_with("dbc_"))
+        .collect();
     assert_eq!(tables, vec!["blobs", "customers", "log_no_key", "numbers", "orders"]);
     assert_eq!(o.views, vec!["v_paid"]);
     assert_eq!(o.functions, vec!["add_tax"]);
@@ -147,7 +216,7 @@ fn mysql_schema_browsing() -> T {
     assert!(
         o.foreign_keys
             .iter()
-            .any(|f| f.column == "customer_id" && f.ref_table == "customers" && f.on_delete == "RESTRICT")
+            .any(|f| f.columns == ["customer_id"] && f.ref_table == "customers" && f.on_delete == "RESTRICT")
     );
     let k = c
         .describe(&ObjectPath::new("dbcraft_test", "", "log_no_key"))

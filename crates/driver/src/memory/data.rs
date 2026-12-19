@@ -52,9 +52,7 @@ fn col(name: &str, ty: &str, nullable: bool, default: &str) -> ColumnInfo {
         ty: ty.into(),
         nullable,
         default: default.into(),
-        pk: false,
-        auto: false,
-        comment: String::new(),
+        ..ColumnInfo::default()
     }
 }
 
@@ -72,16 +70,18 @@ fn index(name: &str, cols: &[&str], unique: bool) -> IndexInfo {
         columns: cols.iter().map(|c| c.to_string()).collect(),
         unique,
         primary: name == "PRIMARY",
+        kind: String::new(),
     }
 }
 
 fn fk(name: &str, column: &str, table: &str, on_delete: &str) -> ForeignKeyInfo {
     ForeignKeyInfo {
         name: name.into(),
-        column: column.into(),
+        columns: vec![column.into()],
         ref_table: table.into(),
-        ref_column: "id".into(),
+        ref_columns: vec!["id".into()],
         on_delete: on_delete.into(),
+        on_update: "RESTRICT".into(),
     }
 }
 
@@ -131,6 +131,7 @@ fn shop_tables(kind: DbKind, db: &str, schema: &str) -> Vec<TableInfo> {
                 index("uq_customers_email", &["email"], true),
             ],
             foreign_keys: vec![],
+            checks: vec![],
             comment: "Registered shop customers".into(),
         },
         TableInfo {
@@ -161,6 +162,10 @@ fn shop_tables(kind: DbKind, db: &str, schema: &str) -> Vec<TableInfo> {
                 index("ix_orders_status_created", &["status", "created_at"], false),
             ],
             foreign_keys: vec![fk("fk_orders_customer", "customer_id", "customers", "RESTRICT")],
+            checks: vec![dbcraft_core::CheckInfo {
+                name: "chk_orders_total".into(),
+                expr: "`total` >= 0".into(),
+            }],
             comment: "One row per checkout".into(),
         },
         TableInfo {
@@ -178,6 +183,7 @@ fn shop_tables(kind: DbKind, db: &str, schema: &str) -> Vec<TableInfo> {
                 fk("fk_items_order", "order_id", "orders", "CASCADE"),
                 fk("fk_items_product", "product_id", "products", "RESTRICT"),
             ],
+            checks: vec![],
             comment: String::new(),
         },
         TableInfo {
@@ -194,6 +200,7 @@ fn shop_tables(kind: DbKind, db: &str, schema: &str) -> Vec<TableInfo> {
             ],
             indexes: vec![index("PRIMARY", &["id"], true)],
             foreign_keys: vec![],
+            checks: vec![],
             comment: String::new(),
         },
         TableInfo {
@@ -207,6 +214,7 @@ fn shop_tables(kind: DbKind, db: &str, schema: &str) -> Vec<TableInfo> {
             ],
             indexes: vec![],
             foreign_keys: vec![],
+            checks: vec![],
             comment: "No primary key: read-only in the grid".into(),
         },
     ]

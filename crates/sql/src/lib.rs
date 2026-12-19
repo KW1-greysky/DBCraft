@@ -5,6 +5,7 @@
 
 use std::ops::Range;
 
+pub mod ddl;
 pub mod generate;
 mod keywords;
 

@@ -300,7 +300,8 @@ impl ObjectPath {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ColumnInfo {
     pub name: String,
     /// Type as the server shows it, e.g. `decimal(10,2)`, `nvarchar(max)`.
@@ -315,25 +316,50 @@ pub struct ColumnInfo {
     pub auto: bool,
     #[serde(default)]
     pub comment: String,
+    /// `ON UPDATE` expression (MySQL, e.g. `current_timestamp()`); empty = none.
+    #[serde(default)]
+    pub on_update: String,
+    /// Expression of a generated (computed) column; empty = a normal column.
+    #[serde(default)]
+    pub generated: String,
+    /// A generated column is stored (else virtual).
+    #[serde(default)]
+    pub stored: bool,
+    /// Collation of a text column as the server reports it; empty = table default.
+    #[serde(default)]
+    pub collation: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexInfo {
     pub name: String,
     pub columns: Vec<String>,
     pub unique: bool,
     #[serde(default)]
     pub primary: bool,
+    /// Empty for a normal index, else `FULLTEXT` or `SPATIAL` (MySQL).
+    #[serde(default)]
+    pub kind: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForeignKeyInfo {
     pub name: String,
-    pub column: String,
+    pub columns: Vec<String>,
     pub ref_table: String,
-    pub ref_column: String,
+    pub ref_columns: Vec<String>,
+    /// `RESTRICT`, `CASCADE`, `SET NULL`, `NO ACTION`.
     pub on_delete: String,
+    #[serde(default)]
+    pub on_update: String,
+}
+
+/// A CHECK constraint; `expr` is SQL as the server shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckInfo {
+    pub name: String,
+    pub expr: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,7 +372,100 @@ pub struct TableInfo {
     pub indexes: Vec<IndexInfo>,
     pub foreign_keys: Vec<ForeignKeyInfo>,
     #[serde(default)]
+    pub checks: Vec<CheckInfo>,
+    #[serde(default)]
     pub comment: String,
+}
+
+/// A column in the table designer. `was` is its name on the server (None = new column), so
+/// renames and moves are told apart from drops and adds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesignColumn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<String>,
+    #[serde(flatten)]
+    pub column: ColumnInfo,
+}
+
+/// What the table designer edits: the wanted state of a table. The primary key is the
+/// columns marked `pk` (in column order); `indexes` holds the other indexes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableDesign {
+    /// The wanted name (a different table name renames the table).
+    pub path: ObjectPath,
+    pub columns: Vec<DesignColumn>,
+    #[serde(default)]
+    pub indexes: Vec<IndexInfo>,
+    #[serde(default)]
+    pub foreign_keys: Vec<ForeignKeyInfo>,
+    #[serde(default)]
+    pub checks: Vec<CheckInfo>,
+    #[serde(default)]
+    pub comment: String,
+}
+
+impl TableDesign {
+    /// The design of an existing table (nothing changed yet).
+    pub fn from_table(t: &TableInfo) -> Self {
+        Self {
+            path: t.path.clone(),
+            columns: t
+                .columns
+                .iter()
+                .map(|c| DesignColumn {
+                    was: Some(c.name.clone()),
+                    column: c.clone(),
+                })
+                .collect(),
+            indexes: t.indexes.iter().filter(|i| !i.primary).cloned().collect(),
+            foreign_keys: t.foreign_keys.clone(),
+            checks: t.checks.clone(),
+            comment: t.comment.clone(),
+        }
+    }
+
+    /// An empty new table.
+    pub fn new_table(path: ObjectPath) -> Self {
+        Self {
+            path,
+            columns: Vec::new(),
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            checks: Vec::new(),
+            comment: String::new(),
+        }
+    }
+
+    /// The table this design describes (primary key as an index named `PRIMARY`).
+    pub fn to_table(&self) -> TableInfo {
+        let pk: Vec<String> = self
+            .columns
+            .iter()
+            .filter(|c| c.column.pk)
+            .map(|c| c.column.name.clone())
+            .collect();
+        let mut indexes = Vec::new();
+        if !pk.is_empty() {
+            indexes.push(IndexInfo {
+                name: "PRIMARY".into(),
+                columns: pk,
+                unique: true,
+                primary: true,
+                kind: String::new(),
+            });
+        }
+        indexes.extend(self.indexes.iter().filter(|i| !i.primary).cloned());
+        TableInfo {
+            path: self.path.clone(),
+            rows_estimate: 0,
+            columns: self.columns.iter().map(|c| c.column.clone()).collect(),
+            indexes,
+            foreign_keys: self.foreign_keys.clone(),
+            checks: self.checks.clone(),
+            comment: self.comment.clone(),
+        }
+    }
 }
 
 impl TableInfo {
@@ -495,9 +614,7 @@ mod tests {
             ty: "int".into(),
             nullable: false,
             default: String::new(),
-            pk: false,
-            auto: false,
-            comment: String::new(),
+            ..ColumnInfo::default()
         };
         let mut t = TableInfo {
             path: ObjectPath::new("d", "", "t"),
@@ -507,9 +624,10 @@ mod tests {
                 name: "u".into(),
                 columns: vec!["b".into()],
                 unique: true,
-                primary: false,
+                ..IndexInfo::default()
             }],
             foreign_keys: vec![],
+            checks: vec![],
             comment: String::new(),
         };
         assert_eq!(t.key_columns(), vec![1]);

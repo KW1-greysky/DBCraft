@@ -5,18 +5,6 @@ mod generators {
     use super::*;
     use crate::generate::*;
 
-    fn col(name: &str, ty: &str, nullable: bool) -> ColumnInfo {
-        ColumnInfo {
-            name: name.into(),
-            ty: ty.into(),
-            nullable,
-            default: String::new(),
-            pk: false,
-            auto: false,
-            comment: String::new(),
-        }
-    }
-
     #[test]
     fn row_changes_send_parameters_and_preview_literals() {
         let p = ObjectPath::new("shop", "", "orders");
@@ -67,33 +55,339 @@ mod generators {
         );
         assert!(select_page(&p, Dialect::MsSql, "", Some(("t", true)), &[], 5, 0).contains("ORDER BY [t] DESC"));
     }
+}
+
+mod ddl {
+    use super::*;
+    use crate::ddl::*;
+    use dbcraft_core::{CheckInfo, DesignColumn, ForeignKeyInfo, IndexInfo, TableDesign, TableInfo};
+
+    fn col(name: &str, ty: &str, nullable: bool) -> ColumnInfo {
+        ColumnInfo {
+            name: name.into(),
+            ty: ty.into(),
+            nullable,
+            ..ColumnInfo::default()
+        }
+    }
+
+    /// customers(id PK auto, email UNIQUE, name, note) with a check and a foreign key.
+    fn customers(schema: &str) -> TableInfo {
+        TableInfo {
+            path: ObjectPath::new("shop", schema, "customers"),
+            rows_estimate: 3,
+            columns: vec![
+                ColumnInfo {
+                    pk: true,
+                    auto: true,
+                    ..col("id", "int unsigned", false)
+                },
+                col("email", "varchar(255)", false),
+                col("name", "varchar(100)", false),
+                col("note", "text", true),
+            ],
+            indexes: vec![
+                IndexInfo {
+                    name: "PRIMARY".into(),
+                    columns: vec!["id".into()],
+                    unique: true,
+                    primary: true,
+                    ..IndexInfo::default()
+                },
+                IndexInfo {
+                    name: "uq_email".into(),
+                    columns: vec!["email".into()],
+                    unique: true,
+                    ..IndexInfo::default()
+                },
+            ],
+            foreign_keys: vec![],
+            checks: vec![CheckInfo {
+                name: "chk_name".into(),
+                expr: "`name` <> ''".into(),
+            }],
+            comment: String::new(),
+        }
+    }
+
+    fn position(d: &TableDesign, name: &str) -> usize {
+        d.columns
+            .iter()
+            .position(|c| c.column.name == name)
+            .unwrap_or(usize::MAX)
+    }
 
     #[test]
-    fn alter_statements_per_dialect() {
-        let p = ObjectPath::new("shop", "", "orders");
-        let old = vec![col("id", "int", false), col("note", "text", true)];
-        assert!(alter_columns(&p, Dialect::MySql, &old, &old).is_empty());
-        let mut new = old.clone();
-        new[1].ty = "varchar(500)".into();
-        new.push(col("tracking", "varchar(64)", true));
+    fn an_unchanged_design_changes_nothing() {
+        let t = customers("");
+        assert!(alter(&t, &TableDesign::from_table(&t), Dialect::MySql).is_empty());
+        assert!(alter(&t, &TableDesign::from_table(&t), Dialect::MsSql).is_empty());
+        assert!(problems(&TableDesign::from_table(&t)).is_empty());
+    }
+
+    /// The old generator matched columns by position: removing a column in the middle
+    /// renamed every column after it. Now only that column goes.
+    #[test]
+    fn dropping_a_middle_column_drops_only_that_column() {
+        let t = customers("");
+        let mut d = TableDesign::from_table(&t);
+        d.columns.remove(position(&d, "email"));
+        d.indexes.clear(); // the unique index on email goes with it
         assert_eq!(
-            alter_columns(&p, Dialect::MySql, &old, &new),
+            alter(&t, &d, Dialect::MySql),
+            vec!["ALTER TABLE `customers`\n  DROP INDEX `uq_email`,\n  DROP COLUMN `email`".to_string()]
+        );
+    }
+
+    #[test]
+    fn rename_change_add_and_move_in_one_alter() {
+        let t = customers("");
+        let mut d = TableDesign::from_table(&t);
+        let name = position(&d, "name");
+        d.columns[name].column.name = "full_name".into();
+        d.columns[name].column.ty = "varchar(200)".into();
+        // A new column between email and full_name, one at the end.
+        d.columns.insert(
+            name,
+            DesignColumn {
+                was: None,
+                column: col("phone", "varchar(30)", true),
+            },
+        );
+        d.columns.push(DesignColumn {
+            was: None,
+            column: ColumnInfo {
+                default: "CURRENT_TIMESTAMP".into(),
+                ..col("created_at", "datetime", false)
+            },
+        });
+        assert_eq!(
+            alter(&t, &d, Dialect::MySql),
             vec![
-                "ALTER TABLE `orders` MODIFY COLUMN `note` varchar(500) NULL".to_string(),
-                "ALTER TABLE `orders` ADD COLUMN `tracking` varchar(64) NULL".to_string(),
+                "ALTER TABLE `customers`\n  \
+                 ADD COLUMN `phone` varchar(30) NULL AFTER `email`,\n  \
+                 CHANGE COLUMN `name` `full_name` varchar(200) NOT NULL,\n  \
+                 ADD COLUMN `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP"
+                    .to_string()
             ]
         );
-        let p = ObjectPath::new("Erp", "dbo", "orders");
-        let mut renamed = old.clone();
-        renamed.truncate(1);
-        renamed[0].name = "order_id".into();
+        // Moving note to the front: only the columns from the first change on get a position.
+        let mut d = TableDesign::from_table(&t);
+        let note = d.columns.remove(position(&d, "note"));
+        d.columns.insert(0, note);
         assert_eq!(
-            alter_columns(&p, Dialect::MsSql, &old, &renamed),
+            alter(&t, &d, Dialect::MySql),
             vec![
-                "EXEC sp_rename 'dbo.orders.id', 'order_id', 'COLUMN'".to_string(),
-                "ALTER TABLE [dbo].[orders] DROP COLUMN [note]".to_string(),
+                "ALTER TABLE `customers`\n  \
+                 CHANGE COLUMN `note` `note` text NULL FIRST,\n  \
+                 CHANGE COLUMN `id` `id` int unsigned NOT NULL AUTO_INCREMENT AFTER `note`,\n  \
+                 CHANGE COLUMN `email` `email` varchar(255) NOT NULL AFTER `id`,\n  \
+                 CHANGE COLUMN `name` `name` varchar(100) NOT NULL AFTER `email`"
+                    .to_string()
             ]
         );
+    }
+
+    #[test]
+    fn keys_indexes_foreign_keys_checks_comment_and_table_name() {
+        let t = customers("");
+        let mut d = TableDesign::from_table(&t);
+        // Rename email: the unique index follows the rename and stays untouched.
+        let email = position(&d, "email");
+        d.columns[email].column.name = "mail".into();
+        d.indexes[0].columns = vec!["mail".into()];
+        // Composite primary key, a new index, a foreign key, a changed check, a comment.
+        let name = position(&d, "name");
+        d.columns[name].column.pk = true;
+        d.indexes.push(IndexInfo {
+            name: "ix_note".into(),
+            columns: vec!["note".into()],
+            kind: "FULLTEXT".into(),
+            ..IndexInfo::default()
+        });
+        d.foreign_keys.push(ForeignKeyInfo {
+            name: "fk_name".into(),
+            columns: vec!["name".into()],
+            ref_table: "people".into(),
+            ref_columns: vec!["name".into()],
+            on_delete: "CASCADE".into(),
+            on_update: "RESTRICT".into(),
+        });
+        d.checks[0].expr = "char_length(`name`) > 1".into();
+        d.comment = "Kunden – it's \\ ok".into();
+        d.path.table = "clients".into();
+        assert_eq!(
+            alter(&t, &d, Dialect::MySql),
+            vec![
+                "ALTER TABLE `customers`\n  \
+                 DROP CONSTRAINT `chk_name`,\n  \
+                 DROP PRIMARY KEY,\n  \
+                 CHANGE COLUMN `email` `mail` varchar(255) NOT NULL,\n  \
+                 ADD PRIMARY KEY (`id`, `name`),\n  \
+                 ADD FULLTEXT INDEX `ix_note` (`note`),\n  \
+                 ADD CONSTRAINT `chk_name` CHECK (char_length(`name`) > 1),\n  \
+                 COMMENT = 'Kunden – it''s \\\\ ok'"
+                    .to_string(),
+                "ALTER TABLE `customers`\n  ADD CONSTRAINT `fk_name` FOREIGN KEY (`name`) REFERENCES `people` (`name`) \
+                 ON DELETE CASCADE ON UPDATE RESTRICT"
+                    .to_string(),
+                "RENAME TABLE `customers` TO `clients`".to_string(),
+            ]
+        );
+        // Removing the foreign key again: dropped before the main ALTER.
+        let mut with_fk = t.clone();
+        with_fk.foreign_keys = d.foreign_keys.clone();
+        let back = TableDesign::from_table(&t);
+        assert_eq!(
+            alter(&with_fk, &back, Dialect::MySql),
+            vec!["ALTER TABLE `customers`\n  DROP FOREIGN KEY `fk_name`".to_string()]
+        );
+    }
+
+    #[test]
+    fn tsql_uses_one_statement_per_change() {
+        let t = customers("dbo");
+        let mut d = TableDesign::from_table(&t);
+        let name = position(&d, "name");
+        d.columns[name].column.name = "full_name".into();
+        d.columns[name].column.nullable = true;
+        d.columns.remove(position(&d, "note"));
+        d.columns.push(DesignColumn {
+            was: None,
+            column: col("phone", "nvarchar(30)", true),
+        });
+        d.foreign_keys.push(ForeignKeyInfo {
+            name: "fk_x".into(),
+            columns: vec!["phone".into()],
+            ref_table: "phones".into(),
+            ref_columns: vec!["no".into()],
+            on_delete: "RESTRICT".into(),
+            on_update: String::new(),
+        });
+        assert_eq!(
+            alter(&t, &d, Dialect::MsSql),
+            vec![
+                "ALTER TABLE [dbo].[customers] DROP COLUMN [note]".to_string(),
+                "EXEC sp_rename N'dbo.customers.name', N'full_name', N'COLUMN'".to_string(),
+                "ALTER TABLE [dbo].[customers] ALTER COLUMN [full_name] varchar(100) NULL".to_string(),
+                "ALTER TABLE [dbo].[customers] ADD [phone] nvarchar(30) NULL".to_string(),
+                "ALTER TABLE [dbo].[customers] ADD CONSTRAINT [fk_x] FOREIGN KEY ([phone]) REFERENCES [phones] ([no]) \
+                 ON DELETE NO ACTION"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn columns_keep_on_update_generated_and_collation() {
+        let c = ColumnInfo {
+            default: "current_timestamp()".into(),
+            on_update: "current_timestamp()".into(),
+            ..col("changed", "timestamp", false)
+        };
+        assert_eq!(
+            column_def(&c, Dialect::MySql),
+            "`changed` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()"
+        );
+        let g = ColumnInfo {
+            generated: "`a` + `b`".into(),
+            stored: true,
+            ..col("sum", "int", true)
+        };
+        assert_eq!(
+            column_def(&g, Dialect::MySql),
+            "`sum` int GENERATED ALWAYS AS (`a` + `b`) STORED"
+        );
+        let t = ColumnInfo {
+            collation: "utf8mb4_bin".into(),
+            comment: "a 'b'".into(),
+            ..col("code", "varchar(10)", false)
+        };
+        assert_eq!(
+            column_def(&t, Dialect::MySql),
+            "`code` varchar(10) COLLATE utf8mb4_bin NOT NULL COMMENT 'a ''b'''"
+        );
+        // Only plain names go in bare.
+        let bad = ColumnInfo {
+            collation: "x; DROP TABLE t".into(),
+            ..col("c", "int", true)
+        };
+        assert_eq!(column_def(&bad, Dialect::MySql), "`c` int NULL");
+    }
+
+    #[test]
+    fn new_tables_and_other_ddl() {
+        let mut d = TableDesign::new_table(ObjectPath::new("shop", "", "tags"));
+        assert!(problems(&d).contains(&Problem::NoColumns));
+        d.columns.push(DesignColumn {
+            was: None,
+            column: ColumnInfo {
+                pk: true,
+                auto: true,
+                ..col("id", "int", false)
+            },
+        });
+        d.columns.push(DesignColumn {
+            was: None,
+            column: col("label", "varchar(50)", false),
+        });
+        d.indexes.push(IndexInfo {
+            name: "uq_label".into(),
+            columns: vec!["label".into()],
+            unique: true,
+            ..IndexInfo::default()
+        });
+        assert!(problems(&d).is_empty(), "{:?}", problems(&d));
+        assert_eq!(
+            create_design(&d, Dialect::MySql),
+            vec![
+                "CREATE TABLE `tags` (\n  \
+                 `id` int NOT NULL AUTO_INCREMENT,\n  \
+                 `label` varchar(50) NOT NULL,\n  \
+                 PRIMARY KEY (`id`),\n  \
+                 UNIQUE INDEX `uq_label` (`label`)\n) \
+                 ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+                    .to_string()
+            ]
+        );
+        assert_eq!(
+            create_design(&d, Dialect::MsSql).last().map(String::as_str),
+            Some("CREATE UNIQUE INDEX [uq_label] ON [tags] ([label])")
+        );
+        let p = ObjectPath::new("shop", "", "tags");
+        assert_eq!(truncate_table(&p, Dialect::MySql), "TRUNCATE TABLE `tags`");
+        assert_eq!(drop_table(&p, Dialect::MySql), "DROP TABLE `tags`");
+        assert_eq!(
+            rename_table(&p, "labels", Dialect::MySql),
+            "RENAME TABLE `tags` TO `labels`"
+        );
+        assert_eq!(
+            create_database("shop`x", "utf8mb4", "utf8mb4_unicode_ci", Dialect::MySql),
+            "CREATE DATABASE `shop``x` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+        );
+        assert_eq!(drop_database("old", Dialect::MsSql), "DROP DATABASE [old]");
+    }
+
+    #[test]
+    fn problems_name_what_the_server_would_refuse() {
+        let mut d = TableDesign::from_table(&customers(""));
+        d.columns[1].column.name = "ID".into(); // duplicate (case-insensitive)
+        d.columns[2].column.ty = String::new();
+        d.columns[0].column.pk = false; // auto column without a key
+        d.indexes.push(IndexInfo {
+            name: "uq_email".into(),
+            columns: vec!["nope".into()],
+            ..IndexInfo::default()
+        });
+        let p = problems(&d);
+        assert!(p.contains(&Problem::DuplicateColumn("ID".into())), "{p:?}");
+        assert!(p.contains(&Problem::ColumnWithoutType("name".into())));
+        assert!(p.contains(&Problem::AutoNeedsKey("id".into())));
+        assert!(p.contains(&Problem::DuplicateIndex("uq_email".into())));
+        assert!(p.contains(&Problem::UnknownColumn {
+            owner: "uq_email".into(),
+            column: "nope".into()
+        }));
     }
 }
 

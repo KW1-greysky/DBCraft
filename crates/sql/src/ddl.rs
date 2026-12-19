@@ -352,6 +352,18 @@ pub fn lock_limit(d: Dialect) -> &'static str {
 pub const LOCK_LIMIT_MYSQL: &str = "SET SESSION lock_wait_timeout = 8";
 pub const LOCK_LIMIT_MSSQL: &str = "SET LOCK_TIMEOUT 8000";
 
+/// Statement that lifts the lock limit again after DDL. MySQL's limit covers only metadata
+/// locks and stays; SQL Server's covers every lock of the session (data pages, edits), so it
+/// is reset to "wait forever" (the server default).
+pub fn lock_reset(d: Dialect) -> Option<&'static str> {
+    match d {
+        Dialect::MySql => None,
+        Dialect::MsSql => Some(LOCK_RESET_MSSQL),
+    }
+}
+
+pub const LOCK_RESET_MSSQL: &str = "SET LOCK_TIMEOUT -1";
+
 /// Same definition, ignoring the name and the key flag (keys are compared on their own).
 fn same_def(a: &ColumnInfo, b: &ColumnInfo) -> bool {
     let norm = |c: &ColumnInfo| ColumnInfo {

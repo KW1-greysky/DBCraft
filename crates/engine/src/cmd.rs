@@ -765,9 +765,15 @@ fn run_ddl(s: &mut Session, conn: ConnId, db: &str, p: &Json, statements: Vec<St
     confirm(s, conn, p, always)?;
     // First a lock limit: behind another connection's open transaction DDL waits only briefly
     // (the engine removes this statement from the result again).
-    let mut list = vec![(ddl::lock_limit(dialect(s, conn)).to_string(), Vec::new())];
+    let d = dialect(s, conn);
+    let mut list = vec![(ddl::lock_limit(d).to_string(), Vec::new())];
     list.extend(statements.iter().map(|sql| (sql.clone(), Vec::new())));
-    let id = run_statements(s, (conn, 0), db, Purpose::Ddl, list, Limits::default(), None)?;
+    // SQL Server: the limit would stay for the whole session; lift it again, also after an error.
+    let reset = ddl::lock_reset(d).map(str::to_string);
+    if let Some(r) = &reset {
+        list.push((r.clone(), Vec::new()));
+    }
+    let id = run_statements(s, (conn, 0), db, Purpose::Ddl, list, Limits::default(), reset)?;
     Ok(json!({ "request": id, "statements": statements }))
 }
 

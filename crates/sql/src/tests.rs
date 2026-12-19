@@ -19,7 +19,9 @@ mod generators {
         let s = delete(&p, Dialect::MsSql, &[("id", &id)]);
         assert_eq!(s.sql, "DELETE FROM [dbo].[orders] WHERE [id] = @P1");
         let s = insert(&p, Dialect::MsSql, &[("a", &Value::Null), ("b", &v)]);
-        assert_eq!(s.sql, "INSERT INTO [dbo].[orders] ([a], [b]) VALUES (@P1, @P2)");
+        // T-SQL: NULL as the keyword (a typed NULL parameter would not fit varbinary columns).
+        assert_eq!(s.sql, "INSERT INTO [dbo].[orders] ([a], [b]) VALUES (NULL, @P1)");
+        assert_eq!(s.params, vec![v.clone()]);
         assert_eq!(
             s.display,
             "INSERT INTO [dbo].[orders] ([a], [b]) VALUES (NULL, 'it''s')"
@@ -486,6 +488,39 @@ fn split_tsql_on_go_lines() {
             "INSERT INTO t VALUES (2)",
             "SELECT goal FROM t"
         ]
+    );
+}
+
+#[test]
+fn split_tsql_keeps_blocks_variables_and_modules_together() {
+    // BEGIN…END and CASE…END hold their `;`; BEGIN TRAN is no block.
+    let src = "BEGIN TRAN; IF 1 = 1 BEGIN UPDATE t SET a = 1; DELETE FROM u; END; \
+               SELECT CASE WHEN a = 1 THEN 'x' END FROM t; COMMIT";
+    assert_eq!(
+        texts(src, Dialect::MsSql),
+        vec![
+            "BEGIN TRAN",
+            "IF 1 = 1 BEGIN UPDATE t SET a = 1; DELETE FROM u; END",
+            "SELECT CASE WHEN a = 1 THEN 'x' END FROM t",
+            "COMMIT"
+        ]
+    );
+    // Variables live for the batch: a batch with DECLARE runs as one.
+    let src = "DECLARE @x int = 1;\nSELECT @x;\nGO\nSELECT 1; SELECT 2";
+    assert_eq!(
+        texts(src, Dialect::MsSql),
+        vec!["DECLARE @x int = 1;\nSELECT @x;", "SELECT 1", "SELECT 2"]
+    );
+    // A procedure body runs to the end of its batch.
+    let src = "CREATE OR ALTER PROCEDURE p AS\nSET NOCOUNT ON;\nSELECT 1;\nGO\nEXEC p;";
+    assert_eq!(
+        texts(src, Dialect::MsSql),
+        vec!["CREATE OR ALTER PROCEDURE p AS\nSET NOCOUNT ON;\nSELECT 1;", "EXEC p"]
+    );
+    // MySQL is unchanged by this.
+    assert_eq!(
+        texts("SELECT 1; DECLARE x", Dialect::MySql),
+        vec!["SELECT 1", "DECLARE x"]
     );
 }
 

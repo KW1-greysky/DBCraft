@@ -3,6 +3,7 @@
 #
 #   script/check.sh                          fmt, build, clippy (Linux + Windows), tests, i18n, licences, audit
 #   script/check.sh --mariadb                plus the MySQL/MariaDB tests (script/test-mariadb.sh test)
+#   script/check.sh --mssql                  plus the SQL Server tests (script/test-mssql.sh test, Podman)
 #   script/check.sh --shots "design value"   plus screenshots of these scenes (light, German)
 #   script/check.sh --quick                  without the Windows clippy and cargo audit
 #
@@ -13,11 +14,13 @@ cd "$(dirname "$0")/.."
 source "$HOME/.cargo/env" 2>/dev/null || true
 
 mariadb=0
+mssql=0
 quick=0
 shots=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --mariadb) mariadb=1 ;;
+    --mssql) mssql=1 ;;
     --quick) quick=1 ;;
     --shots) shift; shots="${1:-}" ;;
     *) echo "unknown option: $1"; exit 2 ;;
@@ -47,7 +50,7 @@ step() {
 # Extra facts for a passing step (test counts, screenshots).
 summary() {
   case "$1" in
-    test*|mariadb*)
+    test*|mariadb*|mssql*)
       awk '/^test result:/ {p += $4; f += $6} END {if (p + f > 0) printf " (%d passed)", p}' "$log" ;;
     screenshots)
       printf ' (%s)' "$(grep -c '^screenshot:' "$log")" ;;
@@ -74,6 +77,9 @@ if [ "$quick" -eq 0 ]; then
 fi
 if [ "$mariadb" -eq 1 ]; then
   step mariadb script/test-mariadb.sh test
+fi
+if [ "$mssql" -eq 1 ]; then
+  step mssql script/test-mssql.sh test
 fi
 if [ -n "$shots" ]; then
   step screenshots env SCENES="$shots" THEMES=light LANG_UI=de script/screenshots.sh

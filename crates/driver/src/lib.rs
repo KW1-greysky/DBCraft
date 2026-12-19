@@ -11,8 +11,11 @@
 //! connection). Findings of the M1 spike are in docs/KONZEPT.md.
 
 pub mod memory;
+pub mod mssql;
 pub mod mysql;
 
+#[cfg(test)]
+mod mssql_tests;
 #[cfg(test)]
 mod mysql_tests;
 
@@ -108,6 +111,19 @@ pub trait Connection: Send {
         limits: &Limits,
         cancel: &CancelToken,
     ) -> Result<Outcome>;
+
+    /// Like [`Connection::execute`], with every result of the statement: a T-SQL batch can give
+    /// several result sets and row counts. An error ends the list.
+    fn execute_all(
+        &mut self,
+        db: &str,
+        sql: &str,
+        params: &[Value],
+        limits: &Limits,
+        cancel: &CancelToken,
+    ) -> Vec<Result<Outcome>> {
+        vec![self.execute(db, sql, params, limits, cancel)]
+    }
 }
 
 /// Open a connection. `secret` is the password (never logged, never stored here).
@@ -124,8 +140,8 @@ pub fn connect(cfg: &ConnConfig, secret: Option<&str>) -> Result<Box<dyn Connect
     if mysql::handles(cfg.kind) {
         return mysql::MySqlConn::connect(cfg, secret).map(|c| Box::new(c) as Box<dyn Connection>);
     }
-    Err(DriverError::new(
-        ErrorKind::Unsupported,
-        "The SQL Server driver is not built in yet (planned for M5).",
-    ))
+    if mssql::handles(cfg.kind) {
+        return mssql::MsSqlConn::connect(cfg, secret).map(|c| Box::new(c) as Box<dyn Connection>);
+    }
+    Err(DriverError::new(ErrorKind::Unsupported, "Unknown database kind"))
 }

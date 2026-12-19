@@ -127,13 +127,17 @@ fn handle(conn: &mut dyn Connection, job: Job) -> Answer {
             let mut out = Vec::new();
             for (sql, params) in statements {
                 let t = Instant::now();
-                let outcome = conn.execute(&db, &sql, &params, &limits, &cancel);
-                let failed = outcome.is_err();
-                out.push(StmtResult {
-                    sql,
-                    ms: t.elapsed().as_millis() as u64,
-                    outcome,
-                });
+                // A T-SQL batch can give several results: one entry each, same statement text.
+                let outcomes = conn.execute_all(&db, &sql, &params, &limits, &cancel);
+                let ms = t.elapsed().as_millis() as u64;
+                let failed = outcomes.iter().any(Result::is_err);
+                for outcome in outcomes {
+                    out.push(StmtResult {
+                        sql: sql.clone(),
+                        ms,
+                        outcome,
+                    });
+                }
                 if failed {
                     if let Some(undo) = &on_error {
                         // Not cancellable: the transaction must end either way.

@@ -390,7 +390,7 @@ fn without_a_saved_password_the_engine_asks_instead_of_guessing() -> T {
 }
 
 #[test]
-fn sql_server_and_ssh_say_honestly_that_they_come_later() -> T {
+fn sql_server_really_connects_and_ssh_says_it_comes_later() -> T {
     let mut s = Session::new();
     exec(
         &mut s,
@@ -399,7 +399,12 @@ fn sql_server_and_ssh_say_honestly_that_they_come_later() -> T {
     )?;
     exec(&mut s, "conn.connect", json!({"conn": 1, "password": "x"}))?;
     s.settle(WAIT);
-    assert!(matches!(s.conn_state(1), ConnState::Failed(e) if e.contains("M5")));
+    // The SQL Server driver tries for real: the closed port is refused, the password never shown.
+    assert!(
+        matches!(s.conn_state(1), ConnState::Failed(e) if !e.contains("M5") && !e.contains("\"x\"")),
+        "{:?}",
+        s.conn_state(1)
+    );
     let mut ssh = closed_port_config(dbcraft_core::DbKind::MySql);
     ssh.ssh = Some(dbcraft_core::SshConfig::default());
     exec(&mut s, "conn.save", json!({"config": ssh}))?;

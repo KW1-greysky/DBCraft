@@ -8,7 +8,9 @@ use dbcraft_core::{AgentAccess, Mark, SshAuth, TlsMode};
 use dbcraft_sql::Dialect;
 use serde_json::{Value as Json, json};
 
-use crate::app::{AfterTx, App, ConnForm, ConnSection, Dialog, ExportForm, ExportFormat, Follow, StructOp, Tab};
+use crate::app::{
+    AfterTx, App, ConnForm, ConnSection, Dialog, ExportForm, ExportFormat, Follow, RunFileForm, StructOp, Tab,
+};
 use crate::editor::sql_view;
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
@@ -84,6 +86,8 @@ impl App {
                 self.value_dialog(ui, t, v)
             } else if let Dialog::Export(f) = &mut d {
                 self.export_dialog(ui, t, f)
+            } else if let Dialog::RunFile(f) = &mut d {
+                self.run_file_dialog(ui, t, f)
             } else if matches!(d, Dialog::About) {
                 about(ui, t)
             } else if matches!(d, Dialog::Password { .. }) {
@@ -1662,6 +1666,112 @@ impl App {
         if start {
             match self.s.execute("export.run", &f.params()) {
                 Ok(r) if r.get("exists").and_then(Json::as_bool) == Some(true) => f.overwrite = true,
+                Ok(_) => {
+                    self.show_bottom(crate::app::BottomTab::Jobs);
+                    out = Outcome::Close;
+                }
+                Err(e) => f.error = Some(e.0),
+            }
+        }
+        out
+    }
+
+    /// Run an SQL file as a job. Production: one confirmation for the whole file (its
+    /// statements are not known before it runs); the button is red then and Enter does nothing.
+    fn run_file_dialog(&mut self, ui: &mut Ui, t: &Tokens, f: &mut RunFileForm) -> Outcome {
+        let Some(c) = self.conn(f.conn).cloned() else {
+            return Outcome::Close;
+        };
+        ui.set_width(W_MEDIUM);
+        header(ui, t, Icon::PlayAll, t.accent, tr("Run SQL file"));
+        ui.horizontal_wrapped(|ui| {
+            if c.production {
+                widgets::badge(ui, t, tr("PRODUCTION"), t.danger);
+            }
+            ui.label(RichText::new(&c.name).strong());
+        });
+        ui.add_space(8.0);
+        egui::Grid::new("runfile")
+            .num_columns(2)
+            .spacing(vec2(14.0, 10.0))
+            .show(ui, |ui| {
+                form_row(ui, tr("File"), |ui, l| {
+                    if ui
+                        .add(
+                            TextEdit::singleline(&mut f.path)
+                                .hint_text("~/Downloads/script.sql")
+                                .desired_width(360.0),
+                        )
+                        .labelled_by(l)
+                        .changed()
+                    {
+                        f.error = None;
+                    }
+                });
+                form_row(ui, tr("Database"), |ui, l| {
+                    ui.add(TextEdit::singleline(&mut f.db).desired_width(200.0))
+                        .labelled_by(l);
+                    ui.label(widgets::muted(t, tr("to start in; USE in the file switches")).size(12.0));
+                });
+                form_row(ui, tr("On error"), |ui, _| {
+                    widgets::segmented(
+                        ui,
+                        t,
+                        &mut f.continue_on_error,
+                        &[(false, tr("Stop the job")), (true, tr("Go on and log"))],
+                    );
+                });
+            });
+        ui.add_space(6.0);
+        let note = if f.continue_on_error {
+            tr(
+                "Statements run one by one and are committed at once (unless the file has its own transaction). Failed statements are written to <file>.errors.log next to the file.",
+            )
+        } else {
+            tr(
+                "Statements run one by one and are committed at once (unless the file has its own transaction). At the first error the job stops; what ran before stays.",
+            )
+        };
+        ui.add(egui::Label::new(widgets::muted(t, note).size(12.0)).wrap());
+        ui.add(
+            egui::Label::new(
+                widgets::muted(t, tr("UTF-8, or UTF-16 with byte order mark. The file runs as a job.")).size(12.0),
+            )
+            .wrap(),
+        );
+        if c.production {
+            ui.add_space(8.0);
+            ui.checkbox(
+                &mut f.checked,
+                tr("I have checked the file: it runs on a production connection"),
+            );
+        }
+        if let Some(e) = &f.error {
+            ui.add_space(6.0);
+            ui.label(RichText::new(e).color(t.danger));
+        }
+        ui.add_space(14.0);
+        let mut out = Outcome::Keep;
+        let mut start = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let clicked = if c.production {
+                    ui.add_enabled_ui(f.checked, |ui| widgets::danger(ui, t, tr("Run on production")))
+                        .inner
+                        .clicked()
+                } else {
+                    widgets::primary(ui, t, tr("Run")).clicked()
+                };
+                if clicked {
+                    start = true;
+                }
+                if widgets::secondary(ui, t, tr("Cancel")).clicked() {
+                    out = Outcome::Close;
+                }
+            });
+        });
+        if start {
+            match self.s.execute("sqlfile.run", &f.params()) {
                 Ok(_) => {
                     self.show_bottom(crate::app::BottomTab::Jobs);
                     out = Outcome::Close;

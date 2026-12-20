@@ -1393,6 +1393,44 @@ fn export_run(s: &mut Session, p: &Json) -> Result<Json> {
     Ok(json!({ "job": id }))
 }
 
+fn sqlfile_run(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let file = std::path::PathBuf::from(req_str(p, "path")?.trim());
+    if !file.is_file() {
+        return err(trf("{path} is not a file", &[("path", &file.display().to_string())]));
+    }
+    // The statements of a file are not known before it runs: production asks once for all.
+    if s.conn(conn).is_some_and(|c| c.production) && !opt_bool(p, "confirmed", false) {
+        return err(tr(
+            "Production connection: the file may change data or structure; confirm it first (confirmed: true)",
+        ));
+    }
+    let db = match opt_str(p, "db").trim() {
+        "" => s.conn(conn).map(|c| c.database.clone()).unwrap_or_default(),
+        db => db.to_string(),
+    };
+    let spec = crate::sqlfile::SqlFileSpec {
+        path: file.clone(),
+        db,
+        dialect: dialect(s, conn),
+        continue_on_error: opt_bool(p, "continueOnError", false),
+    };
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let id = s.start_job(
+        conn,
+        crate::jobs::NewJob {
+            kind: "sqlfile",
+            label: trf("Run {file}", &[("file", &name)]),
+            path: file.display().to_string(),
+            work: crate::sqlfile::work(spec),
+        },
+    )?;
+    Ok(json!({ "job": id }))
+}
+
 macro_rules! spec {
     ($id:literal, $label:literal, $params:literal, $run:path) => {
         CommandSpec {
@@ -1598,6 +1636,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Export a table or query result to a file (job)",
         "{conn, path, format: csv|json|sql, overwrite? (else answers {exists: true}), db, schema?, table, where?, orderBy?, desc? | db?, sql (read only); csv: delimiter? (, ; tab |), header? (default true), bom?; sql: rowsPerStatement? (100), insertTable? (query results)}",
         export_run
+    ),
+    spec!(
+        "sqlfile.run",
+        "Run an SQL file (job)",
+        "{conn, path, db? (to start in; default: the connection's), continueOnError? (default false: stop at the first error; true: go on, errors in <file>.errors.log), confirmed? (required on production)}",
+        sqlfile_run
     ),
     spec!("job.list", "Jobs (export, import, dump, SQL file)", "{}", job_list),
     spec!("job.get", "Show a job", "{job}", job_get),

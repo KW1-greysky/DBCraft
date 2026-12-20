@@ -280,13 +280,14 @@ impl Jobs {
         let mut ended = Vec::new();
         let ids: Vec<JobId> = self.running.keys().copied().collect();
         for id in ids {
-            let progress = self.ctx.get(&id).map(JobCtx::progress).unwrap_or_default();
-            let cancelled = self.ctx.get(&id).is_some_and(|c| c.cancel.is_cancelled());
             let result = match self.running.get(&id).map(|r| r.done.try_recv()) {
                 Some(Ok(r)) => Some(r),
                 Some(Err(TryRecvError::Disconnected)) => Some(Err("The job ended without a result".to_string())),
                 Some(Err(TryRecvError::Empty)) | None => None,
             };
+            // Read after the result: the job's last progress update comes before it.
+            let progress = self.ctx.get(&id).map(JobCtx::progress).unwrap_or_default();
+            let cancelled = self.ctx.get(&id).is_some_and(|c| c.cancel.is_cancelled());
             self.set(id, |j| {
                 j.progress = progress;
                 if let Some(s) = j.started {

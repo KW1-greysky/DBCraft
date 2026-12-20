@@ -1039,6 +1039,12 @@ impl App {
                 });
             }
             "export" => self.run("table.export"),
+            // Connection 1 is production: the dialog asks for the check.
+            "runfile" => {
+                let mut f = crate::app::RunFileForm::new(1, "shop");
+                f.path = "~/Downloads/migration-2026-12.sql".into();
+                self.dialog = Some(Dialog::RunFile(Box::new(f)));
+            }
             "jobs" => {
                 self.seed_jobs();
                 self.show_bottom(BottomTab::Jobs);
@@ -1190,6 +1196,20 @@ impl App {
             total_rows: Some(100_000),
             ..Progress::default()
         };
-        self.s.jobs.list = vec![dump, failed, running];
+        let mut script = job(
+            904,
+            "sqlfile",
+            trf("Run {file}", &[("file", "migration.sql")]),
+            "~/Downloads/migration.sql",
+            JobState::Done,
+        );
+        script.summary = format!(
+            "{} · {}",
+            trf("{n} statements, {rows} rows changed", &[("n", "214"), ("rows", "1830")]),
+            trf("{n} failed", &[("n", "2")])
+        );
+        script.progress.errors = 2;
+        script.error_log = "~/Downloads/migration.sql.errors.log".into();
+        self.s.jobs.list = vec![dump, failed, script, running];
     }
 }

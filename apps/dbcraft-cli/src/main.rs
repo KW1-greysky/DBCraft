@@ -8,6 +8,7 @@
 //!   tables CONN [--db DB] [--schema S]
 //!   query CONN SQL [--db DB] [--format table|csv|json] [--max-rows N]
 //!   export CONN (TABLE | --sql SQL) --out FILE [--format csv|json|sql] …
+//!   run-file CONN FILE [--db DB] [--continue] [--confirmed]
 //! ```
 //! CONN is a connection id or name. Exit codes: 0 ok, 1 error, 2 wrong usage.
 
@@ -26,6 +27,11 @@ const USAGE: &str = "dbcraft-cli [--demo] <command>
   query CONN SQL [--db DB] [--format table|csv|json] [--max-rows N]
   export CONN (TABLE | --sql SQL) --out FILE [--db DB] [--schema S] [--format csv|json|sql]
          [--where W] [--delimiter , ; tab |] [--bom] [--no-header] [--overwrite]
+  run-file CONN FILE [--db DB] [--continue] [--confirmed]
+                                    run an SQL file (UTF-8, or UTF-16 with BOM); stops at the
+                                    first error unless --continue (errors then go to
+                                    FILE.errors.log, exit code 1); production connections
+                                    need --confirmed
 CONN is a connection id or name. Without --demo the saved connections are used;
 --demo uses the built-in demo connections.
 Passwords come from the keychain or vault. For scripts: DBCRAFT_PASSWORD (connection
@@ -393,6 +399,29 @@ fn run(s: &mut Session, mut args: Vec<String>) -> Result<(), Fail> {
             demo_note(s, conn);
             Ok(())
         }
+        "run-file" => {
+            let db = take_opt(&mut args, "--db")?;
+            let go_on = take_flag(&mut args, "--continue");
+            let confirmed = take_flag(&mut args, "--confirmed");
+            if args.len() != 2 {
+                return Err(usage("run-file needs a connection and a file"));
+            }
+            let conn = find_conn(s, &args[0])?;
+            let mut p = json!({"conn": conn, "path": args[1], "continueOnError": go_on, "confirmed": confirmed});
+            if let Some(db) = db {
+                p["db"] = json!(db);
+            }
+            connect(s, conn)?;
+            let r = exec(s, "sqlfile.run", &p)?;
+            let job = r
+                .get("job")
+                .and_then(Json::as_u64)
+                .ok_or_else(|| Fail("no job started".into(), 1))?;
+            let summary = wait_job(s, job)?;
+            eprintln!("{summary}");
+            demo_note(s, conn);
+            Ok(())
+        }
         other => Err(usage(&format!("unknown command: {other}"))),
     }
 }
@@ -413,6 +442,15 @@ fn wait_job(s: &mut Session, id: u64) -> Result<String, Fail> {
                 if tty {
                     eprint!("\r\x1b[K");
                 }
+                // Went on after errors: done, but not a success.
+                if j.progress.errors > 0 {
+                    let log = if j.error_log.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\nerrors: {}", j.error_log)
+                    };
+                    return Err(Fail(format!("{}: {}{log}", j.path, j.summary), 1));
+                }
                 return Ok(format!("{}: {}", j.path, j.summary));
             }
             JobState::Failed(e) => return Err(Fail(e.clone(), 1)),
@@ -422,11 +460,13 @@ fn wait_job(s: &mut Session, id: u64) -> Result<String, Fail> {
         if tty && last.elapsed() >= Duration::from_millis(500) {
             last = std::time::Instant::now();
             let p = &j.progress;
-            eprint!(
-                "\r\x1b[K{} rows, {}",
-                p.rows,
-                dbcraft_engine::export::human_bytes(p.bytes)
-            );
+            let size = dbcraft_engine::export::human_bytes(p.bytes);
+            if j.kind == "sqlfile" {
+                let total = dbcraft_engine::export::human_bytes(p.total_bytes.unwrap_or(0));
+                eprint!("\r\x1b[K{} statements, {size} of {total}", p.rows);
+            } else {
+                eprint!("\r\x1b[K{} rows, {size}", p.rows);
+            }
         }
         std::thread::sleep(Duration::from_millis(20));
     }

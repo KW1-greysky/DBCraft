@@ -10,7 +10,9 @@ pub mod export;
 pub mod jobs;
 pub mod known_hosts;
 mod passwords;
+pub mod sqlfile;
 pub mod store;
+pub mod textfile;
 pub mod vault;
 mod worker;
 
@@ -18,6 +20,8 @@ mod worker;
 mod tests;
 #[cfg(test)]
 mod tests_jobs;
+#[cfg(test)]
+mod tests_sqlfile;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -821,6 +825,11 @@ impl Session {
         for id in self.jobs.tick() {
             if let Some(j) = self.jobs.get(id).cloned() {
                 let (kind, text) = match &j.state {
+                    // Done, but some statements or rows failed (logged, the job went on).
+                    jobs::JobState::Done if j.progress.errors > 0 => (
+                        LogKind::Error,
+                        format!("Job done with errors: {} — {}", j.label, j.summary),
+                    ),
                     jobs::JobState::Done => (LogKind::Info, format!("Job done: {} — {}", j.label, j.summary)),
                     jobs::JobState::Failed(e) => (LogKind::Error, format!("Job failed: {} — {e}", j.label)),
                     _ => (LogKind::Info, format!("Job cancelled: {}", j.label)),

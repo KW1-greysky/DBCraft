@@ -1130,4 +1130,91 @@ pub const TABLE: &[(&str, &str)] = &[
     ),
     ("{path} is a folder", "{path} ist ein Ordner"),
     ("{rows} rows, {size}", "{rows} Zeilen, {size}"),
+    (
+        "Cannot read {path}: {error}",
+        "{path} kann nicht gelesen werden: {error}",
+    ),
+    (
+        "Cannot use database {db}: {error}",
+        "Datenbank {db} nicht nutzbar: {error}",
+    ),
+    (
+        "Connection lost at statement {n} (line {line}): {error}",
+        "Verbindung verloren bei Anweisung {n} (Zeile {line}): {error}",
+    ),
+    (
+        "GO {n} after a batch larger than {mb} MB: it cannot be repeated. Split the file.",
+        "GO {n} nach einem Batch über {mb} MB: er kann nicht wiederholt werden. Bitte die Datei aufteilen.",
+    ),
+    ("Go on and log", "Weiter und protokollieren"),
+    ("Stop the job", "Job anhalten"),
+    (
+        "I have checked the file: it runs on a production connection",
+        "Ich habe die Datei geprüft: sie läuft auf einer Produktivverbindung",
+    ),
+    (
+        "Line {line}: a statement larger than {mb} MB (T-SQL: a batch without GO). Split the file.",
+        "Zeile {line}: eine Anweisung über {mb} MB (T-SQL: ein Batch ohne GO). Bitte die Datei aufteilen.",
+    ),
+    ("On error", "Bei Fehler"),
+    (
+        "Production connection: the file may change data or structure; confirm it first (confirmed: true)",
+        "Produktivverbindung: die Datei kann Daten oder Struktur ändern; erst bestätigen (confirmed: true)",
+    ),
+    ("Run SQL file", "SQL-Datei ausführen"),
+    ("Run SQL file…", "SQL-Datei ausführen…"),
+    ("Run an SQL file (job)", "SQL-Datei ausführen (Job)"),
+    ("Run {file}", "{file} ausführen"),
+    (
+        "Statement {n} (line {line}) failed: {error}. The {done} statements before it ran and stay (no rollback).",
+        "Anweisung {n} (Zeile {line}) fehlgeschlagen: {error}. Die {done} Anweisungen davor liefen und bleiben (kein Rollback).",
+    ),
+    (
+        "Statements run one by one and are committed at once (unless the file has its own transaction). At the first error the job stops; what ran before stays.",
+        "Die Anweisungen laufen einzeln und werden sofort festgeschrieben (außer die Datei hat eine eigene Transaktion). Beim ersten Fehler stoppt der Job; was davor lief, bleibt.",
+    ),
+    (
+        "Statements run one by one and are committed at once (unless the file has its own transaction). Failed statements are written to <file>.errors.log next to the file.",
+        "Die Anweisungen laufen einzeln und werden sofort festgeschrieben (außer die Datei hat eine eigene Transaktion). Fehlgeschlagene stehen danach in <Datei>.errors.log neben der Datei.",
+    ),
+    (
+        "The UTF-16 file ends in the middle of a character (byte {at}).",
+        "Die UTF-16-Datei endet mitten in einem Zeichen (Byte {at}).",
+    ),
+    (
+        "The UTF-16 file has an invalid character (byte {at}).",
+        "Die UTF-16-Datei enthält ein ungültiges Zeichen (Byte {at}).",
+    ),
+    (
+        "The file contains zero bytes: probably UTF-16 without byte order mark. Save it as UTF-8 or as UTF-16 with byte order mark.",
+        "Die Datei enthält Null-Bytes: vermutlich UTF-16 ohne Byte-Order-Mark. Bitte als UTF-8 oder als UTF-16 mit Byte-Order-Mark speichern.",
+    ),
+    (
+        "The file is not UTF-8 (byte {at}). Save it as UTF-8 or as UTF-16 with byte order mark.",
+        "Die Datei ist kein UTF-8 (Byte {at}). Bitte als UTF-8 oder als UTF-16 mit Byte-Order-Mark speichern.",
+    ),
+    (
+        "UTF-8, or UTF-16 with byte order mark. The file runs as a job.",
+        "UTF-8 oder UTF-16 mit Byte-Order-Mark. Die Datei läuft als Job.",
+    ),
+    (
+        "could not be written: {error}",
+        "konnte nicht geschrieben werden: {error}",
+    ),
+    ("done with errors", "fertig mit Fehlern"),
+    ("line {line}", "Zeile {line}"),
+    (
+        "to start in; USE in the file switches",
+        "zum Start; USE in der Datei wechselt",
+    ),
+    ("{n} failed", "{n} fehlgeschlagen"),
+    (
+        "{n} statements, {rows} rows changed",
+        "{n} Anweisungen, {rows} Zeilen geändert",
+    ),
+    (
+        "{n} statements, {size} of {total}",
+        "{n} Anweisungen, {size} von {total}",
+    ),
+    ("{path} is not a file", "{path} ist keine Datei"),
 ];

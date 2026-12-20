@@ -22,6 +22,8 @@ pub struct MemoryDb {
     info: ServerInfo,
     /// T-SQL `SET SHOWPLAN_ALL ON`: queries return their plan instead of rows.
     showplan: bool,
+    /// The database selected last (`execute` with a database, or `USE`).
+    current: String,
 }
 
 impl MemoryDb {
@@ -40,6 +42,7 @@ impl MemoryDb {
             data,
             info,
             showplan: false,
+            current: String::new(),
         })
     }
 
@@ -118,6 +121,19 @@ impl Connection for MemoryDb {
             .collect::<Vec<_>>()
             .join(" ")
             .to_ascii_uppercase();
+        // Like a server: the database stays selected (also by `USE x`) until another is given.
+        if up.starts_with("USE ") {
+            let name = sql.trim().get(4..).unwrap_or("").trim().trim_end_matches(';');
+            let name = name.trim_matches(|c| matches!(c, '`' | '[' | ']' | '"'));
+            self.database(name)?;
+            self.current = name.to_string();
+            return Ok(Outcome::Ok);
+        }
+        if !db.is_empty() {
+            self.current = db.to_string();
+        }
+        let db = self.current.clone();
+        let db = db.as_str();
         // Without a database (like a server connection with none selected) only statements
         // about databases work; the demo accepts them and changes nothing.
         if db.is_empty() {

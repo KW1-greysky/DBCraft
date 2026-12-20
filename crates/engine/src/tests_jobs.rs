@@ -9,12 +9,12 @@ use crate::{Session, demo};
 
 type T = Result<(), String>;
 
-fn exec(s: &mut Session, id: &str, p: Json) -> Result<Json, String> {
+pub(crate) fn exec(s: &mut Session, id: &str, p: Json) -> Result<Json, String> {
     s.execute(id, &p).map_err(|e| format!("{id}: {e}"))
 }
 
 /// Start a job command and wait until the job ended.
-fn job(s: &mut Session, id: &str, p: Json) -> Result<JobState, String> {
+pub(crate) fn job(s: &mut Session, id: &str, p: Json) -> Result<JobState, String> {
     let r = exec(s, id, p)?;
     let j = r
         .get("job")

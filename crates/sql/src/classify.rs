@@ -2,6 +2,7 @@
 //! connections everything that is not clearly read only needs a confirmation. When in doubt a
 //! statement counts as writing (a needless question is cheap, a missing one is not).
 
+use crate::script::is_executable_comment;
 use crate::{Dialect, TokenKind, split_statements, tokenize};
 
 /// Statements that start like this only read …
@@ -55,6 +56,14 @@ fn words(sql: &str, d: Dialect) -> Vec<String> {
 
 /// `true` if the statement only reads (empty and comment-only text also count as reading).
 pub fn is_read_only(sql: &str, d: Dialect) -> bool {
+    // MySQL runs `/*! … */` comments as code: what is inside is not checked, so it counts as writing.
+    if d == Dialect::MySql
+        && tokenize(sql, d).iter().any(|t| {
+            t.kind == TokenKind::Comment && sql.get(t.range.clone()).is_some_and(|c| is_executable_comment(c, d))
+        })
+    {
+        return false;
+    }
     let words = words(sql, d);
     let Some(first) = words.first() else {
         return true;

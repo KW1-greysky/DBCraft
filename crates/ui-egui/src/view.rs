@@ -925,7 +925,7 @@ impl App {
                         ui.close();
                     }
                     ui.separator();
-                    for id in ["table.new", "db.new", "-", "db.drop"] {
+                    for id in ["db.runFile", "-", "table.new", "db.new", "-", "db.drop"] {
                         if id == "-" {
                             ui.separator();
                         } else if let Some((label, _)) = command_meta(id)
@@ -953,6 +953,7 @@ impl App {
                     let ids: &[&'static str] = if online {
                         &[
                             "query.new",
+                            "db.runFile",
                             "db.new",
                             "-",
                             "conn.edit",
@@ -1225,6 +1226,8 @@ impl App {
                 let (icon, col, state) = match &j.state {
                     JobState::Queued => (Icon::Refresh, t.text_muted, tr("waiting")),
                     JobState::Running => (Icon::Refresh, t.accent, tr("running")),
+                    // Went on after errors: finished, but not a success.
+                    JobState::Done if j.progress.errors > 0 => (Icon::Warning, t.warning, tr("done with errors")),
                     JobState::Done => (Icon::Check, t.success, tr("done")),
                     JobState::Failed(_) => (Icon::Warning, t.danger, tr("failed")),
                     JobState::Cancelled => (Icon::Close, t.text_muted, tr("cancelled")),
@@ -1241,13 +1244,20 @@ impl App {
                         JobState::Failed(e) => e.clone(),
                         JobState::Done => format!("{} · {}", j.path, j.summary),
                         JobState::Running => {
-                            let mut d = trf(
-                                "{rows} rows, {size}",
-                                &[
-                                    ("rows", &p.rows.to_string()),
-                                    ("size", &dbcraft_engine::export::human_bytes(p.bytes)),
-                                ],
-                            );
+                            let size = dbcraft_engine::export::human_bytes(p.bytes);
+                            let mut d = if j.kind == "sqlfile" {
+                                let total = dbcraft_engine::export::human_bytes(p.total_bytes.unwrap_or(0));
+                                let mut d = trf(
+                                    "{n} statements, {size} of {total}",
+                                    &[("n", &p.rows.to_string()), ("size", &size), ("total", &total)],
+                                );
+                                if p.errors > 0 {
+                                    d = format!("{d}, {}", trf("{n} failed", &[("n", &p.errors.to_string())]));
+                                }
+                                d
+                            } else {
+                                trf("{rows} rows, {size}", &[("rows", &p.rows.to_string()), ("size", &size)])
+                            };
                             if !p.step.is_empty() {
                                 d = format!("{} · {d}", p.step);
                             }

@@ -610,6 +610,44 @@ impl ExportForm {
     }
 }
 
+/// The "Run SQL file" dialog.
+pub struct RunFileForm {
+    pub conn: ConnId,
+    /// Database to start in (the file may switch with USE).
+    pub db: String,
+    pub path: String,
+    pub continue_on_error: bool,
+    /// Production connections: "I have checked the file".
+    pub checked: bool,
+    pub error: Option<String>,
+}
+
+impl RunFileForm {
+    pub fn new(conn: ConnId, db: &str) -> Self {
+        let mut dir = dbcraft_engine::export::default_dir().display().to_string();
+        dir.push(std::path::MAIN_SEPARATOR);
+        Self {
+            conn,
+            db: db.to_string(),
+            path: dir,
+            continue_on_error: false,
+            checked: false,
+            error: None,
+        }
+    }
+
+    /// Engine parameters for `sqlfile.run`.
+    pub fn params(&self) -> Json {
+        json!({
+            "conn": self.conn,
+            "db": self.db.trim(),
+            "path": self.path.trim(),
+            "continueOnError": self.continue_on_error,
+            "confirmed": self.checked,
+        })
+    }
+}
+
 /// What to do after an open transaction was committed or rolled back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AfterTx {
@@ -649,6 +687,7 @@ pub enum Dialog {
         checked: bool,
     },
     Export(Box<ExportForm>),
+    RunFile(Box<RunFileForm>),
     About,
     /// The engine needs a password for this connection (`ssh`: for its SSH tunnel).
     Password {
@@ -895,6 +934,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     u("table.truncate", "Empty table…", None),
     u("db.new", "New database…", None),
     u("db.drop", "Drop database…", None),
+    u("db.runFile", "Run SQL file…", None),
     u("design.save", "Save design…", None),
     u("design.discard", "Discard design changes", None),
     u("tab.close", "Close tab", Some("Ctrl+W")),
@@ -920,6 +960,7 @@ pub const MENUS: &[(&str, &[&str])] = &[
             "conn.edit",
             "-",
             "query.new",
+            "db.runFile",
             "-",
             "app.settings",
             "-",
@@ -1154,7 +1195,7 @@ impl App {
             "table.open" | "table.design" | "table.newQuery" | "table.export" | "table.import" | "table.dump"
             | "table.drop" | "table.truncate" | "table.rename" => self.current_table().is_some(),
             "table.new" | "db.drop" => self.selected_db().is_some_and(|(c, _, _)| self.s.is_open(c)),
-            "db.new" => sel_conn.is_some_and(|c| self.s.is_open(c)),
+            "db.new" | "db.runFile" => sel_conn.is_some_and(|c| self.s.is_open(c)),
             "design.add" => {
                 matches!(tab, Some(Tab::Design(d)) if !matches!(d.section, DesignSection::Options | DesignSection::Ddl))
             }
@@ -1382,6 +1423,20 @@ impl App {
             }
             "table.export" => self.export_table(),
             "query.export" => self.export_query(),
+            "db.runFile" => {
+                // The database selected in the tree (or of the active tab), else the connection's.
+                let target = self
+                    .selected_db()
+                    .filter(|(c, _, _)| Some(*c) == self.selected_conn())
+                    .map(|(c, db, _)| (c, db))
+                    .or_else(|| {
+                        self.selected_conn()
+                            .map(|c| (c, self.conn(c).map(|x| x.database.clone()).unwrap_or_default()))
+                    });
+                if let Some((conn, db)) = target.filter(|(c, _)| self.s.is_open(*c)) {
+                    self.dialog = Some(Dialog::RunFile(Box::new(RunFileForm::new(conn, &db))));
+                }
+            }
             "table.import" | "table.dump" => self.notify(tr("Not built in yet (planned for M7)")),
             "table.drop" | "table.truncate" | "table.rename" => {
                 if let Some(obj) = self.current_table() {

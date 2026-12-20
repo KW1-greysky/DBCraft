@@ -1245,12 +1245,15 @@ impl App {
                         JobState::Done => format!("{} · {}", j.path, j.summary),
                         JobState::Running => {
                             let size = dbcraft_engine::export::human_bytes(p.bytes);
-                            let mut d = if j.kind == "sqlfile" {
+                            let mut d = if j.kind == "sqlfile" || j.kind == "import" {
                                 let total = dbcraft_engine::export::human_bytes(p.total_bytes.unwrap_or(0));
-                                let mut d = trf(
-                                    "{n} statements, {size} of {total}",
-                                    &[("n", &p.rows.to_string()), ("size", &size), ("total", &total)],
-                                );
+                                let args = [("n", p.rows.to_string()), ("size", size), ("total", total)];
+                                let args: Vec<(&str, &str)> = args.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                                let mut d = if j.kind == "import" {
+                                    trf("{n} rows, {size} of {total}", &args)
+                                } else {
+                                    trf("{n} statements, {size} of {total}", &args)
+                                };
                                 if p.errors > 0 {
                                     d = format!("{d}, {}", trf("{n} failed", &[("n", &p.errors.to_string())]));
                                 }

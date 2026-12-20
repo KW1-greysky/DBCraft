@@ -648,6 +648,103 @@ impl RunFileForm {
     }
 }
 
+/// What `import.preview` answered: file columns, their target columns, the first rows.
+pub struct ImportPreview {
+    pub delimiter: String,
+    pub source: Vec<String>,
+    /// Target column per file column; `None` = not imported.
+    pub columns: Vec<Option<String>>,
+    pub table_columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub more: bool,
+    /// SQL Server identity column the mapping writes to.
+    pub identity: Option<String>,
+    /// The mapping does not work (unknown column, nothing matches …).
+    pub error: Option<String>,
+}
+
+impl ImportPreview {
+    pub fn from_json(r: &Json) -> Self {
+        let strings = |v: &Json| -> Vec<String> {
+            v.as_array()
+                .map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect())
+                .unwrap_or_default()
+        };
+        Self {
+            delimiter: r["delimiter"].as_str().unwrap_or(",").to_string(),
+            source: strings(&r["source"]),
+            columns: r["columns"]
+                .as_array()
+                .map(|a| a.iter().map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default(),
+            table_columns: strings(&r["tableColumns"]),
+            rows: r["rows"]
+                .as_array()
+                .map(|a| a.iter().map(strings).collect())
+                .unwrap_or_default(),
+            more: r["more"].as_bool().unwrap_or(false),
+            identity: r["identity"].as_str().map(str::to_string),
+            error: r["error"].as_str().map(str::to_string),
+        }
+    }
+}
+
+/// The "Import CSV" dialog for one table.
+pub struct ImportForm {
+    pub table: ObjRef,
+    pub path: String,
+    /// `None` = guess from the first line.
+    pub delimiter: Option<char>,
+    pub header: bool,
+    pub empty_is_null: bool,
+    pub blocks: bool,
+    pub identity_insert: bool,
+    /// Production connections: "I have checked the file and the mapping".
+    pub checked: bool,
+    pub preview: Option<ImportPreview>,
+    /// The user changed the mapping: send it as `columns`.
+    pub mapped: bool,
+    pub error: Option<String>,
+}
+
+impl ImportForm {
+    pub fn new(table: ObjRef) -> Self {
+        let mut dir = dbcraft_engine::export::default_dir().display().to_string();
+        dir.push(std::path::MAIN_SEPARATOR);
+        Self {
+            table,
+            path: dir,
+            delimiter: None,
+            header: true,
+            empty_is_null: true,
+            blocks: false,
+            identity_insert: false,
+            checked: false,
+            preview: None,
+            mapped: false,
+            error: None,
+        }
+    }
+
+    /// Engine parameters for `import.preview` and `import.run`.
+    pub fn params(&self) -> Json {
+        let mut p = self.table.params();
+        p["path"] = json!(self.path.trim());
+        p["delimiter"] = json!(self.delimiter.map_or("auto".to_string(), |c| c.to_string()));
+        p["header"] = json!(self.header);
+        p["emptyIsNull"] = json!(self.empty_is_null);
+        p["blocks"] = json!(self.blocks);
+        p["identityInsert"] = json!(self.identity_insert);
+        p["confirmed"] = json!(self.checked);
+        if self.mapped
+            && let Some(pv) = &self.preview
+        {
+            p["columns"] = json!(pv.columns);
+        }
+        p
+    }
+}
+
 /// What to do after an open transaction was committed or rolled back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AfterTx {
@@ -688,6 +785,7 @@ pub enum Dialog {
     },
     Export(Box<ExportForm>),
     RunFile(Box<RunFileForm>),
+    Import(Box<ImportForm>),
     About,
     /// The engine needs a password for this connection (`ssh`: for its SSH tunnel).
     Password {
@@ -1437,7 +1535,16 @@ impl App {
                     self.dialog = Some(Dialog::RunFile(Box::new(RunFileForm::new(conn, &db))));
                 }
             }
-            "table.import" | "table.dump" => self.notify(tr("Not built in yet (planned for M7)")),
+            "table.import" => {
+                if let Some(obj) = self.current_table() {
+                    // The preview needs the table's columns.
+                    if self.s.table(obj.conn, &obj.path()).is_none() {
+                        self.exec("table.describe", obj.params());
+                    }
+                    self.dialog = Some(Dialog::Import(Box::new(ImportForm::new(obj))));
+                }
+            }
+            "table.dump" => self.notify(tr("Not built in yet (planned for M7)")),
             "table.drop" | "table.truncate" | "table.rename" => {
                 if let Some(obj) = self.current_table() {
                     let op = match id {

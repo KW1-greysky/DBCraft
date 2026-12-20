@@ -1045,6 +1045,49 @@ impl App {
                 f.path = "~/Downloads/migration-2026-12.sql".into();
                 self.dialog = Some(Dialog::RunFile(Box::new(f)));
             }
+            // Connection 3 is production SQL Server: identity question and the check.
+            "import" => {
+                let mut f = crate::app::ImportForm::new(crate::app::ObjRef::new(3, "ErpShop", "dbo", "orders"));
+                f.path = "~/Downloads/bestellungen.csv".into();
+                let rows: Vec<Vec<String>> = (0..12)
+                    .map(|i| {
+                        vec![
+                            (1001 + i).to_string(),
+                            (40 + i * 7).to_string(),
+                            ["paid", "new", "shipped"][i % 3].to_string(),
+                            format!("{}.{:02}", 19 + i * 13, (i * 37) % 100),
+                            if i % 4 == 0 {
+                                String::new()
+                            } else {
+                                format!("Lieferung {}", i + 1)
+                            },
+                            format!("2026-12-{:02}", 1 + i),
+                        ]
+                    })
+                    .collect();
+                f.preview = Some(crate::app::ImportPreview {
+                    delimiter: ";".into(),
+                    source: ["id", "customer_id", "status", "total", "note", "Bestelldatum"]
+                        .map(String::from)
+                        .to_vec(),
+                    columns: vec![
+                        Some("id".into()),
+                        Some("customer_id".into()),
+                        Some("status".into()),
+                        Some("total".into()),
+                        Some("note".into()),
+                        None,
+                    ],
+                    table_columns: ["id", "customer_id", "status", "total", "note", "created_at"]
+                        .map(String::from)
+                        .to_vec(),
+                    rows,
+                    more: true,
+                    identity: Some("id".into()),
+                    error: None,
+                });
+                self.dialog = Some(Dialog::Import(Box::new(f)));
+            }
             "jobs" => {
                 self.seed_jobs();
                 self.show_bottom(BottomTab::Jobs);
@@ -1176,12 +1219,13 @@ impl App {
         let failed = job(
             902,
             "import",
-            trf(
-                "Import {file} into {table}",
-                &[("file", "kunden.csv"), ("table", "customers")],
-            ),
+            trf("Import into {table}", &[("table", "shop.customers")]),
             "~/Downloads/kunden.csv",
-            JobState::Failed(tr("Row 214: duplicate entry for uq_customers_email. Rolled back.").into()),
+            JobState::Failed(format!(
+                "{}: Duplicate entry 'a@example.com' for key 'uq_customers_email'. {}",
+                trf("Lines {from}-{to}", &[("from", "2"), ("to", "1841")]),
+                tr("Nothing was imported (rolled back).")
+            )),
         );
         let mut running = job(
             903,

@@ -487,7 +487,9 @@ fn run(s: &mut Session, mut args: Vec<String>) -> Result<(), Fail> {
             let r = exec(s, "import.run", &p)?;
             if let Some(c) = r.get("identity").and_then(Json::as_str) {
                 return Err(Fail(
-                    format!("{c} is an identity column: add --identity-insert to write its values, or leave it out with --columns"),
+                    format!(
+                        "{c} is an identity column: add --identity-insert to write its values, or leave it out with --columns"
+                    ),
                     1,
                 ));
             }

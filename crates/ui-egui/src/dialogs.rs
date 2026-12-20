@@ -9,7 +9,8 @@ use dbcraft_sql::Dialect;
 use serde_json::{Value as Json, json};
 
 use crate::app::{
-    AfterTx, App, ConnForm, ConnSection, Dialog, ExportForm, ExportFormat, Follow, RunFileForm, StructOp, Tab,
+    AfterTx, App, ConnForm, ConnSection, Dialog, ExportForm, ExportFormat, Follow, ImportForm, ImportPreview,
+    RunFileForm, StructOp, Tab,
 };
 use crate::editor::sql_view;
 use crate::icons::{self, Icon};
@@ -88,6 +89,8 @@ impl App {
                 self.export_dialog(ui, t, f)
             } else if let Dialog::RunFile(f) = &mut d {
                 self.run_file_dialog(ui, t, f)
+            } else if let Dialog::Import(f) = &mut d {
+                self.import_dialog(ui, t, f)
             } else if matches!(d, Dialog::About) {
                 about(ui, t)
             } else if matches!(d, Dialog::Password { .. }) {
@@ -1772,6 +1775,318 @@ impl App {
         });
         if start {
             match self.s.execute("sqlfile.run", &f.params()) {
+                Ok(_) => {
+                    self.show_bottom(crate::app::BottomTab::Jobs);
+                    out = Outcome::Close;
+                }
+                Err(e) => f.error = Some(e.0),
+            }
+        }
+        out
+    }
+}
+
+impl App {
+    /// Read the file's start again (`import.preview`). A mapping the user chose stays, also
+    /// when the engine refuses it (the error says why).
+    fn import_refresh(&mut self, f: &mut ImportForm) {
+        match self.s.execute("import.preview", &f.params()) {
+            Ok(r) => {
+                let mut pv = ImportPreview::from_json(&r);
+                if f.mapped
+                    && pv.error.is_some()
+                    && let Some(old) = &f.preview
+                {
+                    pv.columns = old.columns.clone();
+                }
+                f.preview = Some(pv);
+                f.error = None;
+            }
+            Err(e) => {
+                f.preview = None;
+                f.error = Some(e.0);
+            }
+        }
+    }
+
+    /// Import a CSV file into an existing table: file and format, then a preview of the
+    /// mapping and the first rows, then the job. Production: one confirmation, red button.
+    fn import_dialog(&mut self, ui: &mut Ui, t: &Tokens, f: &mut ImportForm) -> Outcome {
+        let Some(c) = self.conn(f.table.conn).cloned() else {
+            return Outcome::Close;
+        };
+        ui.set_width(W_WIDE);
+        let name = if f.table.schema.is_empty() {
+            f.table.table.clone()
+        } else {
+            format!("{}.{}", f.table.schema, f.table.table)
+        };
+        header(
+            ui,
+            t,
+            Icon::Upload,
+            t.accent,
+            &trf("Import CSV into {table}", &[("table", &name)]),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if c.production {
+                widgets::badge(ui, t, tr("PRODUCTION"), t.danger);
+            }
+            ui.label(RichText::new(format!("{} · {}", c.name, f.table.db)).strong());
+        });
+        ui.add_space(8.0);
+        let mut reload = false;
+        egui::Grid::new("import")
+            .num_columns(2)
+            .spacing(vec2(14.0, 10.0))
+            .show(ui, |ui| {
+                form_row(ui, tr("File"), |ui, l| {
+                    let r = ui
+                        .add(
+                            TextEdit::singleline(&mut f.path)
+                                .hint_text("~/Downloads/data.csv")
+                                .desired_width(400.0),
+                        )
+                        .labelled_by(l);
+                    if r.changed() {
+                        f.preview = None;
+                        f.mapped = false;
+                        f.error = None;
+                    }
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        reload = true;
+                    }
+                    if widgets::secondary(ui, t, tr("Preview")).clicked() {
+                        reload = true;
+                    }
+                });
+                form_row(ui, tr("Separator"), |ui, _| {
+                    if widgets::segmented(
+                        ui,
+                        t,
+                        &mut f.delimiter,
+                        &[
+                            (None, tr("Auto")),
+                            (Some(','), ","),
+                            (Some(';'), ";"),
+                            (Some('\t'), tr("Tab")),
+                            (Some('|'), "|"),
+                        ],
+                    ) {
+                        f.mapped = false;
+                        reload |= f.preview.is_some();
+                    }
+                });
+                form_row(ui, "", |ui, _| {
+                    ui.vertical(|ui| {
+                        if ui
+                            .checkbox(&mut f.header, tr("Column names in the first row"))
+                            .changed()
+                        {
+                            f.mapped = false;
+                            reload |= f.preview.is_some();
+                        }
+                        ui.checkbox(
+                            &mut f.empty_is_null,
+                            tr("Empty fields are NULL (\"\" stays empty text)"),
+                        );
+                    });
+                });
+                form_row(ui, tr("Transaction"), |ui, _| {
+                    widgets::segmented(
+                        ui,
+                        t,
+                        &mut f.blocks,
+                        &[(false, tr("One for the whole file")), (true, tr("Blocks of 1000 rows"))],
+                    );
+                });
+            });
+        ui.add_space(6.0);
+        let note = if f.blocks {
+            tr(
+                "Every 1000 rows are committed. A block with an error is rolled back and its lines are written to <file>.errors.log; the import goes on.",
+            )
+        } else {
+            tr("Any error rolls back the whole import: either all rows arrive or none.")
+        };
+        ui.add(egui::Label::new(widgets::muted(t, note).size(12.0)).wrap());
+        ui.add(
+            egui::Label::new(
+                widgets::muted(
+                    t,
+                    tr("UTF-8, or UTF-16 with byte order mark. Values are sent as parameters. The import runs as a job."),
+                )
+                .size(12.0),
+            )
+            .wrap(),
+        );
+        if reload {
+            self.import_refresh(f);
+        }
+        let mut remap = false;
+        if let Some(pv) = &mut f.preview {
+            ui.add_space(10.0);
+            ui.label(RichText::new(tr("Columns")).strong());
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt("import-map")
+                .max_height(110.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("import-map-grid")
+                        .num_columns(3)
+                        .spacing(vec2(12.0, 6.0))
+                        .show(ui, |ui| {
+                            for (i, src) in pv.source.iter().enumerate() {
+                                let l = ui.label(RichText::new(src).monospace()).id;
+                                icons::show(ui, Icon::ChevronRight, 14.0, t.text_muted);
+                                let Some(cur) = pv.columns.get_mut(i) else {
+                                    ui.end_row();
+                                    continue;
+                                };
+                                let shown = cur.clone().unwrap_or_else(|| tr("not imported").to_string());
+                                let mut pick = cur.clone();
+                                egui::ComboBox::from_id_salt(("import-col", i))
+                                    .selected_text(RichText::new(shown).monospace())
+                                    .width(200.0)
+                                    .height(300.0)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut pick, None, tr("not imported"));
+                                        for col in &pv.table_columns {
+                                            ui.selectable_value(&mut pick, Some(col.clone()), col);
+                                        }
+                                    })
+                                    .response
+                                    .labelled_by(l);
+                                if pick != *cur {
+                                    *cur = pick;
+                                    remap = true;
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+            if let Some(e) = &pv.error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(e).color(t.danger));
+            }
+            if let Some(col) = &pv.identity {
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut f.identity_insert,
+                    trf(
+                        "Write the file's values into the identity column {name} (IDENTITY_INSERT)",
+                        &[("name", col)],
+                    ),
+                );
+                if !f.identity_insert {
+                    ui.label(
+                        widgets::muted(
+                            t,
+                            tr("Or set this column to \"not imported\": the server numbers the rows."),
+                        )
+                        .size(12.0),
+                    );
+                }
+            }
+            ui.add_space(10.0);
+            let n = pv.rows.len().to_string();
+            let what = if pv.more {
+                trf("First {n} rows", &[("n", &n)])
+            } else {
+                trf("All {n} rows", &[("n", &n)])
+            };
+            ui.label(RichText::new(what).strong());
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(t.surface_alt)
+                .corner_radius(t.r_small())
+                .inner_margin(6.0)
+                .show(ui, |ui| {
+                    egui::ScrollArea::both()
+                        .id_salt("import-rows")
+                        .max_height(120.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            egui::Grid::new("import-rows-grid")
+                                .num_columns(pv.source.len())
+                                .spacing(vec2(14.0, 3.0))
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    for (i, src) in pv.source.iter().enumerate() {
+                                        let used = pv.columns.get(i).is_some_and(Option::is_some);
+                                        let text = RichText::new(src).monospace().strong().size(12.0);
+                                        ui.label(if used { text } else { text.color(t.text_muted) });
+                                    }
+                                    ui.end_row();
+                                    for row in &pv.rows {
+                                        for (i, cell) in row.iter().enumerate() {
+                                            let mut s: String = cell
+                                                .chars()
+                                                .take(40)
+                                                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                                                .collect();
+                                            if cell.chars().count() > 40 {
+                                                s.push('…');
+                                            }
+                                            let used = pv.columns.get(i).is_some_and(Option::is_some);
+                                            let text = RichText::new(s).monospace().size(12.0);
+                                            ui.label(if used { text } else { text.color(t.text_muted) });
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                });
+        }
+        if remap {
+            f.mapped = true;
+            self.import_refresh(f);
+        }
+        if c.production {
+            ui.add_space(8.0);
+            ui.checkbox(
+                &mut f.checked,
+                tr("I have checked file and columns: the rows go into a production database"),
+            );
+        }
+        if let Some(e) = &f.error {
+            ui.add_space(6.0);
+            ui.label(RichText::new(e).color(t.danger));
+        }
+        let ready = f
+            .preview
+            .as_ref()
+            .is_some_and(|pv| pv.error.is_none() && (pv.identity.is_none() || f.identity_insert))
+            && (!c.production || f.checked);
+        ui.add_space(14.0);
+        let mut out = Outcome::Keep;
+        let mut start = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let clicked = if c.production {
+                    ui.add_enabled_ui(ready, |ui| widgets::danger(ui, t, tr("Import into production")))
+                        .inner
+                        .clicked()
+                } else {
+                    ui.add_enabled_ui(ready, |ui| widgets::primary(ui, t, tr("Import")))
+                        .inner
+                        .clicked()
+                };
+                start |= clicked;
+                if widgets::secondary(ui, t, tr("Cancel")).clicked() {
+                    out = Outcome::Close;
+                }
+                if f.preview.is_none() {
+                    ui.label(widgets::muted(t, tr("Preview the file first")).size(12.0));
+                }
+            });
+        });
+        if start {
+            match self.s.execute("import.run", &f.params()) {
+                Ok(r) if r.get("identity").is_some_and(|v| !v.is_null()) => {
+                    // The mapping changed since the preview; show the question.
+                    self.import_refresh(f);
+                }
                 Ok(_) => {
                     self.show_bottom(crate::app::BottomTab::Jobs);
                     out = Outcome::Close;

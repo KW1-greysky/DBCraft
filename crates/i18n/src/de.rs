@@ -1217,4 +1217,118 @@ pub const TABLE: &[(&str, &str)] = &[
         "{n} Anweisungen, {size} von {total}",
     ),
     ("{path} is not a file", "{path} ist keine Datei"),
+    // M7 stage 4: CSV import
+    ("All {n} rows", "Alle {n} Zeilen"),
+    (
+        "Any error rolls back the whole import: either all rows arrive or none.",
+        "Jeder Fehler macht den ganzen Import rückgängig: Entweder kommen alle Zeilen an oder keine.",
+    ),
+    ("Blocks of 1000 rows", "Blöcke zu 1000 Zeilen"),
+    (
+        "Column {name} is an identity column: allow IDENTITY_INSERT or leave the column out",
+        "Spalte {name} ist eine Identity-Spalte: IDENTITY_INSERT erlauben oder die Spalte weglassen",
+    ),
+    ("Column {name} is chosen twice", "Spalte {name} ist zweimal gewählt"),
+    (
+        "Column {name} is computed by the server and cannot be imported",
+        "Spalte {name} wird vom Server berechnet und kann nicht importiert werden",
+    ),
+    ("Column {n}", "Spalte {n}"),
+    (
+        "Connection lost near line {line}: {error}",
+        "Verbindung bei Zeile {line} verloren: {error}",
+    ),
+    (
+        "Empty fields are NULL (\"\" stays empty text)",
+        "Leere Felder sind NULL (\"\" bleibt leerer Text)",
+    ),
+    (
+        "Every 1000 rows are committed. A block with an error is rolled back and its lines are written to <file>.errors.log; the import goes on.",
+        "Je 1000 Zeilen werden festgeschrieben. Ein Block mit Fehler wird zurückgerollt, seine Zeilennummern stehen in <Datei>.errors.log; der Import läuft weiter.",
+    ),
+    ("First {n} rows", "Erste {n} Zeilen"),
+    (
+        "I have checked file and columns: the rows go into a production database",
+        "Datei und Spalten geprüft: Die Zeilen gehen in eine Produktionsdatenbank",
+    ),
+    ("Import CSV into {table}", "CSV in {table} importieren"),
+    (
+        "Import a CSV file into an existing table (job)",
+        "CSV-Datei in eine bestehende Tabelle importieren (Job)",
+    ),
+    ("Import into production", "In Produktion importieren"),
+    ("Import into {table}", "Import in {table}"),
+    ("Line {line}", "Zeile {line}"),
+    (
+        "Line {line}: a quoted field is never closed (the file ends inside it).",
+        "Zeile {line}: Ein Feld in Anführungszeichen wird nie geschlossen (die Datei endet darin).",
+    ),
+    (
+        "Line {line}: a row larger than {mb} MB (or a quote that is never closed)",
+        "Zeile {line}: eine Zeile größer als {mb} MB (oder ein Anführungszeichen, das nie geschlossen wird)",
+    ),
+    (
+        "Line {line}: text after a closing quote. Quotes inside a quoted field are written twice (\"\").",
+        "Zeile {line}: Text nach einem schließenden Anführungszeichen. Anführungszeichen in einem Feld werden verdoppelt (\"\").",
+    ),
+    ("Lines {from}-{to}", "Zeilen {from}-{to}"),
+    (
+        "No file column matches a column of the table",
+        "Keine Spalte der Datei passt zu einer Spalte der Tabelle",
+    ),
+    (
+        "Nothing was imported (rolled back).",
+        "Nichts wurde importiert (zurückgerollt).",
+    ),
+    ("Nothing was imported.", "Nichts wurde importiert."),
+    ("One for the whole file", "Eine für die ganze Datei"),
+    (
+        "Or set this column to \"not imported\": the server numbers the rows.",
+        "Oder die Spalte auf \"nicht importiert\" stellen: Der Server nummeriert die Zeilen.",
+    ),
+    ("Preview", "Vorschau"),
+    (
+        "Preview a CSV import: columns, mapping, first rows (describe the table first)",
+        "Vorschau eines CSV-Imports: Spalten, Zuordnung, erste Zeilen (Tabelle zuerst beschreiben)",
+    ),
+    ("Preview the file first", "Zuerst die Vorschau der Datei laden"),
+    (
+        "Production connection: the import writes rows; confirm it first (confirmed: true)",
+        "Produktionsverbindung: Der Import schreibt Zeilen; zuerst bestätigen (confirmed: true)",
+    ),
+    (
+        "The column list names {n} columns, the file has {m}",
+        "Die Spaltenliste nennt {n} Spalten, die Datei hat {m}",
+    ),
+    (
+        "The file has the column {name} twice",
+        "Die Datei hat die Spalte {name} zweimal",
+    ),
+    ("The file is empty", "Die Datei ist leer"),
+    (
+        "The first row is larger than {mb} MB",
+        "Die erste Zeile ist größer als {mb} MB",
+    ),
+    ("Transaction", "Transaktion"),
+    (
+        "UTF-8, or UTF-16 with byte order mark. Values are sent as parameters. The import runs as a job.",
+        "UTF-8 oder UTF-16 mit Byte-Order-Mark. Werte werden als Parameter gesendet. Der Import läuft als Job.",
+    ),
+    (
+        "Write the file's values into the identity column {name} (IDENTITY_INSERT)",
+        "Werte der Datei in die Identity-Spalte {name} schreiben (IDENTITY_INSERT)",
+    ),
+    (
+        "columns must be a list of column names (null = skip)",
+        "columns muss eine Liste von Spaltennamen sein (null = überspringen)",
+    ),
+    ("not imported", "nicht importiert"),
+    ("{n} fields, expected {m}", "{n} Felder, erwartet {m}"),
+    ("{n} rows failed", "{n} Zeilen fehlgeschlagen"),
+    ("{n} rows imported", "{n} Zeilen importiert"),
+    (
+        "{n} rows were imported before (committed blocks stay).",
+        "{n} Zeilen wurden vorher importiert (festgeschriebene Blöcke bleiben).",
+    ),
+    ("{n} rows, {size} of {total}", "{n} Zeilen, {size} von {total}"),
 ];

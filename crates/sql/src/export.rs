@@ -1,6 +1,6 @@
 //! Text formats for results: CSV, JSON and SQL INSERT. The same rules serve the clipboard and
 //! export files (KONZEPT 9.12): exact numbers (DECIMAL, BIGINT UNSIGNED) are never written
-//! through f64, NULL is empty in CSV and `null` in JSON, binary values are hex (`0x…`). No IO:
+//! through f64, NULL is empty in CSV (empty text in export files `""`) and `null` in JSON, binary values are hex (`0x…`). No IO:
 //! [`Encoder`] turns rows into text pieces that the caller writes.
 
 use dbcraft_core::{ObjectPath, Value};
@@ -210,8 +210,15 @@ impl Encoder {
         self.rows += 1;
         match &self.format {
             Format::Csv { delimiter, .. } => {
-                let cells: Vec<String> = row.iter().map(plain).collect();
-                let mut s = csv_line(cells.iter().map(String::as_str), *delimiter);
+                // NULL is an empty field, empty text `""`: the import tells them apart.
+                let cells: Vec<String> = row
+                    .iter()
+                    .map(|v| match v {
+                        Value::Text(t) if t.is_empty() => "\"\"".to_string(),
+                        v => csv_field(&plain(v), *delimiter),
+                    })
+                    .collect();
+                let mut s = cells.join(&delimiter.to_string());
                 s.push_str("\r\n");
                 s
             }
@@ -304,11 +311,12 @@ mod tests {
                         head: vec![0xAB, 0x01],
                     },
                 ],
+                vec![Value::Text(String::new()), Value::Null],
             ],
         );
         assert_eq!(
             out,
-            "id;\"note;x\"\r\n12345678901234567890.12;\"a;b \"\"c\"\"\"\r\n;0xAB01\r\n"
+            "id;\"note;x\"\r\n12345678901234567890.12;\"a;b \"\"c\"\"\"\r\n;0xAB01\r\n\"\";\r\n"
         );
     }
 

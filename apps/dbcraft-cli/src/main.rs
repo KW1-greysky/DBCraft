@@ -9,6 +9,7 @@
 //!   query CONN SQL [--db DB] [--format table|csv|json] [--max-rows N]
 //!   export CONN (TABLE | --sql SQL) --out FILE [--format csv|json|sql] …
 //!   run-file CONN FILE [--db DB] [--continue] [--confirmed]
+//!   import CONN TABLE FILE [--db DB] [--schema S] [--columns a,-,b] [--blocks] …
 //! ```
 //! CONN is a connection id or name. Exit codes: 0 ok, 1 error, 2 wrong usage.
 
@@ -32,6 +33,14 @@ const USAGE: &str = "dbcraft-cli [--demo] <command>
                                     first error unless --continue (errors then go to
                                     FILE.errors.log, exit code 1); production connections
                                     need --confirmed
+  import CONN TABLE FILE [--db DB] [--schema S] [--delimiter , ; tab |] [--no-header]
+         [--columns a,-,b] [--keep-empty] [--blocks] [--identity-insert] [--confirmed] [--preview]
+                                    import a CSV file into an existing table; columns by header
+                                    name (or position with --no-header, or --columns, - = skip);
+                                    empty fields are NULL unless --keep-empty (\"\" stays empty
+                                    text); one transaction unless --blocks (commit every 1000
+                                    rows, failed blocks to FILE.errors.log); --preview prints
+                                    the mapping and the first rows
 CONN is a connection id or name. Without --demo the saved connections are used;
 --demo uses the built-in demo connections.
 Passwords come from the keychain or vault. For scripts: DBCRAFT_PASSWORD (connection
@@ -422,6 +431,75 @@ fn run(s: &mut Session, mut args: Vec<String>) -> Result<(), Fail> {
             demo_note(s, conn);
             Ok(())
         }
+        "import" => {
+            let db = take_opt(&mut args, "--db")?;
+            let schema = take_opt(&mut args, "--schema")?;
+            let delimiter = take_opt(&mut args, "--delimiter")?;
+            let columns = take_opt(&mut args, "--columns")?;
+            let no_header = take_flag(&mut args, "--no-header");
+            let keep_empty = take_flag(&mut args, "--keep-empty");
+            let blocks = take_flag(&mut args, "--blocks");
+            let identity = take_flag(&mut args, "--identity-insert");
+            let confirmed = take_flag(&mut args, "--confirmed");
+            let preview = take_flag(&mut args, "--preview");
+            if args.len() != 3 {
+                return Err(usage("import needs a connection, a table and a file"));
+            }
+            let conn = find_conn(s, &args[0])?;
+            let default_schema = if s.conn(conn).is_some_and(|c| c.kind.has_schemas()) {
+                "dbo"
+            } else {
+                ""
+            };
+            let mut p = json!({
+                "conn": conn,
+                "db": db.or_else(|| s.conn(conn).map(|c| c.database.clone())).unwrap_or_default(),
+                "schema": schema.unwrap_or_else(|| default_schema.into()),
+                "table": args[1],
+                "path": args[2],
+                "header": !no_header,
+                "emptyIsNull": !keep_empty,
+                "blocks": blocks,
+                "identityInsert": identity,
+                "confirmed": confirmed,
+            });
+            if let Some(d) = delimiter {
+                p["delimiter"] = json!(d);
+            }
+            if let Some(c) = columns {
+                // a,b,-,c: "-" skips a file column.
+                let list: Vec<Json> = c
+                    .split(',')
+                    .map(|n| match n.trim() {
+                        "-" | "" => Json::Null,
+                        n => json!(n),
+                    })
+                    .collect();
+                p["columns"] = json!(list);
+            }
+            connect(s, conn)?;
+            // Known table: the engine checks the mapping before the job starts.
+            exec_wait(s, "table.describe", &p)?;
+            if preview {
+                let r = exec(s, "import.preview", &p)?;
+                return print_json(&r);
+            }
+            let r = exec(s, "import.run", &p)?;
+            if let Some(c) = r.get("identity").and_then(Json::as_str) {
+                return Err(Fail(
+                    format!("{c} is an identity column: add --identity-insert to write its values, or leave it out with --columns"),
+                    1,
+                ));
+            }
+            let job = r
+                .get("job")
+                .and_then(Json::as_u64)
+                .ok_or_else(|| Fail("no job started".into(), 1))?;
+            let summary = wait_job(s, job)?;
+            eprintln!("{summary}");
+            demo_note(s, conn);
+            Ok(())
+        }
         other => Err(usage(&format!("unknown command: {other}"))),
     }
 }
@@ -461,9 +539,10 @@ fn wait_job(s: &mut Session, id: u64) -> Result<String, Fail> {
             last = std::time::Instant::now();
             let p = &j.progress;
             let size = dbcraft_engine::export::human_bytes(p.bytes);
-            if j.kind == "sqlfile" {
+            if j.kind == "sqlfile" || j.kind == "import" {
+                let what = if j.kind == "import" { "rows" } else { "statements" };
                 let total = dbcraft_engine::export::human_bytes(p.total_bytes.unwrap_or(0));
-                eprint!("\r\x1b[K{} statements, {size} of {total}", p.rows);
+                eprint!("\r\x1b[K{} {what}, {size} of {total}", p.rows);
             } else {
                 eprint!("\r\x1b[K{} rows, {size}", p.rows);
             }

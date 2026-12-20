@@ -6,6 +6,22 @@ mod generators {
     use crate::generate::*;
 
     #[test]
+    fn multi_row_insert_numbers_placeholders_and_inlines_tsql_null() {
+        let p = ObjectPath::new("db", "dbo", "t");
+        let cols = vec!["a".to_string(), "b c".to_string()];
+        let rows = vec![
+            vec![Value::Int(1), Value::Null],
+            vec![Value::Text("x".into()), Value::Int(2)],
+        ];
+        let (sql, params) = insert_rows(&p, Dialect::MsSql, &cols, rows.clone());
+        assert_eq!(sql, "INSERT INTO [dbo].[t] ([a], [b c]) VALUES (@P1, NULL), (@P2, @P3)");
+        assert_eq!(params.len(), 3);
+        let (sql, params) = insert_rows(&ObjectPath::new("db", "", "t"), Dialect::MySql, &cols, rows);
+        assert_eq!(sql, "INSERT INTO `t` (`a`, `b c`) VALUES (?, ?), (?, ?)");
+        assert_eq!(params.len(), 4);
+    }
+
+    #[test]
     fn row_changes_send_parameters_and_preview_literals() {
         let p = ObjectPath::new("shop", "", "orders");
         let v = Value::Text("it's".into());

@@ -149,6 +149,32 @@ pub fn insert(path: &ObjectPath, d: Dialect, values: &[(&str, &Value)]) -> Stmt 
     b.done()
 }
 
+/// Multi-row INSERT with placeholders (CSV import): `INSERT INTO t (a, b) VALUES (?, ?), (?, ?)`.
+/// Returns the SQL and its parameters (no preview text: batches can be large). T-SQL NULLs are
+/// the keyword, as in [`insert`]. The caller keeps within the server's limits (T-SQL: 1000 rows,
+/// 2100 parameters).
+pub fn insert_rows(path: &ObjectPath, d: Dialect, columns: &[String], rows: Vec<Vec<Value>>) -> (String, Vec<Value>) {
+    let cols: Vec<String> = columns.iter().map(|c| quote_ident(c, d)).collect();
+    let mut sql = format!("INSERT INTO {} ({}) VALUES ", table_name(path, d), cols.join(", "));
+    let mut params = Vec::new();
+    for (r, row) in rows.into_iter().enumerate() {
+        sql.push_str(if r == 0 { "(" } else { ", (" });
+        for (i, v) in row.into_iter().enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            if d == Dialect::MsSql && v.is_null() {
+                sql.push_str("NULL");
+            } else {
+                params.push(v);
+                sql.push_str(&placeholder(d, params.len()));
+            }
+        }
+        sql.push(')');
+    }
+    (sql, params)
+}
+
 pub fn delete(path: &ObjectPath, d: Dialect, keys: &[(&str, &Value)]) -> Stmt {
     let mut b = Builder::new(d);
     b.text(&format!("DELETE FROM {}", table_name(path, d)));

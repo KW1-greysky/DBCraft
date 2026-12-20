@@ -16,7 +16,7 @@ use crate::tests_jobs::{exec, job};
 
 type T = Result<(), String>;
 
-fn write(p: &Path, bytes: &[u8]) -> T {
+pub(crate) fn write(p: &Path, bytes: &[u8]) -> T {
     std::fs::write(p, bytes).map_err(|e| e.to_string())
 }
 
@@ -92,7 +92,7 @@ fn sql_file_stops_or_goes_on_and_asks_on_production() -> T {
 // ---- real servers ------------------------------------------------------------------------------
 
 /// `scheme://user:pass@host:port/db` from the environment.
-fn target(var: &str, kind: DbKind) -> Option<(ConnConfig, String)> {
+pub(crate) fn target(var: &str, kind: DbKind) -> Option<(ConnConfig, String)> {
     let url = std::env::var(var).ok()?;
     let (_, rest) = url.split_once("://")?;
     let (auth, hostpart) = rest.rsplit_once('@')?;
@@ -142,7 +142,7 @@ fn run_file(
     Ok(crate::sqlfile::work(spec)(conn.as_mut(), &JobCtx::new()))
 }
 
-fn scalar(cfg: &ConnConfig, pass: &str, db: &str, sql: &str) -> Result<String, String> {
+pub(crate) fn scalar(cfg: &ConnConfig, pass: &str, db: &str, sql: &str) -> Result<String, String> {
     let mut conn = dbcraft_driver::connect(cfg, Some(pass)).map_err(|e| e.message)?;
     match conn
         .execute(db, sql, &[], &Limits::default(), &CancelToken::new())

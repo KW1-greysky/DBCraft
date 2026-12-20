@@ -5,6 +5,7 @@
 //! to change the state, so every client can do the same things.
 
 pub mod cmd;
+pub mod csvimport;
 pub mod demo;
 pub mod export;
 pub mod jobs;
@@ -18,6 +19,8 @@ mod worker;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_import;
 #[cfg(test)]
 mod tests_jobs;
 #[cfg(test)]

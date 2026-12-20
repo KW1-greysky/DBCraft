@@ -1431,6 +1431,172 @@ fn sqlfile_run(s: &mut Session, p: &Json) -> Result<Json> {
     Ok(json!({ "job": id }))
 }
 
+/// CSV import delimiter: `auto` (default) guesses from the first line.
+fn import_delimiter(p: &Json) -> Result<Option<u8>> {
+    match p.get("delimiter").and_then(Json::as_str).unwrap_or("auto") {
+        "auto" | "" => Ok(None),
+        "," => Ok(Some(b',')),
+        ";" => Ok(Some(b';')),
+        "\t" | "tab" => Ok(Some(b'\t')),
+        "|" => Ok(Some(b'|')),
+        other => err(trf("Unknown delimiter: {value}", &[("value", other)])),
+    }
+}
+
+/// `columns`: target column per file column (`null` = skip).
+fn import_columns(p: &Json) -> Result<Option<Vec<Option<String>>>> {
+    let Some(v) = p.get("columns").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(list) = v.as_array() else {
+        return err(tr("columns must be a list of column names (null = skip)"));
+    };
+    list.iter()
+        .map(|c| match c {
+            Json::Null => Ok(None),
+            Json::String(s) => Ok(Some(s.clone())),
+            _ => err(tr("columns must be a list of column names (null = skip)")),
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
+fn import_file(p: &Json) -> Result<std::path::PathBuf> {
+    let file = std::path::PathBuf::from(req_str(p, "path")?.trim());
+    if !file.is_file() {
+        return err(trf("{path} is not a file", &[("path", &file.display().to_string())]));
+    }
+    Ok(file)
+}
+
+/// The start of a CSV file: delimiter, header names (empty strings without a header), data rows,
+/// whether more rows follow.
+struct FileStart {
+    delimiter: u8,
+    names: Vec<String>,
+    rows: Vec<Vec<String>>,
+    more: bool,
+}
+
+fn import_head(p: &Json, file: &std::path::Path, rows: usize) -> Result<FileStart> {
+    let header = opt_bool(p, "header", true);
+    let head =
+        crate::csvimport::read_head(file, import_delimiter(p)?, rows + usize::from(header)).map_err(EngineError)?;
+    let mut records = head
+        .records
+        .into_iter()
+        .map(|r| r.fields.into_iter().map(|f| f.text).collect::<Vec<_>>());
+    let Some(first) = records.next() else {
+        return err(tr("The file is empty"));
+    };
+    let (names, data) = if header {
+        (first.iter().map(|n| n.trim().to_string()).collect(), records.collect())
+    } else {
+        let mut data = vec![first];
+        data.extend(records);
+        (vec![String::new(); data.first().map_or(0, Vec::len)], data)
+    };
+    Ok(FileStart {
+        delimiter: head.delimiter,
+        names,
+        rows: data,
+        more: head.more,
+    })
+}
+
+fn import_preview(s: &mut Session, p: &Json) -> Result<Json> {
+    use crate::csvimport::{PREVIEW_ROWS, identity_column, resolve_mapping, writable};
+    let conn = req_conn(s, p)?;
+    let t = described(s, conn, &path(p)?)?;
+    let d = dialect(s, conn);
+    let file = import_file(p)?;
+    let FileStart {
+        delimiter,
+        names,
+        rows,
+        more,
+    } = import_head(p, &file, PREVIEW_ROWS)?;
+    let source: Vec<String> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            if n.is_empty() {
+                trf("Column {n}", &[("n", &(i + 1).to_string())])
+            } else {
+                n.clone()
+            }
+        })
+        .collect();
+    let explicit = import_columns(p)?;
+    let (columns, identity, error) = match resolve_mapping(&t, d, &names, explicit.as_deref()) {
+        Ok(map) => (
+            map.iter()
+                .map(|m| m.and_then(|i| t.columns.get(i)).map(|c| c.name.clone()))
+                .collect(),
+            identity_column(&t, d, &map).map(str::to_string),
+            None,
+        ),
+        Err(e) => (vec![None; names.len()], None, Some(e)),
+    };
+    Ok(json!({
+        "delimiter": (delimiter as char).to_string(),
+        "source": source,
+        "columns": columns,
+        "tableColumns": t.columns.iter().filter(|c| writable(c, d)).map(|c| c.name.clone()).collect::<Vec<_>>(),
+        "identity": identity,
+        "rows": rows,
+        "more": more,
+        "error": error,
+    }))
+}
+
+fn import_run(s: &mut Session, p: &Json) -> Result<Json> {
+    use crate::csvimport::{ImportSpec, identity_column, resolve_mapping};
+    let conn = req_conn(s, p)?;
+    if s.conn(conn).is_some_and(|c| c.production) && !opt_bool(p, "confirmed", false) {
+        return err(tr(
+            "Production connection: the import writes rows; confirm it first (confirmed: true)",
+        ));
+    }
+    let table = path(p)?;
+    let file = import_file(p)?;
+    let d = dialect(s, conn);
+    let columns = import_columns(p)?;
+    let identity_insert = opt_bool(p, "identityInsert", false);
+    // Check the mapping early when the table is known (the job checks again on its connection).
+    if let Some(t) = s.table(conn, &table).cloned() {
+        let names = import_head(p, &file, 1)?.names;
+        let map = resolve_mapping(&t, d, &names, columns.as_deref()).map_err(EngineError)?;
+        if let Some(c) = identity_column(&t, d, &map)
+            && !identity_insert
+        {
+            // The caller asks the user, then sends identityInsert: true.
+            return Ok(json!({ "identity": c }));
+        }
+    }
+    let spec = ImportSpec {
+        path: file.clone(),
+        table: table.clone(),
+        dialect: d,
+        delimiter: import_delimiter(p)?,
+        header: opt_bool(p, "header", true),
+        columns,
+        empty_is_null: opt_bool(p, "emptyIsNull", true),
+        blocks: opt_bool(p, "blocks", false),
+        identity_insert,
+    };
+    let id = s.start_job(
+        conn,
+        crate::jobs::NewJob {
+            kind: "import",
+            label: trf("Import into {table}", &[("table", &table.qualified())]),
+            path: file.display().to_string(),
+            work: crate::csvimport::work(spec),
+        },
+    )?;
+    Ok(json!({ "job": id }))
+}
+
 macro_rules! spec {
     ($id:literal, $label:literal, $params:literal, $run:path) => {
         CommandSpec {
@@ -1642,6 +1808,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Run an SQL file (job)",
         "{conn, path, db? (to start in; default: the connection's), continueOnError? (default false: stop at the first error; true: go on, errors in <file>.errors.log), confirmed? (required on production)}",
         sqlfile_run
+    ),
+    spec!(
+        "import.preview",
+        "Preview a CSV import: columns, mapping, first rows (describe the table first)",
+        "{conn, db, schema?, table, path, delimiter? (auto , ; tab |), header? (default true), columns? ([table column | null] per file column)}",
+        import_preview
+    ),
+    spec!(
+        "import.run",
+        "Import a CSV file into an existing table (job)",
+        "{conn, db, schema?, table, path, delimiter? (auto , ; tab |), header? (default true: map by name, else by position), columns? ([table column | null] per file column), emptyIsNull? (default true: unquoted empty field = NULL; non-text columns always), blocks? (default false: one transaction, any error rolls back all; true: commit every 1000 rows, failed blocks rolled back and logged in <file>.errors.log), identityInsert? (SQL Server identity column; else answers {identity: column}), confirmed? (required on production)}",
+        import_run
     ),
     spec!("job.list", "Jobs (export, import, dump, SQL file)", "{}", job_list),
     spec!("job.get", "Show a job", "{job}", job_get),

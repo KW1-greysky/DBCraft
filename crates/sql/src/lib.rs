@@ -6,6 +6,7 @@
 use std::ops::Range;
 
 mod classify;
+pub mod csv;
 pub mod ddl;
 pub mod export;
 pub mod generate;

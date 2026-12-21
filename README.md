@@ -1,0 +1,167 @@
+# DBCraft
+
+A native, open-source database client for **MySQL, MariaDB and SQL Server**, written in pure Rust, for Linux
+and Windows. It works the way you expect: connections and tables on the left, tabs on the right, F5 and
+Ctrl+Enter. It changes nothing on a server before it has shown you the SQL, and it treats production
+databases with extra care. Everything the interface can do is also a command, so scripts and AI agents
+can use it from the command line.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/main-en-dark.png">
+  <img alt="DBCraft: the connection tree on the left with tables, views and routines, a data tab with the orders table on the right" src="docs/images/main-en-light.png">
+</picture>
+
+> **Status: early development (version 0.0.1).** There are no release builds yet; build it from source
+> (see below). The features listed here are built and tested against real MariaDB and SQL Server
+> servers. MCP and the remote control port are next (see [Roadmap](#roadmap)).
+
+## Features
+
+### Connections
+- **MySQL ≥ 5.7, MariaDB ≥ 10.4, SQL Server ≥ 2017** (SQL Server login).
+- **TLS** with clear modes: verified (public CA or your own CA file), required (encrypted, marked as not
+  safe against interception), preferred, off. The status bar always shows the state as a lock icon and text.
+- **SSH tunnel** with password, key file (OpenSSH or PuTTY `.ppk`, with or without passphrase) or SSH agent.
+  Host keys are confirmed by fingerprint the first time and pinned afterwards.
+- **Passwords** go to the system keychain or to DBCraft's own vault (Argon2id, XChaCha20-Poly1305), or
+  are asked each time. They are never written in plain text and never logged.
+- **Production connections** get a red frame and the word PRODUCTION. Every statement that may write
+  asks for a confirmation first.
+- **Reconnect:** a lost connection is reported and opened again. A transaction that was open is never
+  repeated silently.
+
+### Browse and edit data
+- Tree: connections → databases → (schemas) → tables, views, procedures, functions, triggers. Loaded
+  on demand, with a filter.
+- **Data grid** with pages of 1,000 rows, sorting, filters, and NULL kept apart from empty text. Long
+  values and binary data are shown cut short, with their full size.
+- **Edits only where a row can be found again** (primary or unique key). Changes are marked by colour
+  and icon. You see the SQL first, then they run in one transaction.
+- **Value editor** for long text and JSON. Cells can be **saved to a file** or **loaded from a file**
+  (BLOBs and text, up to 64 MB).
+- Copy rows as TSV, CSV, JSON or INSERT statements.
+
+### SQL editor
+- One server connection per tab, with your choice of database. Syntax highlighting for the MySQL and
+  T-SQL dialects, plus completion for keywords, databases, tables and columns.
+- Run the statement at the cursor or a selection (Ctrl+Enter), or the whole script (Ctrl+Shift+Enter).
+  `DELIMITER` (MySQL) and `GO` (SQL Server) are understood.
+- Several results per run, messages and timing. **Stop** a running query (MySQL `KILL QUERY`, SQL Server
+  attention).
+- **Explain**, query **history** (searchable), **saved queries**, auto-commit or manual transactions with
+  a visible "transaction open" state.
+
+<img alt="SQL editor with two statements and their results in tabs below" src="docs/images/query-en-light.png">
+
+### Table designer
+- Columns, indexes, foreign keys and checks, for new and existing tables.
+- **Always an ALTER preview** before anything runs. It can be copied, and it warns where a change cannot
+  be rolled back.
+
+<img alt="Table designer: columns of the orders table with the ALTER TABLE preview below" src="docs/images/design-en-light.png">
+
+### Import, export, dump
+All of these run as **jobs** in the background, each on a connection of its own. They show progress, can
+be cancelled and do not block the rest of the app.
+- **Export** a table (with its filter and order) or a query result to **CSV, JSON or SQL INSERT**. Rows
+  are streamed, so large tables do not fill the memory. Files are written as `.part` first, so a failed
+  export leaves no half file.
+- **CSV import** into an existing table: columns are mapped by header name, with a preview of the first
+  rows. It runs in one transaction, or in blocks of 1,000 rows with an error log.
+- **SQL dump** of a database or single tables, written in Rust (no `mysqldump` needed):
+  - Structure, data, views, routines and triggers.
+  - A consistent snapshot where the server allows one.
+  - Triggers and (SQL Server) foreign keys come after the data.
+  - Anything that could not be read is named in the file, never silently left out.
+- **Run SQL files** (UTF-8 or UTF-16) with progress. Stop at the first error, or go on and log errors.
+
+<img alt="CSV import dialog with column mapping and a preview of the first rows" src="docs/images/import-en-light.png">
+
+<img alt="SQL dump dialog: whole database or one table, structure and/or data, target file" src="docs/images/dump-en-light.png">
+
+<img alt="The jobs panel with a running export, a SQL file that finished with errors, and a failed import" src="docs/images/jobs-en-light.png">
+
+### Production safety
+
+<img alt="A SQL Server production connection with a red frame: before a statement that may write, DBCraft shows it and asks for a confirmation" src="docs/images/production-en-light.png">
+
+### Interface
+- Dark, light or system theme. English and German.
+- Command palette (Ctrl+K), keyboard operation, and text contrast of at least 4.5:1. Colour is never the
+  only signal.
+- A log of every statement sent, with secrets redacted.
+
+## Keyboard
+
+| Key | Action |
+|---|---|
+| Ctrl+K | command palette |
+| Ctrl+T | new query tab |
+| Ctrl+Enter | run the statement at the cursor (or the selection) |
+| Ctrl+Shift+Enter | run all |
+| Ctrl+E | explain |
+| Ctrl+Space | complete a name |
+| Ctrl+S | apply changes (data tab) / save query (query tab) |
+| F5 | refresh |
+| Ctrl+F | filter rows |
+| Ctrl+I / Ctrl+Delete | add row / delete row |
+| Ctrl+D | design table |
+
+## Command line
+
+`dbcraft-cli` uses the same engine and the same saved connections as the app:
+
+```text
+dbcraft-cli conns                                   list connections
+dbcraft-cli tables CONN [--db DB]                   list tables
+dbcraft-cli query CONN "SELECT …" --format csv      run SQL (table, csv or json output)
+dbcraft-cli export CONN TABLE --out orders.csv      export a table or --sql result
+dbcraft-cli import CONN TABLE file.csv              import a CSV file
+dbcraft-cli dump CONN --db shop --out shop.sql      SQL dump
+dbcraft-cli run-file CONN script.sql                run an SQL file
+dbcraft-cli blob-save CONN TABLE COLUMN FILE --key id=7
+dbcraft-cli commands                                every engine command (JSON)
+dbcraft-cli exec ID '{…}'                           run any engine command
+```
+
+`--demo` uses built-in demo connections, which never reach a real server. Passwords for scripts come from
+the environment (`DBCRAFT_PASSWORD`, `DBCRAFT_SSH_PASSWORD`, `DBCRAFT_VAULT_PASSWORD`), never from
+arguments.
+
+## Build from source
+
+You need a current stable Rust toolchain (edition 2024) and a C compiler (for `aws-lc-rs`, the TLS crypto
+library).
+
+```bash
+git clone https://github.com/KW1-greysky/DBCraft.git
+cd DBCraft
+cargo build --release
+./target/release/dbcraft --demo      # try it with the demo connections
+./target/release/dbcraft             # your own connections
+```
+
+The binaries are `dbcraft` (the app) and `dbcraft-cli`. The code is checked for Windows
+(`x86_64-pc-windows-gnu`), but it has not been tried on Windows yet.
+
+## Roadmap
+
+- **Next:** MCP server for AI agents with strict limits (read-only by default, production always
+  read-only, row and size limits, redacted secret columns), and a token-protected local control port for
+  the running app.
+- **Then:** polish, accessibility, Windows tests, CI and a first release (v0.1.0) with downloads.
+- **Later:** SQLite and PostgreSQL, a native file dialog, Windows-1252 CSV files.
+
+## Design principles
+
+- **Safe by default:** TLS on, passwords in the keychain or vault, and no data change without a
+  preview. Values are always sent as parameters, never pasted into SQL text.
+- **Never crash:** server answers are treated as hostile. Rows, cell sizes and memory are limited, and
+  the code contains no `unsafe` and no panics.
+- **The GUI is just one client of the engine:** the CLI (and soon MCP) can do everything the interface
+  can.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at
+your option.

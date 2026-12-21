@@ -452,10 +452,6 @@ pub const TABLE: &[(&str, &str)] = &[
     ),
     ("Not dropped: {error}", "Nicht gelöscht: {error}"),
     (
-        "Not built in yet (planned for M7)",
-        "Noch nicht eingebaut (geplant für M7)",
-    ),
-    (
         "Closed a tab with unsaved changes (asking first comes in M4)",
         "Reiter mit ungespeicherten Änderungen geschlossen (Nachfragen kommt in M4)",
     ),
@@ -718,7 +714,6 @@ pub const TABLE: &[(&str, &str)] = &[
         "Comes with the table designer (M4)",
         "Kommt mit dem Tabellen-Designer (M4)",
     ),
-    ("Comes with import and export (M7)", "Kommt mit Import und Export (M7)"),
     // M4: designer, structure changes from the tree
     (
         "(demo database: nothing was changed)",
@@ -944,10 +939,6 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Copy all as INSERT", "Alles als INSERT kopieren"),
     ("Copy row as INSERT", "Zeile als INSERT kopieren"),
     ("Format JSON", "JSON formatieren"),
-    (
-        "Loading and saving binary content as files comes with import and export (M7).",
-        "Binärinhalte als Datei laden und speichern kommt mit Import und Export (M7).",
-    ),
     ("Loading the full value …", "Der vollständige Wert wird geladen …"),
     ("Not valid JSON: {error}", "Kein gültiges JSON: {error}"),
     ("Only the beginning is shown.", "Gezeigt wird nur der Anfang."),
@@ -1066,4 +1057,388 @@ pub const TABLE: &[(&str, &str)] = &[
         "{name}: the connection was lost; the open transaction was rolled back by the server. Connected again; session settings (SET, temporary tables, variables) start fresh.",
         "{name}: Die Verbindung war abgerissen; die offene Transaktion hat der Server zurückgerollt. Wieder verbunden; Sitzungseinstellungen (SET, temporäre Tabellen, Variablen) beginnen neu.",
     ),
+    ("Byte order mark (for Excel)", "Byte-Order-Mark (für Excel)"),
+    ("Cancel a job", "Job abbrechen"),
+    (
+        "Cannot write {path}: {error}",
+        "{path} kann nicht geschrieben werden: {error}",
+    ),
+    ("Could not connect: {error}", "Verbindung fehlgeschlagen: {error}"),
+    (
+        "Export a table or query result to a file (job)",
+        "Tabelle oder Abfrageergebnis in eine Datei exportieren (Job)",
+    ),
+    ("Export query result", "Abfrageergebnis exportieren"),
+    ("Export result…", "Ergebnis exportieren …"),
+    (
+        "Jobs (export, import, dump, SQL file)",
+        "Jobs (Export, Import, Dump, SQL-Datei)",
+    ),
+    ("No file given", "Keine Datei angegeben"),
+    ("No statement at the cursor", "Keine Anweisung an der Cursorposition"),
+    (
+        "Only read-only queries (SELECT, SHOW …) can be exported; run changes in the editor",
+        "Exportiert werden nur lesende Abfragen (SELECT, SHOW …); Änderungen im Editor ausführen",
+    ),
+    ("Only rows where {filter}", "Nur Zeilen mit {filter}"),
+    (
+        "Remove a finished job from the list",
+        "Beendeten Job aus der Liste entfernen",
+    ),
+    (
+        "Remove finished jobs from the list",
+        "Beendete Jobs aus der Liste entfernen",
+    ),
+    ("Replace", "Ersetzen"),
+    ("Separator", "Trennzeichen"),
+    ("Show a job", "Job anzeigen"),
+    ("Tab", "Tab"),
+    ("The file is closed", "Die Datei ist geschlossen"),
+    ("The folder {path} does not exist", "Der Ordner {path} existiert nicht"),
+    (
+        "The statement returned no result to export",
+        "Die Anweisung hat kein Ergebnis zum Exportieren geliefert",
+    ),
+    (
+        "The statement runs again on a connection of its own and all rows are written. The export runs as a job.",
+        "Die Anweisung läuft erneut auf einer eigenen Verbindung, alle Zeilen werden geschrieben. Der Export läuft als Job.",
+    ),
+    (
+        "The table has no columns that can be exported",
+        "Die Tabelle hat keine exportierbaren Spalten",
+    ),
+    ("Unknown delimiter: {value}", "Unbekanntes Trennzeichen: {value}"),
+    ("Unknown format: {value}", "Unbekanntes Format: {value}"),
+    ("Unknown job", "Unbekannter Job"),
+    ("cancelled", "abgebrochen"),
+    ("errors: {path}", "Fehler: {path}"),
+    ("waiting", "wartet"),
+    ("{job}: cancelled", "{job}: abgebrochen"),
+    ("{path} exists already", "{path} existiert bereits"),
+    (
+        "{path} exists already and will be replaced.",
+        "{path} existiert bereits und wird ersetzt.",
+    ),
+    ("{path} is a folder", "{path} ist ein Ordner"),
+    ("{rows} rows, {size}", "{rows} Zeilen, {size}"),
+    (
+        "Cannot read {path}: {error}",
+        "{path} kann nicht gelesen werden: {error}",
+    ),
+    (
+        "Cannot use database {db}: {error}",
+        "Datenbank {db} nicht nutzbar: {error}",
+    ),
+    (
+        "Connection lost at statement {n} (line {line}): {error}",
+        "Verbindung verloren bei Anweisung {n} (Zeile {line}): {error}",
+    ),
+    (
+        "GO {n} after a batch larger than {mb} MB: it cannot be repeated. Split the file.",
+        "GO {n} nach einem Batch über {mb} MB: er kann nicht wiederholt werden. Bitte die Datei aufteilen.",
+    ),
+    ("Go on and log", "Weiter und protokollieren"),
+    ("Stop the job", "Job anhalten"),
+    (
+        "I have checked the file: it runs on a production connection",
+        "Ich habe die Datei geprüft: sie läuft auf einer Produktivverbindung",
+    ),
+    (
+        "Line {line}: a statement larger than {mb} MB (T-SQL: a batch without GO). Split the file.",
+        "Zeile {line}: eine Anweisung über {mb} MB (T-SQL: ein Batch ohne GO). Bitte die Datei aufteilen.",
+    ),
+    ("On error", "Bei Fehler"),
+    (
+        "Production connection: the file may change data or structure; confirm it first (confirmed: true)",
+        "Produktivverbindung: die Datei kann Daten oder Struktur ändern; erst bestätigen (confirmed: true)",
+    ),
+    ("Run SQL file", "SQL-Datei ausführen"),
+    ("Run SQL file…", "SQL-Datei ausführen…"),
+    ("Run an SQL file (job)", "SQL-Datei ausführen (Job)"),
+    ("Run {file}", "{file} ausführen"),
+    (
+        "Statement {n} (line {line}) failed: {error}. The {done} statements before it ran and stay (no rollback).",
+        "Anweisung {n} (Zeile {line}) fehlgeschlagen: {error}. Die {done} Anweisungen davor liefen und bleiben (kein Rollback).",
+    ),
+    (
+        "Statements run one by one and are committed at once (unless the file has its own transaction). At the first error the job stops; what ran before stays.",
+        "Die Anweisungen laufen einzeln und werden sofort festgeschrieben (außer die Datei hat eine eigene Transaktion). Beim ersten Fehler stoppt der Job; was davor lief, bleibt.",
+    ),
+    (
+        "Statements run one by one and are committed at once (unless the file has its own transaction). Failed statements are written to <file>.errors.log next to the file.",
+        "Die Anweisungen laufen einzeln und werden sofort festgeschrieben (außer die Datei hat eine eigene Transaktion). Fehlgeschlagene stehen danach in <Datei>.errors.log neben der Datei.",
+    ),
+    (
+        "The UTF-16 file ends in the middle of a character (byte {at}).",
+        "Die UTF-16-Datei endet mitten in einem Zeichen (Byte {at}).",
+    ),
+    (
+        "The UTF-16 file has an invalid character (byte {at}).",
+        "Die UTF-16-Datei enthält ein ungültiges Zeichen (Byte {at}).",
+    ),
+    (
+        "The file contains zero bytes: probably UTF-16 without byte order mark. Save it as UTF-8 or as UTF-16 with byte order mark.",
+        "Die Datei enthält Null-Bytes: vermutlich UTF-16 ohne Byte-Order-Mark. Bitte als UTF-8 oder als UTF-16 mit Byte-Order-Mark speichern.",
+    ),
+    (
+        "The file is not UTF-8 (byte {at}). Save it as UTF-8 or as UTF-16 with byte order mark.",
+        "Die Datei ist kein UTF-8 (Byte {at}). Bitte als UTF-8 oder als UTF-16 mit Byte-Order-Mark speichern.",
+    ),
+    (
+        "UTF-8, or UTF-16 with byte order mark. The file runs as a job.",
+        "UTF-8 oder UTF-16 mit Byte-Order-Mark. Die Datei läuft als Job.",
+    ),
+    (
+        "could not be written: {error}",
+        "konnte nicht geschrieben werden: {error}",
+    ),
+    ("done with errors", "fertig mit Fehlern"),
+    ("line {line}", "Zeile {line}"),
+    (
+        "to start in; USE in the file switches",
+        "zum Start; USE in der Datei wechselt",
+    ),
+    ("{n} failed", "{n} fehlgeschlagen"),
+    (
+        "{n} statements, {rows} rows changed",
+        "{n} Anweisungen, {rows} Zeilen geändert",
+    ),
+    (
+        "{n} statements, {size} of {total}",
+        "{n} Anweisungen, {size} von {total}",
+    ),
+    ("{path} is not a file", "{path} ist keine Datei"),
+    // M7 stage 4: CSV import
+    ("All {n} rows", "Alle {n} Zeilen"),
+    (
+        "Any error rolls back the whole import: either all rows arrive or none.",
+        "Jeder Fehler macht den ganzen Import rückgängig: Entweder kommen alle Zeilen an oder keine.",
+    ),
+    ("Blocks of 1000 rows", "Blöcke zu 1000 Zeilen"),
+    (
+        "Column {name} is an identity column: allow IDENTITY_INSERT or leave the column out",
+        "Spalte {name} ist eine Identity-Spalte: IDENTITY_INSERT erlauben oder die Spalte weglassen",
+    ),
+    ("Column {name} is chosen twice", "Spalte {name} ist zweimal gewählt"),
+    (
+        "Column {name} is computed by the server and cannot be imported",
+        "Spalte {name} wird vom Server berechnet und kann nicht importiert werden",
+    ),
+    ("Column {n}", "Spalte {n}"),
+    (
+        "Connection lost near line {line}: {error}",
+        "Verbindung bei Zeile {line} verloren: {error}",
+    ),
+    (
+        "Empty fields are NULL (\"\" stays empty text)",
+        "Leere Felder sind NULL (\"\" bleibt leerer Text)",
+    ),
+    (
+        "Every 1000 rows are committed. A block with an error is rolled back and its lines are written to <file>.errors.log; the import goes on.",
+        "Je 1000 Zeilen werden festgeschrieben. Ein Block mit Fehler wird zurückgerollt, seine Zeilennummern stehen in <Datei>.errors.log; der Import läuft weiter.",
+    ),
+    ("First {n} rows", "Erste {n} Zeilen"),
+    (
+        "I have checked file and columns: the rows go into a production database",
+        "Datei und Spalten geprüft: Die Zeilen gehen in eine Produktionsdatenbank",
+    ),
+    ("Import CSV into {table}", "CSV in {table} importieren"),
+    (
+        "Import a CSV file into an existing table (job)",
+        "CSV-Datei in eine bestehende Tabelle importieren (Job)",
+    ),
+    ("Import into production", "In Produktion importieren"),
+    ("Import into {table}", "Import in {table}"),
+    ("Line {line}", "Zeile {line}"),
+    (
+        "Line {line}: a quoted field is never closed (the file ends inside it).",
+        "Zeile {line}: Ein Feld in Anführungszeichen wird nie geschlossen (die Datei endet darin).",
+    ),
+    (
+        "Line {line}: a row larger than {mb} MB (or a quote that is never closed)",
+        "Zeile {line}: eine Zeile größer als {mb} MB (oder ein Anführungszeichen, das nie geschlossen wird)",
+    ),
+    (
+        "Line {line}: text after a closing quote. Quotes inside a quoted field are written twice (\"\").",
+        "Zeile {line}: Text nach einem schließenden Anführungszeichen. Anführungszeichen in einem Feld werden verdoppelt (\"\").",
+    ),
+    ("Lines {from}-{to}", "Zeilen {from}-{to}"),
+    (
+        "No file column matches a column of the table",
+        "Keine Spalte der Datei passt zu einer Spalte der Tabelle",
+    ),
+    (
+        "Nothing was imported (rolled back).",
+        "Nichts wurde importiert (zurückgerollt).",
+    ),
+    ("Nothing was imported.", "Nichts wurde importiert."),
+    ("One for the whole file", "Eine für die ganze Datei"),
+    (
+        "Or set this column to \"not imported\": the server numbers the rows.",
+        "Oder die Spalte auf \"nicht importiert\" stellen: Der Server nummeriert die Zeilen.",
+    ),
+    ("Preview", "Vorschau"),
+    (
+        "Preview a CSV import: columns, mapping, first rows (describe the table first)",
+        "Vorschau eines CSV-Imports: Spalten, Zuordnung, erste Zeilen (Tabelle zuerst beschreiben)",
+    ),
+    ("Preview the file first", "Zuerst die Vorschau der Datei laden"),
+    (
+        "Production connection: the import writes rows; confirm it first (confirmed: true)",
+        "Produktionsverbindung: Der Import schreibt Zeilen; zuerst bestätigen (confirmed: true)",
+    ),
+    (
+        "The column list names {n} columns, the file has {m}",
+        "Die Spaltenliste nennt {n} Spalten, die Datei hat {m}",
+    ),
+    (
+        "The file has the column {name} twice",
+        "Die Datei hat die Spalte {name} zweimal",
+    ),
+    ("The file is empty", "Die Datei ist leer"),
+    (
+        "The first row is larger than {mb} MB",
+        "Die erste Zeile ist größer als {mb} MB",
+    ),
+    ("Transaction", "Transaktion"),
+    (
+        "UTF-8, or UTF-16 with byte order mark. Values are sent as parameters. The import runs as a job.",
+        "UTF-8 oder UTF-16 mit Byte-Order-Mark. Werte werden als Parameter gesendet. Der Import läuft als Job.",
+    ),
+    (
+        "Write the file's values into the identity column {name} (IDENTITY_INSERT)",
+        "Werte der Datei in die Identity-Spalte {name} schreiben (IDENTITY_INSERT)",
+    ),
+    (
+        "columns must be a list of column names (null = skip)",
+        "columns muss eine Liste von Spaltennamen sein (null = überspringen)",
+    ),
+    ("not imported", "nicht importiert"),
+    ("{n} fields, expected {m}", "{n} Felder, erwartet {m}"),
+    ("{n} rows failed", "{n} Zeilen fehlgeschlagen"),
+    ("{n} rows imported", "{n} Zeilen importiert"),
+    (
+        "{n} rows were imported before (committed blocks stay).",
+        "{n} Zeilen wurden vorher importiert (festgeschriebene Blöcke bleiben).",
+    ),
+    ("{n} rows, {size} of {total}", "{n} Zeilen, {size} von {total}"),
+    ("Choose structure, data or both", "Struktur, Daten oder beides wählen"),
+    ("Content", "Inhalt"),
+    (
+        "DROP … IF EXISTS before each CREATE (replaces existing objects)",
+        "DROP … IF EXISTS vor jedem CREATE (ersetzt vorhandene Objekte)",
+    ),
+    ("Data of {table}: {error}", "Daten von {table}: {error}"),
+    ("No database given", "Keine Datenbank angegeben"),
+    (
+        "Not included: users, rights, CREATE DATABASE. Rows are read in one snapshot where the server allows it. The dump runs as a job.",
+        "Nicht enthalten: Benutzer, Rechte, CREATE DATABASE. Die Zeilen werden in einem Snapshot gelesen, wo der Server das erlaubt. Der Dump läuft als Job.",
+    ),
+    (
+        "Only the table: views, routines and triggers are left out.",
+        "Nur die Tabelle: Views, Routinen und Trigger fehlen.",
+    ),
+    ("Only {table}", "Nur {table}"),
+    (
+        "SQL dump of a database or some tables (job)",
+        "SQL-Dump einer Datenbank oder einzelner Tabellen (Job)",
+    ),
+    ("SQL dump of the database…", "SQL-Dump der Datenbank …"),
+    ("Scope", "Umfang"),
+    ("Structure", "Struktur"),
+    ("Structure and data", "Struktur und Daten"),
+    (
+        "Tables, views, routines and triggers; triggers and (SQL Server) foreign keys come after the data.",
+        "Tabellen, Views, Routinen und Trigger; Trigger und (SQL Server) Fremdschlüssel kommen nach den Daten.",
+    ),
+    ("Unknown table: {table}", "Unbekannte Tabelle: {table}"),
+    ("Whole database", "Ganze Datenbank"),
+    (
+        "no consistent snapshot (see the file head)",
+        "kein konsistenter Snapshot (siehe Dateikopf)",
+    ),
+    (
+        "tables must be a list of table names",
+        "tables muss eine Liste von Tabellennamen sein",
+    ),
+    ("{n} objects not dumped", "{n} Objekte nicht im Dump"),
+    (
+        "Apply or discard the change of this cell first",
+        "Erst die Änderung dieser Zelle übernehmen oder verwerfen",
+    ),
+    (
+        "At most 64 MB; text columns take UTF-8 files. The row is changed at once with one UPDATE (not a pending change).",
+        "Höchstens 64 MB; Textspalten nehmen UTF-8-Dateien. Die Zeile wird sofort mit einem UPDATE geändert (keine vorgemerkte Änderung).",
+    ),
+    (
+        "Column {name} cannot be written",
+        "Spalte {name} kann nicht geschrieben werden",
+    ),
+    (
+        "I have checked the statement: it runs on a production connection",
+        "Ich habe die Anweisung geprüft: sie läuft auf einer Produktiv-Verbindung",
+    ),
+    ("Load", "Laden"),
+    (
+        "Load a file (at most 64 MB) into one cell: one UPDATE of that row (job)",
+        "Eine Datei (höchstens 64 MB) in eine Zelle laden: ein UPDATE dieser Zeile (Job)",
+    ),
+    ("Load a file into {column}", "Datei in {column} laden"),
+    ("Load from file…", "Aus Datei laden …"),
+    (
+        "Only binary and text columns can be loaded from a file",
+        "Nur Binär- und Textspalten können aus einer Datei geladen werden",
+    ),
+    (
+        "Save one cell's value (binary or text) to a file (job)",
+        "Den Wert einer Zelle (binär oder Text) als Datei speichern (Job)",
+    ),
+    ("Save to file…", "Als Datei speichern …"),
+    ("Save {column} to a file", "{column} als Datei speichern"),
+    (
+        "The file has {n} characters; the column ({type}) takes at most {max}",
+        "Die Datei hat {n} Zeichen; die Spalte ({type}) nimmt höchstens {max}",
+    ),
+    (
+        "The file has {size}; the column ({type}) takes at most {n} bytes",
+        "Die Datei hat {size}; die Spalte ({type}) nimmt höchstens {n} Bytes",
+    ),
+    (
+        "The file has {size}; the server takes at most {max} per statement (max_allowed_packet). Raise it on the server or choose a smaller file",
+        "Die Datei hat {size}; der Server nimmt höchstens {max} je Anweisung (max_allowed_packet). Am Server erhöhen oder eine kleinere Datei wählen",
+    ),
+    (
+        "The file is not UTF-8 text; a text column takes only UTF-8 files",
+        "Die Datei ist kein UTF-8-Text; eine Textspalte nimmt nur UTF-8-Dateien",
+    ),
+    (
+        "The full value is read from the server and written to the file (binary as it is, text as UTF-8).",
+        "Der vollständige Wert wird vom Server gelesen und in die Datei geschrieben (binär unverändert, Text als UTF-8).",
+    ),
+    (
+        "The key matches more than one row",
+        "Der Schlüssel trifft mehr als eine Zeile",
+    ),
+    (
+        "The row was not found (changed or deleted meanwhile?)",
+        "Die Zeile wurde nicht gefunden (inzwischen geändert oder gelöscht?)",
+    ),
+    (
+        "The value is NULL: there is nothing to save",
+        "Der Wert ist NULL: es gibt nichts zu speichern",
+    ),
+    (
+        "The value was not read completely",
+        "Der Wert wurde nicht vollständig gelesen",
+    ),
+    (
+        "This cell cannot be written",
+        "Diese Zelle kann nicht geschrieben werden",
+    ),
+    (
+        "{path} has {size}; at most {max} can be loaded into a cell",
+        "{path} hat {size}; höchstens {max} können in eine Zelle geladen werden",
+    ),
+    ("{size} loaded into {column}", "{size} in {column} geladen"),
+    ("{size} saved", "{size} gespeichert"),
 ];

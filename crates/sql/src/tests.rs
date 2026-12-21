@@ -6,6 +6,22 @@ mod generators {
     use crate::generate::*;
 
     #[test]
+    fn multi_row_insert_numbers_placeholders_and_inlines_tsql_null() {
+        let p = ObjectPath::new("db", "dbo", "t");
+        let cols = vec!["a".to_string(), "b c".to_string()];
+        let rows = vec![
+            vec![Value::Int(1), Value::Null],
+            vec![Value::Text("x".into()), Value::Int(2)],
+        ];
+        let (sql, params) = insert_rows(&p, Dialect::MsSql, &cols, rows.clone());
+        assert_eq!(sql, "INSERT INTO [dbo].[t] ([a], [b c]) VALUES (@P1, NULL), (@P2, @P3)");
+        assert_eq!(params.len(), 3);
+        let (sql, params) = insert_rows(&ObjectPath::new("db", "", "t"), Dialect::MySql, &cols, rows);
+        assert_eq!(sql, "INSERT INTO `t` (`a`, `b c`) VALUES (?, ?), (?, ?)");
+        assert_eq!(params.len(), 4);
+    }
+
+    #[test]
     fn row_changes_send_parameters_and_preview_literals() {
         let p = ObjectPath::new("shop", "", "orders");
         let v = Value::Text("it's".into());
@@ -586,6 +602,106 @@ fn split_mysql_with_delimiter_lines() {
         texts(src, Dialect::MySql),
         vec!["CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END", "CALL p()"]
     );
+}
+
+#[test]
+fn split_tsql_declare_holds_only_what_follows_and_go_counts() {
+    // Statements before a DECLARE do not need its variables: they may run on their own.
+    assert_eq!(
+        texts("SELECT 1; DECLARE @x int; SELECT @x\nGO 3\nSELECT 2", Dialect::MsSql),
+        vec!["SELECT 1", "DECLARE @x int; SELECT @x", "SELECT 2"]
+    );
+    // GO n repeats the whole batch, also when `;` split it into statements.
+    let all = script::split_script(
+        "SELECT 1; SELECT 2\nGO 3\nSELECT 3\ngo\n",
+        Dialect::MsSql,
+        &Default::default(),
+        true,
+    );
+    let shape: Vec<String> = all
+        .items
+        .iter()
+        .map(|i| match i {
+            script::ScriptItem::Statement(_) => "st".to_string(),
+            script::ScriptItem::BatchEnd { repeat } => format!("go{repeat}"),
+        })
+        .collect();
+    assert_eq!(shape, vec!["st", "st", "go3", "st", "go1"]);
+    // GOTO is no batch end.
+    assert_eq!(
+        texts("GOTO done; SELECT 1", Dialect::MsSql),
+        vec!["GOTO done", "SELECT 1"]
+    );
+}
+
+#[test]
+fn split_keeps_mysql_executable_comments() {
+    let src = "/*!40101 SET NAMES utf8mb4 */;\n-- note\n/* plain */;\nSELECT 1;\n/*M!100616 SET NOTE_VERBOSITY=0 */;";
+    assert_eq!(
+        texts(src, Dialect::MySql),
+        vec![
+            "/*!40101 SET NAMES utf8mb4 */",
+            "SELECT 1",
+            "/*M!100616 SET NOTE_VERBOSITY=0 */"
+        ]
+    );
+    // What runs inside them is not checked: never read only.
+    assert!(!is_read_only(
+        "SELECT * FROM t /*!50000 INTO OUTFILE '/tmp/x' */",
+        Dialect::MySql
+    ));
+    assert!(is_read_only("SELECT 1 /* INTO */", Dialect::MySql));
+}
+
+/// Split `src` in pieces of `chunk` bytes, as a file reader does.
+fn split_in_pieces(src: &str, d: Dialect, chunk: usize) -> Vec<script::ScriptItem> {
+    let mut out = Vec::new();
+    let mut state = script::SplitState::default();
+    let (mut base, mut fed) = (0usize, 0usize);
+    while base < src.len() || fed < src.len() {
+        let mut next = (fed + chunk).min(src.len());
+        while !src.is_char_boundary(next) {
+            next += 1;
+        }
+        fed = next;
+        let eof = fed == src.len();
+        let part = &src[base..fed];
+        let r = script::split_script(part, d, &state, eof);
+        for item in r.items {
+            out.push(match item {
+                script::ScriptItem::Statement(s) => script::ScriptItem::Statement(Statement {
+                    range: s.range.start + base..s.range.end + base,
+                    span: s.span.start + base..s.span.end + base,
+                }),
+                end => end,
+            });
+        }
+        base += r.consumed;
+        state = r.state;
+        if eof {
+            break;
+        }
+    }
+    out
+}
+
+#[test]
+fn split_in_pieces_equals_split_whole() {
+    let mysql = "SET NAMES utf8mb4;\r\n/*!40101 SET @x = 1 */;\nINSERT INTO t VALUES ('a;b', \"c;\\\"d\"), (1, 'é;ü');\n\
+                 -- comment ; here\nDELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; SELECT ';'; END$$\n\
+                 DELIMITER ;\nDELIMITER ;;\nCREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET @a = 1; END;;\n\
+                 DELIMITER ;\nCALL p();\n# hash comment ;\nSELECT 2";
+    let tsql = "CREATE TABLE t (a int)\r\nGO\nINSERT INTO t VALUES (1); INSERT INTO t VALUES (N'x;y')\ngo 2\n\
+                SELECT 1; DECLARE @x int = 1; SELECT @x;\nGO\nGOTO done;\nIF 1 = 1 BEGIN UPDATE t SET a = 1; END;\n\
+                BEGIN TRAN; SELECT CASE WHEN a = 1 THEN 'x' END FROM t; COMMIT;\n\
+                CREATE PROCEDURE p AS\nSET NOCOUNT ON;\nSELECT [a;b] FROM t; /* GO\n; */\nGO\nEXEC p;\nSELECT 'GO\n'";
+    for (src, d) in [(mysql, Dialect::MySql), (tsql, Dialect::MsSql)] {
+        let whole = script::split_script(src, d, &script::SplitState::default(), true).items;
+        assert!(whole.len() >= 7, "{whole:?}");
+        for chunk in [1, 2, 3, 7, 13, 4096] {
+            assert_eq!(split_in_pieces(src, d, chunk), whole, "{d:?} in pieces of {chunk}");
+        }
+    }
 }
 
 #[test]

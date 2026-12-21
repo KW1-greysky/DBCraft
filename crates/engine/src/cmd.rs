@@ -676,16 +676,8 @@ fn data_preview(s: &mut Session, p: &Json) -> Result<Json> {
     Ok(json!({ "statements": stmts.iter().map(|s| s.display.clone()).collect::<Vec<_>>() }))
 }
 
-/// The full value of one cell (data pages cut long values): `{conn, db, schema?, table, key,
-/// column}`; up to 16 MB.
-fn data_cell(s: &mut Session, p: &Json) -> Result<Json> {
-    let conn = req_conn(s, p)?;
-    let path = path(p)?;
-    let t = described(s, conn, &path)?;
-    let column = req_str(p, "column")?;
-    if !t.columns.iter().any(|c| c.name == column) {
-        return err(trf("Unknown column {name}", &[("name", column)]));
-    }
+/// The row a cell command means: `key` must name exactly the table's key columns.
+fn row_key(t: &TableInfo, p: &Json) -> Result<Vec<(String, Value)>> {
     let key_names: Vec<String> = t
         .key_columns()
         .into_iter()
@@ -698,7 +690,7 @@ fn data_cell(s: &mut Session, p: &Json) -> Result<Json> {
             &[("cols", &key_names.join(", "))],
         ));
     }
-    let key: Vec<(String, Value)> = key_names
+    Ok(key_names
         .iter()
         .filter_map(|k| {
             let ty = t
@@ -709,7 +701,20 @@ fn data_cell(s: &mut Session, p: &Json) -> Result<Json> {
                 .unwrap_or("");
             given.get(k).map(|v| (k.clone(), typed(json_to_value(v), ty)))
         })
-        .collect();
+        .collect())
+}
+
+/// The full value of one cell (data pages cut long values): `{conn, db, schema?, table, key,
+/// column}`; up to 16 MB.
+fn data_cell(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let path = path(p)?;
+    let t = described(s, conn, &path)?;
+    let column = req_str(p, "column")?;
+    if !t.columns.iter().any(|c| c.name == column) {
+        return err(trf("Unknown column {name}", &[("name", column)]));
+    }
+    let key = row_key(&t, p)?;
     let key_r: Vec<(&str, &Value)> = key.iter().map(|(c, v)| (c.as_str(), v)).collect();
     let st = generate::select_cell(&path, dialect(s, conn), column, &key_r);
     let limits = Limits {
@@ -1265,6 +1270,496 @@ fn log_list(s: &mut Session, p: &Json) -> Result<Json> {
     Ok(Json::Array(items))
 }
 
+// ---- jobs: export, import, dump, SQL file -----------------------------------------------------
+
+fn job_list(s: &mut Session, _: &Json) -> Result<Json> {
+    to_json(&s.jobs.list)
+}
+
+fn job_id(p: &Json) -> Result<crate::jobs::JobId> {
+    p.get("job").and_then(Json::as_u64).ok_or_else(|| missing("job"))
+}
+
+fn job_get(s: &mut Session, p: &Json) -> Result<Json> {
+    let id = job_id(p)?;
+    match s.jobs.get(id) {
+        Some(j) => to_json(j),
+        None => err(tr("Unknown job")),
+    }
+}
+
+fn job_cancel(s: &mut Session, p: &Json) -> Result<Json> {
+    let id = job_id(p)?;
+    Ok(json!({ "cancelled": s.jobs.cancel(id) }))
+}
+
+fn job_remove(s: &mut Session, p: &Json) -> Result<Json> {
+    let id = job_id(p)?;
+    Ok(json!({ "removed": s.jobs.remove(id) }))
+}
+
+fn job_clear(s: &mut Session, _: &Json) -> Result<Json> {
+    s.jobs.clear_finished();
+    Ok(json!({}))
+}
+
+fn delimiter(p: &Json) -> Result<char> {
+    match p.get("delimiter").and_then(Json::as_str).unwrap_or(",") {
+        "," => Ok(','),
+        ";" => Ok(';'),
+        "\t" | "tab" => Ok('\t'),
+        "|" => Ok('|'),
+        other => err(trf("Unknown delimiter: {value}", &[("value", other)])),
+    }
+}
+
+fn export_run(s: &mut Session, p: &Json) -> Result<Json> {
+    use crate::export::{ExportSpec, FileFormat, Source};
+    let conn = req_conn(s, p)?;
+    let d = dialect(s, conn);
+    let file = std::path::PathBuf::from(req_str(p, "path")?);
+    let overwrite = opt_bool(p, "overwrite", false);
+    if file.exists() && !overwrite && !file.is_dir() {
+        // The caller asks the user, then sends overwrite: true.
+        return Ok(json!({ "exists": true, "path": file.display().to_string() }));
+    }
+    crate::export::check_path(&file, overwrite).map_err(EngineError)?;
+    let format = match req_str(p, "format")? {
+        "csv" => FileFormat::Csv {
+            delimiter: delimiter(p)?,
+            header: opt_bool(p, "header", true),
+            bom: opt_bool(p, "bom", false),
+        },
+        "json" => FileFormat::Json,
+        "sql" => FileFormat::Sql {
+            rows_per_statement: p
+                .get("rowsPerStatement")
+                .and_then(Json::as_u64)
+                .map_or(100, |n| n.clamp(1, 1000) as usize),
+            table: opt_str(p, "insertTable").to_string(),
+        },
+        other => return err(trf("Unknown format: {value}", &[("value", other)])),
+    };
+    let (source, label, total_rows) = if let Some(sql) = p.get("sql").and_then(Json::as_str) {
+        if !dbcraft_sql::is_read_only(sql, d) {
+            return err(tr(
+                "Only read-only queries (SELECT, SHOW …) can be exported; run changes in the editor",
+            ));
+        }
+        let db = opt_str(p, "db").to_string();
+        (
+            Source::Query {
+                db,
+                sql: sql.to_string(),
+            },
+            tr("Export query result").to_string(),
+            None,
+        )
+    } else {
+        let path = path(p)?;
+        let total = s
+            .cache
+            .objects
+            .get(&(conn, path.db.clone(), path.schema.clone()))
+            .and_then(|o| o.tables.iter().find(|(n, _)| *n == path.table).map(|(_, r)| *r))
+            .filter(|n| *n > 0);
+        let label = trf("Export {table}", &[("table", &path.qualified())]);
+        let order = p
+            .get("orderBy")
+            .and_then(Json::as_str)
+            .map(|c| (c.to_string(), opt_bool(p, "desc", false)));
+        (
+            Source::Table {
+                path,
+                filter: opt_str(p, "where").to_string(),
+                order,
+            },
+            label.to_string(),
+            total,
+        )
+    };
+    let spec = ExportSpec {
+        source,
+        format,
+        path: file.clone(),
+        overwrite,
+        dialect: d,
+        total_rows,
+    };
+    let id = s.start_job(
+        conn,
+        crate::jobs::NewJob {
+            kind: "export",
+            label,
+            path: file.display().to_string(),
+            work: crate::export::work(spec),
+        },
+    )?;
+    Ok(json!({ "job": id }))
+}
+
+fn dump_run(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let d = dialect(s, conn);
+    let file = std::path::PathBuf::from(req_str(p, "path")?.trim());
+    let overwrite = opt_bool(p, "overwrite", false);
+    if file.exists() && !overwrite && !file.is_dir() {
+        return Ok(json!({ "exists": true, "path": file.display().to_string() }));
+    }
+    crate::export::check_path(&file, overwrite).map_err(EngineError)?;
+    let db = req_str(p, "db")?.trim().to_string();
+    if db.is_empty() {
+        return err(tr("No database given"));
+    }
+    let schema = opt_str(p, "schema").trim().to_string();
+    let mut tables: Vec<String> = match p.get("tables").filter(|v| !v.is_null()) {
+        Some(Json::Array(list)) => list
+            .iter()
+            .map(|v| v.as_str().map(str::to_string).ok_or_else(|| missing("tables")))
+            .collect::<Result<_>>()?,
+        Some(_) => return err(tr("tables must be a list of table names")),
+        None => Vec::new(),
+    };
+    if let Some(t) = p.get("table").and_then(Json::as_str) {
+        tables.push(t.to_string());
+    }
+    // SQL Server: named tables live in one schema.
+    let schema = if schema.is_empty() && !tables.is_empty() && d == Dialect::MsSql {
+        "dbo".to_string()
+    } else {
+        schema
+    };
+    let structure = opt_bool(p, "structure", true);
+    let data = opt_bool(p, "data", true);
+    if !structure && !data {
+        return err(tr("Choose structure, data or both"));
+    }
+    // Rows expected: the tree's estimates, when the tree has listed them.
+    let total: u64 = s
+        .cache
+        .objects
+        .iter()
+        .filter(|((c, cdb, cschema), _)| *c == conn && *cdb == db && (schema.is_empty() || *cschema == schema))
+        .flat_map(|(_, o)| o.tables.iter())
+        .filter(|(n, _)| tables.is_empty() || tables.contains(n))
+        .map(|(_, r)| *r)
+        .sum();
+    let label = if tables.len() == 1 {
+        trf("SQL dump of {db}", &[("db", &format!("{db}.{}", tables[0]))])
+    } else {
+        trf("SQL dump of {db}", &[("db", &db)])
+    };
+    let spec = crate::dump::DumpSpec {
+        db,
+        schema,
+        tables,
+        structure,
+        data,
+        drop: opt_bool(p, "drop", false),
+        rows_per_statement: p
+            .get("rowsPerStatement")
+            .and_then(Json::as_u64)
+            .map_or(100, |n| n.clamp(1, 1000) as usize),
+        path: file.clone(),
+        overwrite,
+        dialect: d,
+        total_rows: Some(total).filter(|n| data && *n > 0),
+    };
+    let id = s.start_job(
+        conn,
+        crate::jobs::NewJob {
+            kind: "dump",
+            label: label.to_string(),
+            path: file.display().to_string(),
+            work: crate::dump::work(spec),
+        },
+    )?;
+    Ok(json!({ "job": id }))
+}
+
+/// The cell a `blob.*` command means, as a job spec.
+fn blob_spec(s: &mut Session, p: &Json, conn: ConnId) -> Result<crate::blob::BlobSpec> {
+    let table = path(p)?;
+    let t = described(s, conn, &table)?;
+    let column = req_str(p, "column")?;
+    let Some(col) = t.columns.iter().find(|c| c.name == column) else {
+        return err(trf("Unknown column {name}", &[("name", column)]));
+    };
+    Ok(crate::blob::BlobSpec {
+        column: col.name.clone(),
+        ty: col.ty.clone(),
+        key: row_key(&t, p)?,
+        table,
+        path: std::path::PathBuf::from(req_str(p, "path")?.trim()),
+        overwrite: opt_bool(p, "overwrite", false),
+        dialect: dialect(s, conn),
+    })
+}
+
+fn blob_save(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let spec = blob_spec(s, p, conn)?;
+    let file = spec.path.clone();
+    if file.exists() && !spec.overwrite && !file.is_dir() {
+        return Ok(json!({ "exists": true, "path": file.display().to_string() }));
+    }
+    crate::export::check_path(&file, spec.overwrite).map_err(EngineError)?;
+    let id = s.start_job(
+        conn,
+        crate::jobs::NewJob {
+            kind: "blob",
+            label: trf("Save {column} to a file", &[("column", &spec.column)]),
+            path: file.display().to_string(),
+            work: crate::blob::save_work(spec),
+        },
+    )?;
+    Ok(json!({ "job": id }))
+}
+
+fn blob_load(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let spec = blob_spec(s, p, conn)?;
+    let t = described(s, conn, &spec.table)?;
+    if t.columns
+        .iter()
+        .any(|c| c.name == spec.column && !crate::csvimport::writable(c, spec.dialect))
+    {
+        return err(trf("Column {name} cannot be written", &[("name", &spec.column)]));
+    }
+    if !spec.path.is_file() {
+        return err(trf(
+            "{path} is not a file",
+            &[("path", &spec.path.display().to_string())],
+        ));
+    }
+    // Checked here too, so the dialog can say it before anything runs.
+    let size = std::fs::metadata(&spec.path).map(|m| m.len()).unwrap_or(0);
+    let preview = crate::blob::preview(&spec, size);
+    if opt_bool(p, "preview", false) {
+        crate::blob::file_value(&spec.path, &spec.ty).map_err(EngineError)?;
+        return Ok(json!({ "statement": preview, "size": size }));
+    }
+    if s.conn(conn).is_some_and(|c| c.production) && !opt_bool(p, "confirmed", false) {
+        return err(tr(
+            "Production connection: confirm the statements first (confirmed: true)",
+        ));
+    }
+    let id = s.start_job(
+        conn,
+        crate::jobs::NewJob {
+            kind: "blob",
+            label: trf("Load a file into {column}", &[("column", &spec.column)]),
+            path: spec.path.display().to_string(),
+            work: crate::blob::load_work(spec),
+        },
+    )?;
+    Ok(json!({ "job": id, "statement": preview }))
+}
+
+fn sqlfile_run(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let file = std::path::PathBuf::from(req_str(p, "path")?.trim());
+    if !file.is_file() {
+        return err(trf("{path} is not a file", &[("path", &file.display().to_string())]));
+    }
+    // The statements of a file are not known before it runs: production asks once for all.
+    if s.conn(conn).is_some_and(|c| c.production) && !opt_bool(p, "confirmed", false) {
+        return err(tr(
+            "Production connection: the file may change data or structure; confirm it first (confirmed: true)",
+        ));
+    }
+    let db = match opt_str(p, "db").trim() {
+        "" => s.conn(conn).map(|c| c.database.clone()).unwrap_or_default(),
+        db => db.to_string(),
+    };
+    let spec = crate::sqlfile::SqlFileSpec {
+        path: file.clone(),
+        db,
+        dialect: dialect(s, conn),
+        continue_on_error: opt_bool(p, "continueOnError", false),
+    };
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let id = s.start_job(
+        conn,
+        crate::jobs::NewJob {
+            kind: "sqlfile",
+            label: trf("Run {file}", &[("file", &name)]),
+            path: file.display().to_string(),
+            work: crate::sqlfile::work(spec),
+        },
+    )?;
+    Ok(json!({ "job": id }))
+}
+
+/// CSV import delimiter: `auto` (default) guesses from the first line.
+fn import_delimiter(p: &Json) -> Result<Option<u8>> {
+    match p.get("delimiter").and_then(Json::as_str).unwrap_or("auto") {
+        "auto" | "" => Ok(None),
+        "," => Ok(Some(b',')),
+        ";" => Ok(Some(b';')),
+        "\t" | "tab" => Ok(Some(b'\t')),
+        "|" => Ok(Some(b'|')),
+        other => err(trf("Unknown delimiter: {value}", &[("value", other)])),
+    }
+}
+
+/// `columns`: target column per file column (`null` = skip).
+fn import_columns(p: &Json) -> Result<Option<Vec<Option<String>>>> {
+    let Some(v) = p.get("columns").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(list) = v.as_array() else {
+        return err(tr("columns must be a list of column names (null = skip)"));
+    };
+    list.iter()
+        .map(|c| match c {
+            Json::Null => Ok(None),
+            Json::String(s) => Ok(Some(s.clone())),
+            _ => err(tr("columns must be a list of column names (null = skip)")),
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
+fn import_file(p: &Json) -> Result<std::path::PathBuf> {
+    let file = std::path::PathBuf::from(req_str(p, "path")?.trim());
+    if !file.is_file() {
+        return err(trf("{path} is not a file", &[("path", &file.display().to_string())]));
+    }
+    Ok(file)
+}
+
+/// The start of a CSV file: delimiter, header names (empty strings without a header), data rows,
+/// whether more rows follow.
+struct FileStart {
+    delimiter: u8,
+    names: Vec<String>,
+    rows: Vec<Vec<String>>,
+    more: bool,
+}
+
+fn import_head(p: &Json, file: &std::path::Path, rows: usize) -> Result<FileStart> {
+    let header = opt_bool(p, "header", true);
+    let head =
+        crate::csvimport::read_head(file, import_delimiter(p)?, rows + usize::from(header)).map_err(EngineError)?;
+    let mut records = head
+        .records
+        .into_iter()
+        .map(|r| r.fields.into_iter().map(|f| f.text).collect::<Vec<_>>());
+    let Some(first) = records.next() else {
+        return err(tr("The file is empty"));
+    };
+    let (names, data) = if header {
+        (first.iter().map(|n| n.trim().to_string()).collect(), records.collect())
+    } else {
+        let mut data = vec![first];
+        data.extend(records);
+        (vec![String::new(); data.first().map_or(0, Vec::len)], data)
+    };
+    Ok(FileStart {
+        delimiter: head.delimiter,
+        names,
+        rows: data,
+        more: head.more,
+    })
+}
+
+fn import_preview(s: &mut Session, p: &Json) -> Result<Json> {
+    use crate::csvimport::{PREVIEW_ROWS, identity_column, resolve_mapping, writable};
+    let conn = req_conn(s, p)?;
+    let t = described(s, conn, &path(p)?)?;
+    let d = dialect(s, conn);
+    let file = import_file(p)?;
+    let FileStart {
+        delimiter,
+        names,
+        rows,
+        more,
+    } = import_head(p, &file, PREVIEW_ROWS)?;
+    let source: Vec<String> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            if n.is_empty() {
+                trf("Column {n}", &[("n", &(i + 1).to_string())])
+            } else {
+                n.clone()
+            }
+        })
+        .collect();
+    let explicit = import_columns(p)?;
+    let (columns, identity, error) = match resolve_mapping(&t, d, &names, explicit.as_deref()) {
+        Ok(map) => (
+            map.iter()
+                .map(|m| m.and_then(|i| t.columns.get(i)).map(|c| c.name.clone()))
+                .collect(),
+            identity_column(&t, d, &map).map(str::to_string),
+            None,
+        ),
+        Err(e) => (vec![None; names.len()], None, Some(e)),
+    };
+    Ok(json!({
+        "delimiter": (delimiter as char).to_string(),
+        "source": source,
+        "columns": columns,
+        "tableColumns": t.columns.iter().filter(|c| writable(c, d)).map(|c| c.name.clone()).collect::<Vec<_>>(),
+        "identity": identity,
+        "rows": rows,
+        "more": more,
+        "error": error,
+    }))
+}
+
+fn import_run(s: &mut Session, p: &Json) -> Result<Json> {
+    use crate::csvimport::{ImportSpec, identity_column, resolve_mapping};
+    let conn = req_conn(s, p)?;
+    if s.conn(conn).is_some_and(|c| c.production) && !opt_bool(p, "confirmed", false) {
+        return err(tr(
+            "Production connection: the import writes rows; confirm it first (confirmed: true)",
+        ));
+    }
+    let table = path(p)?;
+    let file = import_file(p)?;
+    let d = dialect(s, conn);
+    let columns = import_columns(p)?;
+    let identity_insert = opt_bool(p, "identityInsert", false);
+    // Check the mapping early when the table is known (the job checks again on its connection).
+    if let Some(t) = s.table(conn, &table).cloned() {
+        let names = import_head(p, &file, 1)?.names;
+        let map = resolve_mapping(&t, d, &names, columns.as_deref()).map_err(EngineError)?;
+        if let Some(c) = identity_column(&t, d, &map)
+            && !identity_insert
+        {
+            // The caller asks the user, then sends identityInsert: true.
+            return Ok(json!({ "identity": c }));
+        }
+    }
+    let spec = ImportSpec {
+        path: file.clone(),
+        table: table.clone(),
+        dialect: d,
+        delimiter: import_delimiter(p)?,
+        header: opt_bool(p, "header", true),
+        columns,
+        empty_is_null: opt_bool(p, "emptyIsNull", true),
+        blocks: opt_bool(p, "blocks", false),
+        identity_insert,
+    };
+    let id = s.start_job(
+        conn,
+        crate::jobs::NewJob {
+            kind: "import",
+            label: trf("Import into {table}", &[("table", &table.qualified())]),
+            path: file.display().to_string(),
+            work: crate::csvimport::work(spec),
+        },
+    )?;
+    Ok(json!({ "job": id }))
+}
+
 macro_rules! spec {
     ($id:literal, $label:literal, $params:literal, $run:path) => {
         CommandSpec {
@@ -1465,4 +1960,51 @@ pub static COMMANDS: &[CommandSpec] = &[
     ),
     spec!("saved.delete", "Delete a saved query", "{id}", saved_delete),
     spec!("log.list", "Protocol log", "{limit?}", log_list),
+    spec!(
+        "export.run",
+        "Export a table or query result to a file (job)",
+        "{conn, path, format: csv|json|sql, overwrite? (else answers {exists: true}), db, schema?, table, where?, orderBy?, desc? | db?, sql (read only); csv: delimiter? (, ; tab |), header? (default true), bom?; sql: rowsPerStatement? (100), insertTable? (query results)}",
+        export_run
+    ),
+    spec!(
+        "blob.save",
+        "Save one cell's value (binary or text) to a file (job)",
+        "{conn, db, schema?, table, key: {column: value}, column, path, overwrite? (else answers {exists: true})}",
+        blob_save
+    ),
+    spec!(
+        "blob.load",
+        "Load a file (at most 64 MB) into one cell: one UPDATE of that row (job)",
+        "{conn, db, schema?, table, key: {column: value}, column, path, preview? (only check and answer {statement, size}), confirmed? (required on production)}",
+        blob_load
+    ),
+    spec!(
+        "dump.run",
+        "SQL dump of a database or some tables (job)",
+        "{conn, path, db, schema? (SQL Server: one schema; default all), tables? ([names]; default the whole database with views, routines, triggers) or table?, structure? (default true), data? (default true), drop? (default false: DROP … IF EXISTS before each CREATE), rowsPerStatement? (100), overwrite? (else answers {exists: true})}",
+        dump_run
+    ),
+    spec!(
+        "sqlfile.run",
+        "Run an SQL file (job)",
+        "{conn, path, db? (to start in; default: the connection's), continueOnError? (default false: stop at the first error; true: go on, errors in <file>.errors.log), confirmed? (required on production)}",
+        sqlfile_run
+    ),
+    spec!(
+        "import.preview",
+        "Preview a CSV import: columns, mapping, first rows (describe the table first)",
+        "{conn, db, schema?, table, path, delimiter? (auto , ; tab |), header? (default true), columns? ([table column | null] per file column)}",
+        import_preview
+    ),
+    spec!(
+        "import.run",
+        "Import a CSV file into an existing table (job)",
+        "{conn, db, schema?, table, path, delimiter? (auto , ; tab |), header? (default true: map by name, else by position), columns? ([table column | null] per file column), emptyIsNull? (default true: unquoted empty field = NULL; non-text columns always), blocks? (default false: one transaction, any error rolls back all; true: commit every 1000 rows, failed blocks rolled back and logged in <file>.errors.log), identityInsert? (SQL Server identity column; else answers {identity: column}), confirmed? (required on production)}",
+        import_run
+    ),
+    spec!("job.list", "Jobs (export, import, dump, SQL file)", "{}", job_list),
+    spec!("job.get", "Show a job", "{job}", job_get),
+    spec!("job.cancel", "Cancel a job", "{job}", job_cancel),
+    spec!("job.remove", "Remove a finished job from the list", "{job}", job_remove),
+    spec!("job.clear", "Remove finished jobs from the list", "{}", job_clear),
 ];

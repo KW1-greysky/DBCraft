@@ -70,6 +70,59 @@ fn first(r: &ResultSet) -> Vec<Value> {
     r.rows.first().cloned().unwrap_or_default()
 }
 
+const MANY: &str = "SELECT TOP (@P1) a.object_id AS id FROM sys.all_objects a CROSS JOIN sys.all_objects b CROSS JOIN sys.all_objects c";
+
+/// Streams: many rows, complete big values, a failing sink, a cancel and further result sets
+/// stop the batch and leave the connection usable.
+#[test]
+fn mssql_streams_rows_with_complete_values() -> T {
+    let (cfg, pass) = need_server!();
+    let mut c = open(&cfg, &pass)?;
+    let none = CancelToken::new();
+    let mut sink = crate::TestSink::new();
+    let n = c
+        .stream(DB, MANY, &[Value::Int(50_000)], &none, &mut sink)
+        .map_err(|e| e.message)?;
+    assert_eq!((n, sink.rows), (50_000, 50_000));
+
+    let mut sink = crate::TestSink::new();
+    c.stream(
+        DB,
+        "SELECT CAST(REPLICATE(CAST('a' AS varchar(max)), 300000) AS varbinary(max)) AS b",
+        &[],
+        &none,
+        &mut sink,
+    )
+    .map_err(|e| e.message)?;
+    assert_eq!(
+        sink.sizes,
+        vec![300_000],
+        "binary value complete, not cut to the preview"
+    );
+
+    let mut sink = crate::TestSink::new();
+    sink.fail_after = Some(10);
+    let r = c.stream(DB, MANY, &[Value::Int(5_000_000)], &none, &mut sink);
+    assert!(r.is_err_and(|e| e.message == "disk full"));
+    assert_eq!(first(&rows(&mut c, "SELECT 7", &[])?), vec![Value::Int(7)]);
+
+    let cancel = CancelToken::new();
+    let mut sink = crate::TestSink::new();
+    sink.cancel_after = Some((100, cancel.clone()));
+    let r = c.stream(DB, MANY, &[Value::Int(50_000_000)], &cancel, &mut sink);
+    assert!(r.is_err_and(|e| e.kind == ErrorKind::Cancelled));
+    assert_eq!(first(&rows(&mut c, "SELECT 8", &[])?), vec![Value::Int(8)]);
+
+    // Only the first result set; the rest of the batch is stopped.
+    let mut sink = crate::TestSink::new();
+    let n = c
+        .stream(DB, "SELECT 1 AS a; SELECT 2 AS b", &[], &none, &mut sink)
+        .map_err(|e| e.message)?;
+    assert_eq!((n, sink.columns.clone()), (1, vec!["a".to_string()]));
+    assert_eq!(first(&rows(&mut c, "SELECT 9", &[])?), vec![Value::Int(9)]);
+    Ok(())
+}
+
 #[test]
 fn mssql_connects_with_each_tls_mode_and_says_what_it_checked() -> T {
     let (mut cfg, pass) = need_server!();

@@ -22,6 +22,8 @@ pub struct MemoryDb {
     info: ServerInfo,
     /// T-SQL `SET SHOWPLAN_ALL ON`: queries return their plan instead of rows.
     showplan: bool,
+    /// The database selected last (`execute` with a database, or `USE`).
+    current: String,
 }
 
 impl MemoryDb {
@@ -40,6 +42,7 @@ impl MemoryDb {
             data,
             info,
             showplan: false,
+            current: String::new(),
         })
     }
 
@@ -118,6 +121,19 @@ impl Connection for MemoryDb {
             .collect::<Vec<_>>()
             .join(" ")
             .to_ascii_uppercase();
+        // Like a server: the database stays selected (also by `USE x`) until another is given.
+        if up.starts_with("USE ") {
+            let name = sql.trim().get(4..).unwrap_or("").trim().trim_end_matches(';');
+            let name = name.trim_matches(|c| matches!(c, '`' | '[' | ']' | '"'));
+            self.database(name)?;
+            self.current = name.to_string();
+            return Ok(Outcome::Ok);
+        }
+        if !db.is_empty() {
+            self.current = db.to_string();
+        }
+        let db = self.current.clone();
+        let db = db.as_str();
         // Without a database (like a server connection with none selected) only statements
         // about databases work; the demo accepts them and changes nothing.
         if db.is_empty() {
@@ -137,5 +153,33 @@ impl Connection for MemoryDb {
             return eval::execute(&self.data, self.kind, db, &explain, params, limits, cancel);
         }
         eval::execute(&self.data, self.kind, db, sql, params, limits, cancel)
+    }
+
+    /// The demo has at most [`SCAN_CAP`] rows per table: run the query whole, then hand the
+    /// rows over one by one.
+    fn stream(
+        &mut self,
+        db: &str,
+        sql: &str,
+        params: &[Value],
+        cancel: &CancelToken,
+        sink: &mut dyn crate::RowSink,
+    ) -> Result<u64> {
+        let limits = Limits {
+            max_rows: usize::try_from(SCAN_CAP).unwrap_or(usize::MAX / 2),
+            max_cell_bytes: crate::STREAM_CELL_MAX,
+            timeout_ms: 0,
+        };
+        let Outcome::Rows(rs) = self.execute(db, sql, params, &limits, cancel)? else {
+            return Ok(0);
+        };
+        sink.columns(&rs.columns, &rs.types)?;
+        let mut n = 0;
+        for row in rs.rows {
+            cancel.check()?;
+            sink.row(row)?;
+            n += 1;
+        }
+        Ok(n)
     }
 }

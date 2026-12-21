@@ -33,6 +33,7 @@ CREATE USER 'dbcraft'@'127.0.0.1' IDENTIFIED BY 'dbcraft-test-pw';
 GRANT ALL ON dbcraft_test.* TO 'dbcraft'@'127.0.0.1';
 GRANT SELECT ON dbcraft_other.* TO 'dbcraft'@'127.0.0.1';
 GRANT ALL ON dbcraft_scratch.* TO 'dbcraft'@'127.0.0.1';
+GRANT ALL ON `dbcraft\_dump%`.* TO 'dbcraft'@'127.0.0.1';
 USE dbcraft_test;
 CREATE TABLE customers (
   id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -97,6 +98,7 @@ case "${1:-}" in
       echo "using the running test server (it keeps running)"
       # Servers started before a grant was added get it now (idempotent).
       client -e "GRANT ALL ON dbcraft_scratch.* TO 'dbcraft'@'127.0.0.1'"
+      client -e "GRANT ALL ON \`dbcraft\\_dump%\`.* TO 'dbcraft'@'127.0.0.1'"
     else
       start >/dev/null
       trap stop EXIT

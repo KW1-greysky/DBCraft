@@ -347,21 +347,6 @@ impl DesignTab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JobState {
-    Running,
-    Done,
-    Failed,
-}
-
-pub struct Job {
-    pub label: String,
-    pub detail: String,
-    pub progress: f32,
-    pub speed: f32,
-    pub state: JobState,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnSection {
     General,
     Tls,
@@ -550,6 +535,300 @@ pub enum ExportFormat {
     Sql,
 }
 
+impl ExportFormat {
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Json => "json",
+            Self::Sql => "sql",
+        }
+    }
+}
+
+/// The export dialog: a table (with the data tab's filter and order) or a query result.
+pub struct ExportForm {
+    pub conn: ConnId,
+    pub db: String,
+    pub table: Option<ObjRef>,
+    pub filter: String,
+    pub order: Option<(String, bool)>,
+    /// Query export: the statement, run again on the job's own connection.
+    pub sql: String,
+    pub format: ExportFormat,
+    pub path: String,
+    pub header: bool,
+    pub delimiter: char,
+    pub bom: bool,
+    /// The file exists: the next "Export" overwrites it (after the user saw the warning).
+    pub overwrite: bool,
+    pub error: Option<String>,
+}
+
+impl ExportForm {
+    fn new(conn: ConnId, db: &str, name: &str) -> Self {
+        let file = dbcraft_engine::export::default_dir().join(format!("{name}.csv"));
+        Self {
+            conn,
+            db: db.to_string(),
+            table: None,
+            filter: String::new(),
+            order: None,
+            sql: String::new(),
+            format: ExportFormat::Csv,
+            path: file.display().to_string(),
+            header: true,
+            delimiter: ',',
+            bom: false,
+            overwrite: false,
+            error: None,
+        }
+    }
+
+    /// Engine parameters for `export.run`.
+    pub fn params(&self) -> Json {
+        let mut p = match &self.table {
+            Some(t) => {
+                let mut p = t.params();
+                p["where"] = json!(self.filter);
+                if let Some((col, desc)) = &self.order {
+                    p["orderBy"] = json!(col);
+                    p["desc"] = json!(desc);
+                }
+                p
+            }
+            None => json!({"conn": self.conn, "db": self.db, "sql": self.sql}),
+        };
+        p["path"] = json!(self.path.trim());
+        p["format"] = json!(self.format.ext());
+        p["overwrite"] = json!(self.overwrite);
+        if self.format == ExportFormat::Csv {
+            p["delimiter"] = json!(self.delimiter.to_string());
+            p["header"] = json!(self.header);
+            p["bom"] = json!(self.bom);
+        }
+        p
+    }
+}
+
+/// The "Run SQL file" dialog.
+pub struct RunFileForm {
+    pub conn: ConnId,
+    /// Database to start in (the file may switch with USE).
+    pub db: String,
+    pub path: String,
+    pub continue_on_error: bool,
+    /// Production connections: "I have checked the file".
+    pub checked: bool,
+    pub error: Option<String>,
+}
+
+impl RunFileForm {
+    pub fn new(conn: ConnId, db: &str) -> Self {
+        let mut dir = dbcraft_engine::export::default_dir().display().to_string();
+        dir.push(std::path::MAIN_SEPARATOR);
+        Self {
+            conn,
+            db: db.to_string(),
+            path: dir,
+            continue_on_error: false,
+            checked: false,
+            error: None,
+        }
+    }
+
+    /// Engine parameters for `sqlfile.run`.
+    pub fn params(&self) -> Json {
+        json!({
+            "conn": self.conn,
+            "db": self.db.trim(),
+            "path": self.path.trim(),
+            "continueOnError": self.continue_on_error,
+            "confirmed": self.checked,
+        })
+    }
+}
+
+/// What a dump holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DumpContent {
+    Both,
+    Structure,
+    Data,
+}
+
+/// The "SQL dump" dialog: a database, or one of its tables.
+pub struct DumpForm {
+    pub conn: ConnId,
+    pub db: String,
+    /// The table selected when the dialog opened: (schema, table).
+    pub table: Option<(String, String)>,
+    /// Only that table (else the whole database).
+    pub only_table: bool,
+    pub content: DumpContent,
+    pub drop: bool,
+    pub path: String,
+    /// The file exists: the next "Dump" overwrites it (after the user saw the warning).
+    pub overwrite: bool,
+    pub error: Option<String>,
+}
+
+impl DumpForm {
+    pub fn new(conn: ConnId, db: &str, table: Option<(String, String)>, only_table: bool) -> Self {
+        let mut f = Self {
+            conn,
+            db: db.to_string(),
+            only_table: only_table && table.is_some(),
+            table,
+            content: DumpContent::Both,
+            drop: false,
+            path: String::new(),
+            overwrite: false,
+            error: None,
+        };
+        f.path = f.default_path();
+        f
+    }
+
+    /// `~/Downloads/<db>.sql`, `<db>-<table>.sql` for one table.
+    pub fn default_path(&self) -> String {
+        let name = match (&self.table, self.only_table) {
+            (Some((_, t)), true) => format!("{}-{t}.sql", self.db),
+            _ => format!("{}.sql", self.db),
+        };
+        let name: String = name
+            .chars()
+            .map(|c| if matches!(c, '/' | '\\' | ':') { '_' } else { c })
+            .collect();
+        dbcraft_engine::export::default_dir().join(name).display().to_string()
+    }
+
+    /// Switch between the whole database and the table; a file name not changed by the user
+    /// follows.
+    pub fn set_only_table(&mut self, only: bool) {
+        let was_default = self.path == self.default_path();
+        self.only_table = only && self.table.is_some();
+        if was_default {
+            self.path = self.default_path();
+        }
+        self.overwrite = false;
+    }
+
+    /// Engine parameters for `dump.run`.
+    pub fn params(&self) -> Json {
+        let mut p = json!({
+            "conn": self.conn,
+            "db": self.db,
+            "path": self.path.trim(),
+            "overwrite": self.overwrite,
+            "drop": self.drop,
+            "structure": self.content != DumpContent::Data,
+            "data": self.content != DumpContent::Structure,
+        });
+        if let (Some((schema, table)), true) = (&self.table, self.only_table) {
+            p["schema"] = json!(schema);
+            p["tables"] = json!([table]);
+        }
+        p
+    }
+}
+
+/// What `import.preview` answered: file columns, their target columns, the first rows.
+pub struct ImportPreview {
+    pub delimiter: String,
+    pub source: Vec<String>,
+    /// Target column per file column; `None` = not imported.
+    pub columns: Vec<Option<String>>,
+    pub table_columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub more: bool,
+    /// SQL Server identity column the mapping writes to.
+    pub identity: Option<String>,
+    /// The mapping does not work (unknown column, nothing matches …).
+    pub error: Option<String>,
+}
+
+impl ImportPreview {
+    pub fn from_json(r: &Json) -> Self {
+        let strings = |v: &Json| -> Vec<String> {
+            v.as_array()
+                .map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect())
+                .unwrap_or_default()
+        };
+        Self {
+            delimiter: r["delimiter"].as_str().unwrap_or(",").to_string(),
+            source: strings(&r["source"]),
+            columns: r["columns"]
+                .as_array()
+                .map(|a| a.iter().map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default(),
+            table_columns: strings(&r["tableColumns"]),
+            rows: r["rows"]
+                .as_array()
+                .map(|a| a.iter().map(strings).collect())
+                .unwrap_or_default(),
+            more: r["more"].as_bool().unwrap_or(false),
+            identity: r["identity"].as_str().map(str::to_string),
+            error: r["error"].as_str().map(str::to_string),
+        }
+    }
+}
+
+/// The "Import CSV" dialog for one table.
+pub struct ImportForm {
+    pub table: ObjRef,
+    pub path: String,
+    /// `None` = guess from the first line.
+    pub delimiter: Option<char>,
+    pub header: bool,
+    pub empty_is_null: bool,
+    pub blocks: bool,
+    pub identity_insert: bool,
+    /// Production connections: "I have checked the file and the mapping".
+    pub checked: bool,
+    pub preview: Option<ImportPreview>,
+    /// The user changed the mapping: send it as `columns`.
+    pub mapped: bool,
+    pub error: Option<String>,
+}
+
+impl ImportForm {
+    pub fn new(table: ObjRef) -> Self {
+        let mut dir = dbcraft_engine::export::default_dir().display().to_string();
+        dir.push(std::path::MAIN_SEPARATOR);
+        Self {
+            table,
+            path: dir,
+            delimiter: None,
+            header: true,
+            empty_is_null: true,
+            blocks: false,
+            identity_insert: false,
+            checked: false,
+            preview: None,
+            mapped: false,
+            error: None,
+        }
+    }
+
+    /// Engine parameters for `import.preview` and `import.run`.
+    pub fn params(&self) -> Json {
+        let mut p = self.table.params();
+        p["path"] = json!(self.path.trim());
+        p["delimiter"] = json!(self.delimiter.map_or("auto".to_string(), |c| c.to_string()));
+        p["header"] = json!(self.header);
+        p["emptyIsNull"] = json!(self.empty_is_null);
+        p["blocks"] = json!(self.blocks);
+        p["identityInsert"] = json!(self.identity_insert);
+        p["confirmed"] = json!(self.checked);
+        if self.mapped
+            && let Some(pv) = &self.preview
+        {
+            p["columns"] = json!(pv.columns);
+        }
+        p
+    }
+}
+
 /// What to do after an open transaction was committed or rolled back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AfterTx {
@@ -588,12 +867,11 @@ pub enum Dialog {
         /// "I have checked the statements" (other changes on production connections).
         checked: bool,
     },
-    Export {
-        obj: ObjRef,
-        format: ExportFormat,
-        path: String,
-        header: bool,
-    },
+    Export(Box<ExportForm>),
+    RunFile(Box<RunFileForm>),
+    Dump(Box<DumpForm>),
+    Blob(Box<BlobForm>),
+    Import(Box<ImportForm>),
     About,
     /// The engine needs a password for this connection (`ssh`: for its SSH tunnel).
     Password {
@@ -653,6 +931,70 @@ pub struct ValueEdit {
     pub editable: bool,
     pub nullable: bool,
     pub error: Option<String>,
+    /// The saved row's key (`blob.*`); `None` for new rows and tables without a key.
+    pub key: Option<Json>,
+    /// The column can be written (not generated, row not marked deleted).
+    pub writable: bool,
+}
+
+/// One cell to or from a file (from the value editor).
+pub struct BlobForm {
+    pub obj: ObjRef,
+    pub key: Json,
+    pub column: String,
+    pub ty: String,
+    /// Load a file into the cell (else save the cell to a file).
+    pub load: bool,
+    pub path: String,
+    /// Load: the UPDATE as checked by `blob.load` with `preview`.
+    pub statement: Option<String>,
+    /// Save: the file exists; the next click overwrites it.
+    pub overwrite: bool,
+    /// Production connections: "I have checked the statement".
+    pub checked: bool,
+    pub error: Option<String>,
+}
+
+impl BlobForm {
+    pub fn new(obj: ObjRef, key: Json, column: &str, ty: &str, load: bool) -> Self {
+        let mut dir = dbcraft_engine::export::default_dir().display().to_string();
+        dir.push(std::path::MAIN_SEPARATOR);
+        if !load {
+            let ext = if dbcraft_engine::csvimport::kind(ty) == dbcraft_engine::csvimport::Kind::Text {
+                "txt"
+            } else {
+                "bin"
+            };
+            let name: String = format!("{}-{column}.{ext}", obj.table)
+                .chars()
+                .map(|c| if matches!(c, '/' | '\\' | ':') { '_' } else { c })
+                .collect();
+            dir.push_str(&name);
+        }
+        Self {
+            obj,
+            key,
+            column: column.to_string(),
+            ty: ty.to_string(),
+            load,
+            path: dir,
+            statement: None,
+            overwrite: false,
+            checked: false,
+            error: None,
+        }
+    }
+
+    /// Engine parameters for `blob.save` / `blob.load`.
+    pub fn params(&self) -> Json {
+        let mut p = self.obj.params();
+        p["key"] = self.key.clone();
+        p["column"] = json!(self.column);
+        p["path"] = json!(self.path.trim());
+        p["overwrite"] = json!(self.overwrite);
+        p["confirmed"] = json!(self.checked);
+        p
+    }
 }
 
 /// What happens after the user chose to discard unsaved changes (or when there were none).
@@ -776,10 +1118,11 @@ pub struct App {
     pub sidebar_open: bool,
     pub bottom_open: bool,
     pub bottom_tab: BottomTab,
-    pub jobs: Vec<Job>,
     pub dialog: Option<Dialog>,
     /// Connection dialog put aside while a host key is confirmed (its test hit a new key).
     pub parked_form: Option<Box<ConnForm>>,
+    /// Running `blob.load` jobs: the table whose data tabs reload when it is done.
+    pub blob_loads: HashMap<dbcraft_engine::jobs::JobId, ObjRef>,
     pub palette: Option<Palette>,
     pub notice: Option<(String, f64)>,
     pub now: f64,
@@ -812,6 +1155,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     u("query.explain", "Explain", Some("Ctrl+E")),
     u("query.complete", "Complete name", Some("Ctrl+Space")),
     u("query.save", "Save query…", Some("Ctrl+S")),
+    u("query.export", "Export result…", None),
     u("history.clear", "Clear query history", None),
     u("tx.commit", "Commit", None),
     u("tx.rollback", "Rollback", None),
@@ -830,6 +1174,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     u("table.export", "Export…", None),
     u("table.import", "Import CSV…", None),
     u("table.dump", "SQL dump…", None),
+    u("db.dump", "SQL dump of the database…", None),
     u("table.drop", "Drop table…", None),
     u("design.add", "Add (column, index, key or check)", None),
     u("design.remove", "Remove the selected row", None),
@@ -840,6 +1185,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     u("table.truncate", "Empty table…", None),
     u("db.new", "New database…", None),
     u("db.drop", "Drop database…", None),
+    u("db.runFile", "Run SQL file…", None),
     u("design.save", "Save design…", None),
     u("design.discard", "Discard design changes", None),
     u("tab.close", "Close tab", Some("Ctrl+W")),
@@ -865,6 +1211,8 @@ pub const MENUS: &[(&str, &[&str])] = &[
             "conn.edit",
             "-",
             "query.new",
+            "db.runFile",
+            "db.dump",
             "-",
             "app.settings",
             "-",
@@ -892,6 +1240,7 @@ pub const MENUS: &[(&str, &[&str])] = &[
             "query.runAll",
             "query.stop",
             "query.explain",
+            "query.export",
             "-",
             "tx.commit",
             "tx.rollback",
@@ -953,9 +1302,9 @@ impl App {
             sidebar_open: true,
             bottom_open: false,
             bottom_tab: BottomTab::Jobs,
-            jobs: Vec::new(),
             dialog: None,
             parked_form: None,
+            blob_loads: HashMap::new(),
             palette: None,
             notice: None,
             now: 0.0,
@@ -1090,7 +1439,7 @@ impl App {
             "query.new" => !self.s.conns.is_empty(),
             "query.run" | "query.runAll" | "query.explain" | "query.complete" => query && !running,
             "query.stop" => running,
-            "query.save" => query,
+            "query.save" | "query.export" => query,
             "history.clear" => !self.s.history.is_empty(),
             "tx.commit" | "tx.rollback" => tx && !running,
             "data.refresh" | "data.filter" | "data.prevPage" | "data.nextPage" => data,
@@ -1099,7 +1448,8 @@ impl App {
             "table.open" | "table.design" | "table.newQuery" | "table.export" | "table.import" | "table.dump"
             | "table.drop" | "table.truncate" | "table.rename" => self.current_table().is_some(),
             "table.new" | "db.drop" => self.selected_db().is_some_and(|(c, _, _)| self.s.is_open(c)),
-            "db.new" => sel_conn.is_some_and(|c| self.s.is_open(c)),
+            "db.new" | "db.runFile" => sel_conn.is_some_and(|c| self.s.is_open(c)),
+            "db.dump" => self.dump_target().is_some(),
             "design.add" => {
                 matches!(tab, Some(Tab::Design(d)) if !matches!(d.section, DesignSection::Options | DesignSection::Ddl))
             }
@@ -1325,18 +1675,43 @@ impl App {
                     self.open_query(obj.conn, obj.db.clone(), text);
                 }
             }
-            "table.export" => {
-                if let Some(obj) = self.current_table() {
-                    let path = format!("~/Exports/{}.csv", obj.table);
-                    self.dialog = Some(Dialog::Export {
-                        obj,
-                        format: ExportFormat::Csv,
-                        path,
-                        header: true,
+            "table.export" => self.export_table(),
+            "query.export" => self.export_query(),
+            "db.runFile" => {
+                // The database selected in the tree (or of the active tab), else the connection's.
+                let target = self
+                    .selected_db()
+                    .filter(|(c, _, _)| Some(*c) == self.selected_conn())
+                    .map(|(c, db, _)| (c, db))
+                    .or_else(|| {
+                        self.selected_conn()
+                            .map(|c| (c, self.conn(c).map(|x| x.database.clone()).unwrap_or_default()))
                     });
+                if let Some((conn, db)) = target.filter(|(c, _)| self.s.is_open(*c)) {
+                    self.dialog = Some(Dialog::RunFile(Box::new(RunFileForm::new(conn, &db))));
                 }
             }
-            "table.import" | "table.dump" => self.notify(tr("Not built in yet (planned for M7)")),
+            "table.import" => {
+                if let Some(obj) = self.current_table() {
+                    // The preview needs the table's columns.
+                    if self.s.table(obj.conn, &obj.path()).is_none() {
+                        self.exec("table.describe", obj.params());
+                    }
+                    self.dialog = Some(Dialog::Import(Box::new(ImportForm::new(obj))));
+                }
+            }
+            "table.dump" => {
+                if let Some(obj) = self.current_table() {
+                    let table = Some((obj.schema.clone(), obj.table.clone()));
+                    self.dialog = Some(Dialog::Dump(Box::new(DumpForm::new(obj.conn, &obj.db, table, true))));
+                }
+            }
+            "db.dump" => {
+                if let Some((conn, db)) = self.dump_target() {
+                    let table = self.current_table().map(|o| (o.schema, o.table));
+                    self.dialog = Some(Dialog::Dump(Box::new(DumpForm::new(conn, &db, table, false))));
+                }
+            }
             "table.drop" | "table.truncate" | "table.rename" => {
                 if let Some(obj) = self.current_table() {
                     let op = match id {
@@ -1767,7 +2142,19 @@ impl App {
             editable: keyed && column.generated.is_empty() && !d.deleted.contains(&row),
             nullable: column.nullable,
             error: None,
+            key: None,
+            writable: keyed && column.generated.is_empty() && !d.deleted.contains(&row),
         };
+        if keyed && row < n {
+            let rs_row = d.rows.as_ref().and_then(|rs| rs.rows.get(row));
+            let mut key = serde_json::Map::new();
+            for k in table.key_columns() {
+                if let (Some(c), Some(val)) = (table.columns.get(k), rs_row.and_then(|r| r.get(k))) {
+                    key.insert(c.name.clone(), serde_json::to_value(val).unwrap_or(Json::Null));
+                }
+            }
+            edit.key = Some(Json::Object(key));
+        }
         let mut load_key: Option<Json> = None;
         if row >= n {
             edit.text = d
@@ -1787,17 +2174,7 @@ impl App {
                     edit.blob = Some((*len, head.clone()));
                     edit.editable = false;
                 }
-                _ if crate::grid::is_cut(d, v) => {
-                    // The key of the row, as the engine expects it.
-                    let rs_row = d.rows.as_ref().and_then(|rs| rs.rows.get(row));
-                    let mut key = serde_json::Map::new();
-                    for k in table.key_columns() {
-                        if let (Some(c), Some(val)) = (table.columns.get(k), rs_row.and_then(|r| r.get(k))) {
-                            key.insert(c.name.clone(), serde_json::to_value(val).unwrap_or(Json::Null));
-                        }
-                    }
-                    load_key = Some(Json::Object(key));
-                }
+                _ if crate::grid::is_cut(d, v) => load_key = edit.key.clone(),
                 Value::Null => {}
                 other => edit.text = other.display(),
             }
@@ -2066,20 +2443,68 @@ impl App {
         out
     }
 
-    /// Advance UI-only simulations (export jobs until M7). Returns whether anything runs.
-    pub fn tick_jobs(&mut self, dt: f64) -> bool {
+    /// Advance the UI clock (notices).
+    pub fn advance(&mut self, dt: f64) {
         self.now += dt;
-        let mut busy = false;
-        for job in &mut self.jobs {
-            if job.state == JobState::Running {
-                busy = true;
-                job.progress = (job.progress + job.speed * dt as f32).min(1.0);
-                if job.progress >= 1.0 {
-                    job.state = JobState::Done;
-                }
-            }
+    }
+
+    /// The database a dump is for: selected in the tree (or of the active tab), else the
+    /// connection's default database; the connection must be open.
+    fn dump_target(&self) -> Option<(ConnId, String)> {
+        self.selected_db()
+            .filter(|(c, _, _)| Some(*c) == self.selected_conn())
+            .map(|(c, db, _)| (c, db))
+            .or_else(|| {
+                self.selected_conn()
+                    .map(|c| (c, self.conn(c).map(|x| x.database.clone()).unwrap_or_default()))
+            })
+            .filter(|(c, db)| !db.is_empty() && self.s.is_open(*c))
+    }
+
+    /// Export dialog for the selected table; from its data tab with that tab's filter and order.
+    fn export_table(&mut self) {
+        let Some(obj) = self.current_table() else { return };
+        let mut f = ExportForm::new(obj.conn, &obj.db, &obj.table);
+        if let Some(Tab::Data(d)) = self.active_tab()
+            && d.obj == obj
+        {
+            f.filter = d.applied_filter.clone();
+            f.order = d.sort.and_then(|(c, asc)| {
+                self.s
+                    .table(obj.conn, &obj.path())
+                    .and_then(|t| t.columns.get(c))
+                    .map(|col| (col.name.clone(), !asc))
+            });
         }
-        busy
+        f.table = Some(obj);
+        self.dialog = Some(Dialog::Export(Box::new(f)));
+    }
+
+    /// Export dialog for the selection or the statement at the cursor of the query tab.
+    fn export_query(&mut self) {
+        let Some(Tab::Query(q)) = self.tabs.get(self.active) else {
+            return;
+        };
+        let d = self.dialect(q.conn);
+        let selected = q
+            .selection
+            .filter(|(a, b)| b > a)
+            .and_then(|(a, b)| q.text.get(a..b))
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_string);
+        let sql = selected.or_else(|| {
+            dbcraft_sql::statement_at(&q.text, d, q.cursor).and_then(|s| q.text.get(s.range).map(str::to_string))
+        });
+        let Some(sql) = sql
+            .map(|s| s.trim().trim_end_matches(';').trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            self.notify(tr("No statement at the cursor"));
+            return;
+        };
+        let mut f = ExportForm::new(q.conn, &q.db, "result");
+        f.sql = sql;
+        self.dialog = Some(Dialog::Export(Box::new(f)));
     }
 }
 

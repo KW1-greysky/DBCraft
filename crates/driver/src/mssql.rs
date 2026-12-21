@@ -30,7 +30,7 @@ use tiberius::{AuthMethod, Client, ColumnData, ColumnType, Config, EncryptionLev
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
-use crate::{CancelToken, Connection, DriverError, ErrorKind, Result};
+use crate::{CancelToken, Connection, DriverError, ErrorKind, Result, RowSink};
 
 /// Binary values: how many leading bytes are kept for the hex preview.
 const BYTES_HEAD: usize = 64;
@@ -419,6 +419,11 @@ fn day_1900() -> jiff::civil::Date {
 /// Convert a cell. Exact numbers stay text; money arrives from tiberius as f64 (four decimals,
 /// exact up to about 900 billion) and is shown with its four decimals.
 fn cell(d: &ColumnData<'_>, ty: ColumnType) -> Value {
+    cell_with(d, ty, BYTES_HEAD)
+}
+
+/// [`cell`] keeping up to `head` bytes of binary values (`usize::MAX` = all, for streams).
+fn cell_with(d: &ColumnData<'_>, ty: ColumnType, head: usize) -> Value {
     let bad = || Value::Text("(invalid value)".into());
     match d {
         ColumnData::U8(Some(v)) => Value::Int(i64::from(*v)),
@@ -435,7 +440,7 @@ fn cell(d: &ColumnData<'_>, ty: ColumnType) -> Value {
         ColumnData::Guid(Some(g)) => Value::Text(g.to_string().to_uppercase()),
         ColumnData::Binary(Some(b)) => Value::Bytes {
             len: b.len() as u64,
-            head: b.iter().take(BYTES_HEAD).copied().collect(),
+            head: b.iter().take(head).copied().collect(),
         },
         ColumnData::Numeric(Some(n)) => Value::Dec(decimal_text(n.value(), n.scale())),
         ColumnData::Xml(Some(x)) => Value::Text(x.to_string()),
@@ -1131,6 +1136,126 @@ impl Connection for MsSqlConn {
             self.current_db = text(r, 0);
         }
         list
+    }
+
+    fn stream(
+        &mut self,
+        db: &str,
+        sql: &str,
+        params: &[Value],
+        cancel: &CancelToken,
+        sink: &mut dyn RowSink,
+    ) -> Result<u64> {
+        cancel.check()?;
+        self.use_db(db)?;
+        let params: Vec<ColumnData<'static>> = params.iter().map(param).collect::<Result<_>>()?;
+        let rt = &self.rt;
+        let Some(client) = self.client.as_mut() else {
+            return Err(closed(&self.broken));
+        };
+        let (result, broken) = rt.block_on(async {
+            let (result, attention) = stream_send(client, sql, params, cancel, sink).await;
+            let mut broken = None;
+            if attention {
+                match tokio::time::timeout(Duration::from_secs(10), client.cancel_query()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => broken = Some(e.to_string()),
+                    Err(_) => broken = Some("no answer to the cancel request within 10 s".into()),
+                }
+            }
+            (result, broken)
+        });
+        if let Some(why) = broken {
+            self.client = None;
+            self.broken = Some(why);
+        }
+        result
+    }
+}
+
+/// Send a query and hand its first result set to `sink`. Returns the result and whether the
+/// server must be asked to stop the rest (cancel, sink error, further result sets).
+async fn stream_send(
+    client: &mut Cl,
+    text: &str,
+    params: Vec<ColumnData<'static>>,
+    cancel: &CancelToken,
+    sink: &mut dyn RowSink,
+) -> (Result<u64>, bool) {
+    let cancelled = || err(ErrorKind::Cancelled, "cancelled");
+    let watch = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            if cancel.is_cancelled() {
+                return;
+            }
+        }
+    };
+    tokio::pin!(watch);
+    let request = async {
+        if params.is_empty() {
+            client.simple_query(text).await
+        } else {
+            let mut q = Query::new(text);
+            for p in params {
+                q.bind(p);
+            }
+            q.query(client).await
+        }
+    };
+    let started = tokio::select! {
+        biased;
+        () = watch.as_mut() => return (Err(cancelled()), true),
+        r = request => r,
+    };
+    let mut stream = match started {
+        Ok(s) => s,
+        Err(e) => return (Err(map_err(e)), false),
+    };
+    let mut current: Option<(Vec<String>, Vec<ColumnType>)> = None;
+    let mut n = 0u64;
+    loop {
+        let item = tokio::select! {
+            biased;
+            () = watch.as_mut() => return (Err(cancelled()), true),
+            item = stream.next() => item,
+        };
+        match item {
+            None => return (Ok(n), false),
+            Some(Err(e)) => return (Err(map_err(e)), false),
+            Some(Ok(QueryItem::Metadata(meta))) => {
+                if current.is_some() {
+                    // Only the first result set is wanted.
+                    return (Ok(n), true);
+                }
+                let names: Vec<String> = meta.columns().iter().map(|c| c.name().to_string()).collect();
+                let types: Vec<ColumnType> = meta.columns().iter().map(|c| c.column_type()).collect();
+                let type_names: Vec<String> = types.iter().map(|t| type_name(*t).to_string()).collect();
+                if let Err(e) = sink.columns(&names, &type_names) {
+                    return (Err(e), true);
+                }
+                current = Some((names, types));
+            }
+            Some(Ok(QueryItem::Row(row))) => {
+                let Some((names, types)) = current.as_ref() else {
+                    continue;
+                };
+                let mut vals = Vec::with_capacity(types.len());
+                for (i, ((_, d), ty)) in row.cells().zip(types.iter()).enumerate() {
+                    let v = cell_with(d, *ty, usize::MAX);
+                    let size = crate::value_size(&v);
+                    if size > crate::STREAM_CELL_MAX {
+                        let name = names.get(i).map_or("", String::as_str);
+                        return (Err(crate::cell_too_large(name, size)), true);
+                    }
+                    vals.push(v);
+                }
+                if let Err(e) = sink.row(vals) {
+                    return (Err(e), true);
+                }
+                n += 1;
+            }
+        }
     }
 }
 

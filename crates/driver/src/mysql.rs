@@ -22,7 +22,7 @@ use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Column, Conn, Opts, OptsBuilder, Params, Row, SslOpts};
 
-use crate::{CancelToken, Connection, DriverError, ErrorKind, Result};
+use crate::{CancelToken, Connection, DriverError, ErrorKind, Result, RowSink};
 
 /// Binary values: how many leading bytes are kept for the hex preview.
 const BYTES_HEAD: usize = 64;
@@ -256,6 +256,11 @@ fn is_null(row: &Row, i: usize) -> bool {
 
 /// Convert a result cell; text-protocol values arrive as bytes and are typed by the column.
 fn cell(v: mysql_async::Value, col: &Column) -> Value {
+    cell_with(v, col, BYTES_HEAD)
+}
+
+/// [`cell`] keeping up to `head` bytes of binary values (`usize::MAX` = all, for streams).
+fn cell_with(v: mysql_async::Value, col: &Column, head: usize) -> Value {
     use mysql_async::Value as M;
     let ty = col.column_type();
     let unsigned = col.flags().contains(ColumnFlags::UNSIGNED_FLAG);
@@ -321,10 +326,12 @@ fn cell(v: mysql_async::Value, col: &Column) -> Value {
                     Value::Int(i64::try_from(n).unwrap_or(i64::MAX))
                 }
                 ColumnType::MYSQL_TYPE_JSON => Value::Text(as_text()),
-                _ if binary => Value::Bytes {
-                    len: b.len() as u64,
-                    head: b.iter().take(BYTES_HEAD).copied().collect(),
-                },
+                _ if binary => {
+                    let len = b.len() as u64;
+                    let mut b = b;
+                    b.truncate(head);
+                    Value::Bytes { len, head: b }
+                }
                 _ => Value::Text(as_text()),
             }
         }
@@ -435,6 +442,62 @@ async fn read_result<P: mysql_async::prelude::Protocol>(
     }
     let _ = res.drop_result().await;
     Ok(Outcome::Rows(rs))
+}
+
+/// Hand the first result set to `sink` row by row (complete values). A sink error or a value
+/// above [`crate::STREAM_CELL_MAX`] sets `stop` (the watcher sends KILL QUERY), the rest is
+/// drained and that error returned. Further result sets are dropped.
+async fn stream_result<P: mysql_async::prelude::Protocol>(
+    mut res: mysql_async::QueryResult<'_, '_, P>,
+    stop: &AtomicBool,
+    sink: &mut dyn RowSink,
+) -> Result<u64> {
+    let Some(cols) = res.columns().filter(|c| !c.is_empty()) else {
+        res.drop_result().await.map_err(map_err)?;
+        return Ok(0);
+    };
+    let names: Vec<String> = cols.iter().map(|c| c.name_str().into_owned()).collect();
+    let types: Vec<String> = cols.iter().map(type_name).collect();
+    let mut failed: Option<DriverError> = sink.columns(&names, &types).err();
+    if failed.is_some() {
+        stop.store(true, Ordering::SeqCst);
+    }
+    let mut n = 0u64;
+    loop {
+        let next = match res.next().await {
+            Ok(r) => r,
+            Err(_) if stop.load(Ordering::SeqCst) && failed.is_some() => break,
+            Err(e) => return Err(map_err(e)),
+        };
+        let Some(row) = next else { break };
+        if failed.is_some() {
+            continue; // drain until the server stops
+        }
+        let mut out: Vec<Value> = Vec::with_capacity(cols.len());
+        for (i, (v, c)) in row.unwrap().into_iter().zip(cols.iter()).enumerate() {
+            let v = cell_with(v, c, usize::MAX);
+            let size = crate::value_size(&v);
+            if size > crate::STREAM_CELL_MAX {
+                failed = Some(crate::cell_too_large(names.get(i).map_or("", String::as_str), size));
+                break;
+            }
+            out.push(v);
+        }
+        if failed.is_none() {
+            match sink.row(out) {
+                Ok(()) => n += 1,
+                Err(e) => failed = Some(e),
+            }
+        }
+        if failed.is_some() {
+            stop.store(true, Ordering::SeqCst);
+        }
+    }
+    let _ = res.drop_result().await;
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(n),
+    }
 }
 
 /// Watches a running statement: on cancel or time-out it sends KILL QUERY on a second
@@ -771,6 +834,46 @@ impl Connection for MySqlConn {
                 }
             }
         }
+    }
+
+    fn stream(
+        &mut self,
+        db: &str,
+        sql: &str,
+        params: &[Value],
+        cancel: &CancelToken,
+        sink: &mut dyn RowSink,
+    ) -> Result<u64> {
+        cancel.check()?;
+        self.use_db(db)?;
+        let params: Vec<mysql_async::Value> = params.iter().map(param).collect::<Result<_>>()?;
+        let opts = self.opts.clone();
+        let rt = &self.rt;
+        let conn = self
+            .conn
+            .as_mut()
+            .ok_or_else(|| err(ErrorKind::Connect, "The connection is closed"))?;
+        let id = conn.id();
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let fut = async {
+            let watcher = tokio::spawn(watch(opts, id, cancel.clone(), stop.clone(), done.clone(), 0));
+            let result = if params.is_empty() {
+                match conn.query_iter(sql).await {
+                    Ok(res) => stream_result(res, &stop, sink).await,
+                    Err(e) => Err(map_err(e)),
+                }
+            } else {
+                match conn.exec_iter(sql, Params::Positional(params)).await {
+                    Ok(res) => stream_result(res, &stop, sink).await,
+                    Err(e) => Err(map_err(e)),
+                }
+            };
+            done.store(true, Ordering::SeqCst);
+            let _ = watcher.await;
+            result
+        };
+        rt.block_on(fut)
     }
 }
 

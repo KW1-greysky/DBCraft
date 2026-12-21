@@ -12,8 +12,8 @@ use dbcraft_i18n::{tr, trf};
 use serde_json::{Value as Json, json};
 
 use crate::app::{
-    App, BottomTab, ConnForm, ConnSection, DesignSection, Dialog, Follow, Job, JobState, MsgKind, ObjRef, Palette,
-    QResult, StructOp, Tab,
+    App, BottomTab, ConnForm, ConnSection, DesignSection, Dialog, Follow, MsgKind, ObjRef, Palette, QResult, StructOp,
+    Tab,
 };
 
 impl App {
@@ -384,6 +384,30 @@ impl App {
                 }
                 Event::NeedPassword(_) | Event::VaultLocked(_) => {}
                 Event::RequestDone(req) => self.request_done(req),
+                Event::JobDone(id) => {
+                    use dbcraft_engine::jobs::JobState;
+                    // A file loaded into a cell: tabs of that table without changes show it.
+                    if let Some(obj) = self.blob_loads.remove(&id)
+                        && self.s.jobs.get(id).is_some_and(|j| j.state == JobState::Done)
+                    {
+                        for tab in &mut self.tabs {
+                            if let Tab::Data(d) = tab
+                                && d.obj == obj
+                                && d.pending() == 0
+                            {
+                                d.reload();
+                            }
+                        }
+                    }
+                    if let Some(j) = self.s.jobs.get(id) {
+                        let text = match &j.state {
+                            JobState::Done => format!("{}: {}", j.label, j.summary),
+                            JobState::Failed(e) => format!("{}: {e}", j.label),
+                            _ => trf("{job}: cancelled", &[("job", &j.label)]),
+                        };
+                        self.notify(text);
+                    }
+                }
             }
         }
     }
@@ -914,6 +938,16 @@ impl App {
                     v.text = "{\"de\": \"Wanderschuh\", \"en\": \"Hiking shoe\", \"sizes\": [38, 39, 40]}".into();
                 }
             }
+            // Connection 1 is production: the checked UPDATE and the confirmation.
+            "blobload" => {
+                let obj = ObjRef::new(1, "shop", "", "products");
+                self.open_data(obj.clone());
+                self.pump();
+                let mut f = crate::app::BlobForm::new(obj, serde_json::json!({"id": 7}), "image", "mediumblob", true);
+                f.path = "~/Downloads/wanderschuh.png".into();
+                f.statement = Some("UPDATE `products` SET `image` = <wanderschuh.png, 1.2 MB> WHERE `id` = 7".into());
+                self.dialog = Some(Dialog::Blob(Box::new(f)));
+            }
             "newdb" => {
                 self.structure(StructOp::NewDb {
                     conn: 2,
@@ -1028,6 +1062,61 @@ impl App {
                 });
             }
             "export" => self.run("table.export"),
+            "dump" => {
+                self.expanded
+                    .extend(["c/1/shop".to_string(), "c/1/shop//tables".into()]);
+                self.tree_sel = Some(App::table_key(&ObjRef::new(1, "shop", "", "orders")));
+                self.run("db.dump");
+            }
+            // Connection 1 is production: the dialog asks for the check.
+            "runfile" => {
+                let mut f = crate::app::RunFileForm::new(1, "shop");
+                f.path = "~/Downloads/migration-2026-12.sql".into();
+                self.dialog = Some(Dialog::RunFile(Box::new(f)));
+            }
+            // Connection 3 is production SQL Server: identity question and the check.
+            "import" => {
+                let mut f = crate::app::ImportForm::new(crate::app::ObjRef::new(3, "ErpShop", "dbo", "orders"));
+                f.path = "~/Downloads/bestellungen.csv".into();
+                let rows: Vec<Vec<String>> = (0..12)
+                    .map(|i| {
+                        vec![
+                            (1001 + i).to_string(),
+                            (40 + i * 7).to_string(),
+                            ["paid", "new", "shipped"][i % 3].to_string(),
+                            format!("{}.{:02}", 19 + i * 13, (i * 37) % 100),
+                            if i % 4 == 0 {
+                                String::new()
+                            } else {
+                                format!("Lieferung {}", i + 1)
+                            },
+                            format!("2026-12-{:02}", 1 + i),
+                        ]
+                    })
+                    .collect();
+                f.preview = Some(crate::app::ImportPreview {
+                    delimiter: ";".into(),
+                    source: ["id", "customer_id", "status", "total", "note", "Bestelldatum"]
+                        .map(String::from)
+                        .to_vec(),
+                    columns: vec![
+                        Some("id".into()),
+                        Some("customer_id".into()),
+                        Some("status".into()),
+                        Some("total".into()),
+                        Some("note".into()),
+                        None,
+                    ],
+                    table_columns: ["id", "customer_id", "status", "total", "note", "created_at"]
+                        .map(String::from)
+                        .to_vec(),
+                    rows,
+                    more: true,
+                    identity: Some("id".into()),
+                    error: None,
+                });
+                self.dialog = Some(Dialog::Import(Box::new(f)));
+            }
             "jobs" => {
                 self.seed_jobs();
                 self.show_bottom(BottomTab::Jobs);
@@ -1131,32 +1220,69 @@ impl App {
         }
     }
 
+    /// Job list entries for the screenshot scene (display only; nothing runs).
     fn seed_jobs(&mut self) {
-        self.jobs = vec![
-            Job {
-                label: trf("Export {table} to CSV", &[("table", "shop.orders")]),
-                detail: tr("~/Exports/orders.csv (simulated until M7)").into(),
-                progress: 0.62,
-                speed: 0.0,
-                state: JobState::Running,
-            },
-            Job {
-                label: trf("SQL dump of {db}", &[("db", "shop")]),
-                detail: tr("~/Backups/shop-2026-12-15.sql (simulated until M7)").into(),
-                progress: 1.0,
-                speed: 0.0,
-                state: JobState::Done,
-            },
-            Job {
-                label: trf(
-                    "Import {file} into {table}",
-                    &[("file", "kunden.csv"), ("table", "customers")],
-                ),
-                detail: tr("Row 214: duplicate entry for uq_customers_email. Rolled back.").into(),
-                progress: 0.31,
-                speed: 0.0,
-                state: JobState::Failed,
-            },
-        ];
+        use dbcraft_engine::jobs::{JobInfo, JobState, Progress};
+        let job = |id: u64, kind: &'static str, label: String, path: &str, state: JobState| JobInfo {
+            id,
+            conn: 2,
+            kind,
+            label,
+            path: path.into(),
+            state,
+            progress: Progress::default(),
+            summary: String::new(),
+            error_log: String::new(),
+            started: None,
+            ended: None,
+            ms: 0,
+        };
+        let mut dump = job(
+            901,
+            "dump",
+            trf("SQL dump of {db}", &[("db", "shop")]),
+            "~/Downloads/shop-2026-12-19.sql",
+            JobState::Done,
+        );
+        dump.summary = trf("{rows} rows, {size}", &[("rows", "48210"), ("size", "12.4 MB")]);
+        let failed = job(
+            902,
+            "import",
+            trf("Import into {table}", &[("table", "shop.customers")]),
+            "~/Downloads/kunden.csv",
+            JobState::Failed(format!(
+                "{}: Duplicate entry 'a@example.com' for key 'uq_customers_email'. {}",
+                trf("Lines {from}-{to}", &[("from", "2"), ("to", "1841")]),
+                tr("Nothing was imported (rolled back).")
+            )),
+        );
+        let mut running = job(
+            903,
+            "export",
+            trf("Export {table}", &[("table", "shop.orders")]),
+            "~/Downloads/orders.csv",
+            JobState::Running,
+        );
+        running.progress = Progress {
+            rows: 62_000,
+            bytes: 5_400_000,
+            total_rows: Some(100_000),
+            ..Progress::default()
+        };
+        let mut script = job(
+            904,
+            "sqlfile",
+            trf("Run {file}", &[("file", "migration.sql")]),
+            "~/Downloads/migration.sql",
+            JobState::Done,
+        );
+        script.summary = format!(
+            "{} · {}",
+            trf("{n} statements, {rows} rows changed", &[("n", "214"), ("rows", "1830")]),
+            trf("{n} failed", &[("n", "2")])
+        );
+        script.progress.errors = 2;
+        script.error_log = "~/Downloads/migration.sql.errors.log".into();
+        self.s.jobs.list = vec![dump, failed, script, running];
     }
 }

@@ -450,6 +450,15 @@ pub fn create_statements(t: &TableInfo, d: Dialect) -> Vec<String> {
     out
 }
 
+/// `ALTER TABLE … ADD CONSTRAINT … FOREIGN KEY …` (dumps add keys after the data).
+pub fn add_foreign_key(t: &TableInfo, fk: &ForeignKeyInfo, d: Dialect) -> String {
+    format!(
+        "ALTER TABLE {} ADD {}",
+        table_name(&t.path, d),
+        fk_def(fk, d, &t.path.schema)
+    )
+}
+
 /// CREATE TABLE as one text (DDL view, demo database).
 pub fn create_table(t: &TableInfo, d: Dialect) -> String {
     let mut s = create_statements(t, d).join(";\n\n");

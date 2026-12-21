@@ -4,16 +4,33 @@
 //! comes back as a request result in [`Session::tick`]. Commands (`cmd.rs`) are the only way
 //! to change the state, so every client can do the same things.
 
+pub mod blob;
 pub mod cmd;
+pub mod csvimport;
 pub mod demo;
+pub mod dump;
+pub mod export;
+pub mod jobs;
 pub mod known_hosts;
 mod passwords;
+pub mod sqlfile;
 pub mod store;
+pub mod textfile;
 pub mod vault;
 mod worker;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_blob;
+#[cfg(test)]
+mod tests_dump;
+#[cfg(test)]
+mod tests_import;
+#[cfg(test)]
+mod tests_jobs;
+#[cfg(test)]
+mod tests_sqlfile;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -116,6 +133,8 @@ pub enum Event {
     ConnectFailed(ConnId, String),
     Disconnected(ConnId),
     RequestDone(u64),
+    /// A job (export, import, dump, SQL file) ended: see `Session::jobs`.
+    JobDone(jobs::JobId),
     /// No saved password: ask the user, then `conn.connect` with `password`.
     NeedPassword(ConnId),
     /// The password is in the vault, which is locked: ask for the master password.
@@ -233,6 +252,8 @@ pub struct Session {
     testers: HashMap<u64, Worker>,
     /// Saved queries (queries.json).
     pub saved: Vec<store::SavedQuery>,
+    /// Export, import, dump and SQL file jobs (job panel).
+    pub jobs: jobs::Jobs,
     /// History changed since it was last written; written at most once a second.
     history_dirty: bool,
     history_saved: Instant,
@@ -276,6 +297,7 @@ impl Session {
             ssh_seen: HashMap::new(),
             testers: HashMap::new(),
             saved: Vec::new(),
+            jobs: jobs::Jobs::default(),
             history_dirty: false,
             history_saved: Instant::now(),
             next_req: 1,
@@ -788,8 +810,48 @@ impl Session {
         }
     }
 
+    /// Queue a job on its own server connection (same password and SSH access as the main
+    /// connection). Refused when a password would have to be asked first.
+    pub(crate) fn start_job(&mut self, conn: ConnId, job: jobs::NewJob) -> Result<jobs::JobId> {
+        let Some(cfg) = self.conn(conn).cloned() else {
+            return err(dbcraft_i18n::tr("Unknown connection"));
+        };
+        let (secret, ssh) = match self.secret(&cfg).and_then(|s| self.ssh_access(&cfg).map(|a| (s, a))) {
+            Ok(v) => v,
+            Err(e) => {
+                // Ask the user like a connect does; the job can be started again afterwards.
+                self.events.push(e);
+                return err(dbcraft_i18n::tr("A password is needed first"));
+            }
+        };
+        self.log(conn, LogKind::Info, format!("Job queued: {} ({})", job.label, job.path));
+        let id = self.jobs.add(&cfg, secret, ssh, job);
+        self.tick_jobs();
+        Ok(id)
+    }
+
+    fn tick_jobs(&mut self) {
+        for id in self.jobs.tick() {
+            if let Some(j) = self.jobs.get(id).cloned() {
+                let (kind, text) = match &j.state {
+                    // Done, but some statements or rows failed (logged, the job went on).
+                    jobs::JobState::Done if j.progress.errors > 0 => (
+                        LogKind::Error,
+                        format!("Job done with errors: {} — {}", j.label, j.summary),
+                    ),
+                    jobs::JobState::Done => (LogKind::Info, format!("Job done: {} — {}", j.label, j.summary)),
+                    jobs::JobState::Failed(e) => (LogKind::Error, format!("Job failed: {} — {e}", j.label)),
+                    _ => (LogKind::Info, format!("Job cancelled: {}", j.label)),
+                };
+                self.log(j.conn, kind, text);
+            }
+            self.events.push(Event::JobDone(id));
+        }
+    }
+
     pub fn tick(&mut self) -> bool {
         self.flush_history(false);
+        self.tick_jobs();
         let tests: Vec<u64> = self.testers.keys().copied().collect();
         for req in tests {
             let Some(w) = self.testers.get(&req) else { continue };
@@ -870,7 +932,10 @@ impl Session {
                 }
             }
         }
-        self.pending() > 0 || self.state.values().any(|s| *s == ConnState::Connecting) || !self.testers.is_empty()
+        self.pending() > 0
+            || self.state.values().any(|s| *s == ConnState::Connecting)
+            || !self.testers.is_empty()
+            || self.jobs.busy()
     }
 
     fn answer(&mut self, conn: ConnId, req: u64, a: Answer) {

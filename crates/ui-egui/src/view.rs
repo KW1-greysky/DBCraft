@@ -7,12 +7,13 @@ use egui::{
     RichText, Sense, Stroke, TextEdit, Ui, pos2, vec2,
 };
 
-use crate::app::{App, BottomTab, JobState, MENUS, ObjRef, Tab, UI_COMMANDS, command_meta};
+use crate::app::{App, BottomTab, MENUS, ObjRef, Tab, UI_COMMANDS, command_meta};
 use crate::icons::{self, Icon};
 use crate::theme::{ThemeMode, Tokens};
 use crate::widgets;
 use dbcraft_core::{AgentAccess, ConnId, DbKind, Mark};
 use dbcraft_engine::{ConnState, LogKind};
+use serde_json::json;
 
 const TAB_H: f32 = 34.0;
 const TREE_ROW_H: f32 = 24.0;
@@ -79,7 +80,8 @@ impl App {
         let t = Tokens::for_theme(ui.ctx().theme());
         let dt = f64::from(ui.input(|i| i.stable_dt).min(0.1));
         let busy = self.update();
-        if self.tick_jobs(dt) || busy {
+        self.advance(dt);
+        if busy {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
         }
         if let Some((_, until)) = &self.notice {
@@ -349,7 +351,7 @@ impl App {
             let items: [(Icon, &str, &'static str); 3] = [
                 (Icon::Download, tr("Export"), "table.export"),
                 (Icon::Upload, tr("Import"), "table.import"),
-                (Icon::Database, tr("Dump"), "table.dump"),
+                (Icon::Database, tr("Dump"), "db.dump"),
             ];
             for (icon, label, id) in items {
                 if icons::tool(ui, t, icon, label, self.enabled(id)).clicked() {
@@ -923,7 +925,7 @@ impl App {
                         ui.close();
                     }
                     ui.separator();
-                    for id in ["table.new", "db.new", "-", "db.drop"] {
+                    for id in ["db.runFile", "db.dump", "-", "table.new", "db.new", "-", "db.drop"] {
                         if id == "-" {
                             ui.separator();
                         } else if let Some((label, _)) = command_meta(id)
@@ -933,10 +935,6 @@ impl App {
                             ui.close();
                         }
                     }
-                    ui.separator();
-                    // Not built yet: shown, but disabled and saying when it comes.
-                    ui.add_enabled(false, egui::Button::new(tr("SQL dump…")))
-                        .on_disabled_hover_text(tr("Comes with import and export (M7)"));
                     ui.separator();
                     if ui.button(tr("Copy name")).clicked() {
                         ui.ctx().copy_text(db.clone());
@@ -951,6 +949,7 @@ impl App {
                     let ids: &[&'static str] = if online {
                         &[
                             "query.new",
+                            "db.runFile",
                             "db.new",
                             "-",
                             "conn.edit",
@@ -1169,7 +1168,7 @@ impl App {
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let running = self.jobs.iter().filter(|j| j.state == JobState::Running).count();
+                        let running = self.s.jobs.active();
                         let jobs_label = if running > 0 {
                             trf("Jobs ({n})", &[("n", &running.to_string())])
                         } else {
@@ -1207,20 +1206,27 @@ impl App {
     }
 
     fn jobs_list(&mut self, ui: &mut Ui, t: &Tokens) {
-        if self.jobs.is_empty() {
+        use dbcraft_engine::jobs::JobState;
+        if self.s.jobs.list.is_empty() {
             ui.label(widgets::muted(
                 t,
                 tr("No jobs. Exports, imports and dumps run here with progress."),
             ));
             return;
         }
+        let mut cancel = None;
         let mut remove = None;
-        for (i, j) in self.jobs.iter().enumerate() {
+        // Newest first.
+        for j in self.s.jobs.list.iter().rev() {
             ui.horizontal(|ui| {
-                let (icon, col, state) = match j.state {
+                let (icon, col, state) = match &j.state {
+                    JobState::Queued => (Icon::Refresh, t.text_muted, tr("waiting")),
                     JobState::Running => (Icon::Refresh, t.accent, tr("running")),
+                    // Went on after errors: finished, but not a success.
+                    JobState::Done if j.progress.errors > 0 => (Icon::Warning, t.warning, tr("done with errors")),
                     JobState::Done => (Icon::Check, t.success, tr("done")),
-                    JobState::Failed => (Icon::Warning, t.danger, tr("failed")),
+                    JobState::Failed(_) => (Icon::Warning, t.danger, tr("failed")),
+                    JobState::Cancelled => (Icon::Close, t.text_muted, tr("cancelled")),
                 };
                 icons::show(ui, icon, 16.0, col);
                 ui.vertical(|ui| {
@@ -1229,25 +1235,70 @@ impl App {
                         ui.label(RichText::new(&j.label).strong());
                         widgets::badge(ui, t, state, col);
                     });
-                    ui.label(widgets::muted(t, &j.detail).size(12.0));
+                    let p = &j.progress;
+                    let detail = match &j.state {
+                        JobState::Failed(e) => e.clone(),
+                        JobState::Done => format!("{} · {}", j.path, j.summary),
+                        JobState::Running => {
+                            let size = dbcraft_engine::export::human_bytes(p.bytes);
+                            let mut d = if j.kind == "sqlfile" || j.kind == "import" {
+                                let total = dbcraft_engine::export::human_bytes(p.total_bytes.unwrap_or(0));
+                                let args = [("n", p.rows.to_string()), ("size", size), ("total", total)];
+                                let args: Vec<(&str, &str)> = args.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                                let mut d = if j.kind == "import" {
+                                    trf("{n} rows, {size} of {total}", &args)
+                                } else {
+                                    trf("{n} statements, {size} of {total}", &args)
+                                };
+                                if p.errors > 0 {
+                                    d = format!("{d}, {}", trf("{n} failed", &[("n", &p.errors.to_string())]));
+                                }
+                                d
+                            } else {
+                                trf("{rows} rows, {size}", &[("rows", &p.rows.to_string()), ("size", &size)])
+                            };
+                            if !p.step.is_empty() {
+                                d = format!("{} · {d}", p.step);
+                            }
+                            format!("{} · {d}", j.path)
+                        }
+                        _ => j.path.clone(),
+                    };
+                    let detail = if j.error_log.is_empty() {
+                        detail
+                    } else {
+                        format!("{detail} · {}", trf("errors: {path}", &[("path", &j.error_log)]))
+                    };
+                    ui.add(egui::Label::new(widgets::muted(t, detail).size(12.0)).wrap());
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let tip = if j.state == JobState::Running {
-                        tr("Cancel")
-                    } else {
-                        tr("Remove")
-                    };
-                    if icons::button(ui, t, Icon::Close, tip).clicked() {
-                        remove = Some(i);
+                    if j.state.is_active() {
+                        if icons::button(ui, t, Icon::Close, tr("Cancel")).clicked() {
+                            cancel = Some(j.id);
+                        }
+                    } else if icons::button(ui, t, Icon::Close, tr("Remove")).clicked() {
+                        remove = Some(j.id);
                     }
-                    ui.label(widgets::muted(t, format!("{:.0} %", j.progress * 100.0)));
-                    widgets::progress(ui, t, 180.0, j.progress, col);
+                    if j.state == JobState::Running {
+                        match j.progress.fraction() {
+                            Some(f) => {
+                                ui.label(widgets::muted(t, format!("{:.0} %", f * 100.0)));
+                                widgets::progress(ui, t, 180.0, f, col);
+                            }
+                            None => {
+                                ui.add(egui::Spinner::new().size(14.0));
+                            }
+                        }
+                    }
                 });
             });
             ui.add_space(6.0);
         }
-        if let Some(i) = remove {
-            self.jobs.remove(i);
+        if let Some(id) = cancel {
+            self.exec("job.cancel", json!({ "job": id }));
+        }
+        if let Some(id) = remove {
+            self.exec("job.remove", json!({ "job": id }));
         }
     }
 

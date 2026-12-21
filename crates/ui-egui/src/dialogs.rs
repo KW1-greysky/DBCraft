@@ -8,7 +8,10 @@ use dbcraft_core::{AgentAccess, Mark, SshAuth, TlsMode};
 use dbcraft_sql::Dialect;
 use serde_json::{Value as Json, json};
 
-use crate::app::{AfterTx, App, ConnForm, ConnSection, Dialog, ExportFormat, Follow, Job, JobState, StructOp, Tab};
+use crate::app::{
+    AfterTx, App, BlobForm, ConnForm, ConnSection, Dialog, DumpContent, DumpForm, ExportForm, ExportFormat, Follow,
+    ImportForm, ImportPreview, RunFileForm, StructOp, Tab,
+};
 use crate::editor::sql_view;
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
@@ -82,8 +85,16 @@ impl App {
                 self.unsaved_dialog(ui, t, &d)
             } else if let Dialog::Value(v) = &mut d {
                 self.value_dialog(ui, t, v)
-            } else if matches!(d, Dialog::Export { .. }) {
-                self.export_dialog(ui, t, &mut d)
+            } else if let Dialog::Export(f) = &mut d {
+                self.export_dialog(ui, t, f)
+            } else if let Dialog::RunFile(f) = &mut d {
+                self.run_file_dialog(ui, t, f)
+            } else if let Dialog::Dump(f) = &mut d {
+                self.dump_dialog(ui, t, f)
+            } else if let Dialog::Blob(f) = &mut d {
+                self.blob_dialog(ui, t, f)
+            } else if let Dialog::Import(f) = &mut d {
+                self.import_dialog(ui, t, f)
             } else if matches!(d, Dialog::About) {
                 about(ui, t)
             } else if matches!(d, Dialog::Password { .. }) {
@@ -1251,13 +1262,6 @@ impl App {
             if (head.len() as u64) < *len {
                 ui.label(widgets::muted(t, tr("Only the beginning is shown.")).size(12.0));
             }
-            ui.label(
-                widgets::muted(
-                    t,
-                    tr("Loading and saving binary content as files comes with import and export (M7)."),
-                )
-                .size(12.0),
-            );
         } else {
             let json = v.ty.to_ascii_lowercase().contains("json")
                 || matches!(v.text.trim_start().chars().next(), Some('{' | '['));
@@ -1297,6 +1301,43 @@ impl App {
                 )
                 .size(11.5),
             );
+        }
+        // Content to or from a file: saved rows of keyed tables, binary and text columns.
+        use dbcraft_engine::csvimport::{Kind, kind};
+        let file_kind = matches!(kind(&v.ty), Kind::Binary | Kind::Text);
+        if let (Some(key), true, None) = (v.key.clone(), file_kind, v.req) {
+            let pending_cell =
+                matches!(self.tabs.get(v.tab), Some(Tab::Data(d)) if d.edits.contains_key(&(v.row, v.col)));
+            let obj = match self.tabs.get(v.tab) {
+                Some(Tab::Data(d)) => Some(d.obj.clone()),
+                _ => None,
+            };
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let has_value = v.blob.is_some() || !v.text.is_empty();
+                let save = ui.add_enabled(has_value && !pending_cell, egui::Button::new(tr("Save to file…")));
+                let load = ui
+                    .add_enabled(v.writable && !pending_cell, egui::Button::new(tr("Load from file…")))
+                    .on_disabled_hover_text(if pending_cell {
+                        tr("Apply or discard the change of this cell first")
+                    } else {
+                        tr("This cell cannot be written")
+                    });
+                if let Some(obj) = obj {
+                    let pick = if save.clicked() {
+                        Some(false)
+                    } else if load.clicked() {
+                        Some(true)
+                    } else {
+                        None
+                    };
+                    if let Some(is_load) = pick {
+                        let f = BlobForm::new(obj, key, &v.column, &v.ty, is_load);
+                        self.dialog = Some(Dialog::Blob(Box::new(f)));
+                        out = Outcome::Close;
+                    }
+                }
+            });
         }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
@@ -1556,74 +1597,102 @@ impl App {
         out
     }
 
-    fn export_dialog(&mut self, ui: &mut Ui, t: &Tokens, d: &mut Dialog) -> Outcome {
-        let Dialog::Export {
-            obj,
-            format,
-            path,
-            header: with_header,
-        } = d
-        else {
-            return Outcome::Close;
-        };
+    fn export_dialog(&mut self, ui: &mut Ui, t: &Tokens, f: &mut ExportForm) -> Outcome {
         ui.set_width(W_MEDIUM);
-        header(
-            ui,
-            t,
-            Icon::Download,
-            t.accent,
-            &trf("Export {table}", &[("table", &obj.qualified())]),
-        );
+        let title = match &f.table {
+            Some(obj) => trf("Export {table}", &[("table", &obj.qualified())]),
+            None => tr("Export query result").to_string(),
+        };
+        header(ui, t, Icon::Download, t.accent, &title);
+        if f.table.is_none() {
+            let shown: String = f.sql.chars().take(300).collect();
+            let more = if shown.len() < f.sql.len() { " …" } else { "" };
+            ui.add(egui::Label::new(RichText::new(format!("{shown}{more}")).monospace().size(12.0)).wrap());
+            ui.add_space(6.0);
+        } else if !f.filter.trim().is_empty() {
+            ui.label(widgets::muted(t, trf("Only rows where {filter}", &[("filter", f.filter.trim())])).size(12.0));
+            ui.add_space(6.0);
+        }
         egui::Grid::new("export")
             .num_columns(2)
             .spacing(vec2(14.0, 10.0))
             .show(ui, |ui| {
                 form_row(ui, tr("Format"), |ui, _| {
-                    let mut f = *format;
+                    let mut fmt = f.format;
                     if widgets::segmented(
                         ui,
                         t,
-                        &mut f,
+                        &mut fmt,
                         &[
                             (ExportFormat::Csv, "CSV"),
                             (ExportFormat::Json, "JSON"),
                             (ExportFormat::Sql, "SQL INSERT"),
                         ],
                     ) {
-                        let ext = match f {
-                            ExportFormat::Csv => "csv",
-                            ExportFormat::Json => "json",
-                            ExportFormat::Sql => "sql",
-                        };
-                        if let Some((stem, _)) = path.rsplit_once('.') {
-                            *path = format!("{stem}.{ext}");
+                        if let Some((stem, _)) = f.path.rsplit_once('.') {
+                            f.path = format!("{stem}.{}", fmt.ext());
                         }
-                        *format = f;
+                        f.format = fmt;
+                        f.overwrite = false;
                     }
                 });
                 form_row(ui, tr("File"), |ui, l| {
-                    ui.add(TextEdit::singleline(path).desired_width(360.0)).labelled_by(l);
+                    if ui
+                        .add(TextEdit::singleline(&mut f.path).desired_width(360.0))
+                        .labelled_by(l)
+                        .changed()
+                    {
+                        f.overwrite = false;
+                        f.error = None;
+                    }
                 });
-                form_row(ui, "", |ui, _| {
-                    ui.add_enabled_ui(*format == ExportFormat::Csv, |ui| {
-                        ui.checkbox(with_header, tr("Column names in the first row"));
+                if f.format == ExportFormat::Csv {
+                    form_row(ui, tr("Separator"), |ui, _| {
+                        widgets::segmented(
+                            ui,
+                            t,
+                            &mut f.delimiter,
+                            &[(',', ","), (';', ";"), ('\t', tr("Tab")), ('|', "|")],
+                        );
                     });
-                });
+                    form_row(ui, "", |ui, _| {
+                        ui.vertical(|ui| {
+                            ui.checkbox(&mut f.header, tr("Column names in the first row"));
+                            ui.checkbox(&mut f.bom, tr("Byte order mark (for Excel)"));
+                        });
+                    });
+                }
             });
         ui.add_space(6.0);
-        ui.label(
-            widgets::muted(
-                t,
-                tr("Rows are streamed, so large tables do not fill the memory. The export runs as a job."),
+        let note = if f.table.is_none() {
+            tr(
+                "The statement runs again on a connection of its own and all rows are written. The export runs as a job.",
             )
-            .size(12.0),
-        );
+        } else {
+            tr("Rows are streamed, so large tables do not fill the memory. The export runs as a job.")
+        };
+        ui.add(egui::Label::new(widgets::muted(t, note).size(12.0)).wrap());
+        if f.overwrite {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(trf(
+                    "{path} exists already and will be replaced.",
+                    &[("path", f.path.trim())],
+                ))
+                .color(t.warning),
+            );
+        }
+        if let Some(e) = &f.error {
+            ui.add_space(6.0);
+            ui.label(RichText::new(e).color(t.danger));
+        }
         ui.add_space(14.0);
         let mut out = Outcome::Keep;
         let mut start = false;
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::primary(ui, t, tr("Export")).clicked() {
+                let label = if f.overwrite { tr("Replace") } else { tr("Export") };
+                if widgets::primary(ui, t, label).clicked() {
                     start = true;
                 }
                 if widgets::secondary(ui, t, tr("Cancel")).clicked() {
@@ -1632,27 +1701,688 @@ impl App {
             });
         });
         if start {
-            let fmt = match format {
-                ExportFormat::Csv => "CSV",
-                ExportFormat::Json => "JSON",
-                ExportFormat::Sql => "SQL",
-            };
-            self.jobs.insert(
-                0,
-                Job {
-                    label: trf(
-                        "Export {table} to {format}",
-                        &[("table", &obj.qualified()), ("format", fmt)],
-                    ),
-                    detail: trf("{path} (simulated, no file is written)", &[("path", path)]),
-                    progress: 0.0,
-                    speed: 0.25,
-                    state: JobState::Running,
-                },
+            match self.s.execute("export.run", &f.params()) {
+                Ok(r) if r.get("exists").and_then(Json::as_bool) == Some(true) => f.overwrite = true,
+                Ok(_) => {
+                    self.show_bottom(crate::app::BottomTab::Jobs);
+                    out = Outcome::Close;
+                }
+                Err(e) => f.error = Some(e.0),
+            }
+        }
+        out
+    }
+
+    /// SQL dump of a database or one table, as a job. Reads only: no production check.
+    fn dump_dialog(&mut self, ui: &mut Ui, t: &Tokens, f: &mut DumpForm) -> Outcome {
+        let Some(c) = self.conn(f.conn).cloned() else {
+            return Outcome::Close;
+        };
+        ui.set_width(W_MEDIUM);
+        header(
+            ui,
+            t,
+            Icon::Database,
+            t.accent,
+            &trf("SQL dump of {db}", &[("db", &f.db)]),
+        );
+        ui.label(RichText::new(&c.name).strong());
+        ui.add_space(8.0);
+        egui::Grid::new("dump")
+            .num_columns(2)
+            .spacing(vec2(14.0, 10.0))
+            .show(ui, |ui| {
+                if let Some((_, table)) = f.table.clone() {
+                    form_row(ui, tr("Scope"), |ui, _| {
+                        let mut only = f.only_table;
+                        let one = trf("Only {table}", &[("table", &table)]);
+                        if widgets::segmented(ui, t, &mut only, &[(false, tr("Whole database")), (true, one.as_str())])
+                        {
+                            f.set_only_table(only);
+                        }
+                    });
+                }
+                form_row(ui, tr("Content"), |ui, _| {
+                    widgets::segmented(
+                        ui,
+                        t,
+                        &mut f.content,
+                        &[
+                            (DumpContent::Both, tr("Structure and data")),
+                            (DumpContent::Structure, tr("Structure")),
+                            (DumpContent::Data, tr("Data")),
+                        ],
+                    );
+                });
+                form_row(ui, tr("File"), |ui, l| {
+                    if ui
+                        .add(TextEdit::singleline(&mut f.path).desired_width(360.0))
+                        .labelled_by(l)
+                        .changed()
+                    {
+                        f.overwrite = false;
+                        f.error = None;
+                    }
+                });
+                if f.content != DumpContent::Data {
+                    form_row(ui, "", |ui, _| {
+                        ui.checkbox(
+                            &mut f.drop,
+                            tr("DROP … IF EXISTS before each CREATE (replaces existing objects)"),
+                        );
+                    });
+                }
+            });
+        ui.add_space(6.0);
+        let what = if f.only_table {
+            tr("Only the table: views, routines and triggers are left out.")
+        } else {
+            tr("Tables, views, routines and triggers; triggers and (SQL Server) foreign keys come after the data.")
+        };
+        ui.add(egui::Label::new(widgets::muted(t, what).size(12.0)).wrap());
+        ui.add(
+            egui::Label::new(
+                widgets::muted(
+                    t,
+                    tr("Not included: users, rights, CREATE DATABASE. Rows are read in one snapshot where the server allows it. The dump runs as a job."),
+                )
+                .size(12.0),
+            )
+            .wrap(),
+        );
+        if f.overwrite {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(trf(
+                    "{path} exists already and will be replaced.",
+                    &[("path", f.path.trim())],
+                ))
+                .color(t.warning),
             );
-            self.bottom_open = true;
-            self.bottom_tab = crate::app::BottomTab::Jobs;
-            out = Outcome::Close;
+        }
+        if let Some(e) = &f.error {
+            ui.add_space(6.0);
+            ui.label(RichText::new(e).color(t.danger));
+        }
+        ui.add_space(14.0);
+        let mut out = Outcome::Keep;
+        let mut start = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if f.overwrite { tr("Replace") } else { tr("Dump") };
+                if widgets::primary(ui, t, label).clicked() {
+                    start = true;
+                }
+                if widgets::secondary(ui, t, tr("Cancel")).clicked() {
+                    out = Outcome::Close;
+                }
+            });
+        });
+        if start {
+            match self.s.execute("dump.run", &f.params()) {
+                Ok(r) if r.get("exists").and_then(Json::as_bool) == Some(true) => f.overwrite = true,
+                Ok(_) => {
+                    self.show_bottom(crate::app::BottomTab::Jobs);
+                    out = Outcome::Close;
+                }
+                Err(e) => f.error = Some(e.0),
+            }
+        }
+        out
+    }
+
+    /// One cell to a file, or a file into one cell (one UPDATE, shown before it runs).
+    fn blob_dialog(&mut self, ui: &mut Ui, t: &Tokens, f: &mut BlobForm) -> Outcome {
+        let Some(c) = self.conn(f.obj.conn).cloned() else {
+            return Outcome::Close;
+        };
+        ui.set_width(W_MEDIUM);
+        let (icon, title) = if f.load {
+            (Icon::Upload, trf("Load a file into {column}", &[("column", &f.column)]))
+        } else {
+            (Icon::Download, trf("Save {column} to a file", &[("column", &f.column)]))
+        };
+        header(ui, t, icon, t.accent, &title);
+        ui.horizontal_wrapped(|ui| {
+            if c.production && f.load {
+                widgets::badge(ui, t, tr("PRODUCTION"), t.danger);
+            }
+            let key: Vec<String> = f
+                .key
+                .as_object()
+                .map(|m| m.iter().map(|(k, v)| format!("{k} = {v}")).collect())
+                .unwrap_or_default();
+            ui.label(RichText::new(format!("{} · {}", f.obj.qualified(), key.join(", "))).strong());
+        });
+        ui.label(widgets::muted(t, RichText::new(&f.ty).monospace().text()).size(12.0));
+        ui.add_space(8.0);
+        egui::Grid::new("blob")
+            .num_columns(2)
+            .spacing(vec2(14.0, 10.0))
+            .show(ui, |ui| {
+                form_row(ui, tr("File"), |ui, l| {
+                    if ui
+                        .add(TextEdit::singleline(&mut f.path).desired_width(360.0))
+                        .labelled_by(l)
+                        .changed()
+                    {
+                        f.overwrite = false;
+                        f.statement = None;
+                        f.checked = false;
+                        f.error = None;
+                    }
+                });
+            });
+        ui.add_space(6.0);
+        let note = if f.load {
+            tr(
+                "At most 64 MB; text columns take UTF-8 files. The row is changed at once with one UPDATE (not a pending change).",
+            )
+        } else {
+            tr("The full value is read from the server and written to the file (binary as it is, text as UTF-8).")
+        };
+        ui.add(egui::Label::new(widgets::muted(t, note).size(12.0)).wrap());
+        if let Some(st) = &f.statement {
+            ui.add_space(8.0);
+            egui::Frame::new()
+                .fill(t.surface_alt)
+                .corner_radius(6)
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| sql_view(ui, t, st, self.dialect(f.obj.conn)));
+            if c.production {
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut f.checked,
+                    tr("I have checked the statement: it runs on a production connection"),
+                );
+            }
+        }
+        if f.overwrite {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(trf(
+                    "{path} exists already and will be replaced.",
+                    &[("path", f.path.trim())],
+                ))
+                .color(t.warning),
+            );
+        }
+        if let Some(e) = &f.error {
+            ui.add_space(6.0);
+            ui.label(RichText::new(e).color(t.danger));
+        }
+        ui.add_space(14.0);
+        let mut out = Outcome::Keep;
+        let mut start = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = match (f.load, f.statement.is_some(), f.overwrite) {
+                    (true, false, _) => tr("Check"),
+                    (true, true, _) => tr("Load"),
+                    (false, _, true) => tr("Replace"),
+                    (false, _, false) => tr("Save"),
+                };
+                let ready = !(f.load && f.statement.is_some() && c.production && !f.checked);
+                let clicked = if f.load && f.statement.is_some() && c.production {
+                    ui.add_enabled_ui(ready, |ui| widgets::danger(ui, t, label))
+                        .inner
+                        .clicked()
+                } else {
+                    widgets::primary(ui, t, label).clicked()
+                };
+                if clicked {
+                    start = true;
+                }
+                if widgets::secondary(ui, t, tr("Cancel")).clicked() {
+                    out = Outcome::Close;
+                }
+            });
+        });
+        if start {
+            if f.load && f.statement.is_none() {
+                let mut p = f.params();
+                p["preview"] = json!(true);
+                match self.s.execute("blob.load", &p) {
+                    Ok(r) => {
+                        f.statement = r.get("statement").and_then(Json::as_str).map(str::to_string);
+                        f.error = None;
+                    }
+                    Err(e) => f.error = Some(e.0),
+                }
+            } else {
+                let id = if f.load { "blob.load" } else { "blob.save" };
+                match self.s.execute(id, &f.params()) {
+                    Ok(r) if r.get("exists").and_then(Json::as_bool) == Some(true) => f.overwrite = true,
+                    Ok(r) => {
+                        if f.load
+                            && let Some(job) = r.get("job").and_then(Json::as_u64)
+                        {
+                            self.blob_loads.insert(job, f.obj.clone());
+                        }
+                        self.show_bottom(crate::app::BottomTab::Jobs);
+                        out = Outcome::Close;
+                    }
+                    Err(e) => f.error = Some(e.0),
+                }
+            }
+        }
+        out
+    }
+
+    /// Run an SQL file as a job. Production: one confirmation for the whole file (its
+    /// statements are not known before it runs); the button is red then and Enter does nothing.
+    fn run_file_dialog(&mut self, ui: &mut Ui, t: &Tokens, f: &mut RunFileForm) -> Outcome {
+        let Some(c) = self.conn(f.conn).cloned() else {
+            return Outcome::Close;
+        };
+        ui.set_width(W_MEDIUM);
+        header(ui, t, Icon::PlayAll, t.accent, tr("Run SQL file"));
+        ui.horizontal_wrapped(|ui| {
+            if c.production {
+                widgets::badge(ui, t, tr("PRODUCTION"), t.danger);
+            }
+            ui.label(RichText::new(&c.name).strong());
+        });
+        ui.add_space(8.0);
+        egui::Grid::new("runfile")
+            .num_columns(2)
+            .spacing(vec2(14.0, 10.0))
+            .show(ui, |ui| {
+                form_row(ui, tr("File"), |ui, l| {
+                    if ui
+                        .add(
+                            TextEdit::singleline(&mut f.path)
+                                .hint_text("~/Downloads/script.sql")
+                                .desired_width(360.0),
+                        )
+                        .labelled_by(l)
+                        .changed()
+                    {
+                        f.error = None;
+                    }
+                });
+                form_row(ui, tr("Database"), |ui, l| {
+                    ui.add(TextEdit::singleline(&mut f.db).desired_width(200.0))
+                        .labelled_by(l);
+                    ui.label(widgets::muted(t, tr("to start in; USE in the file switches")).size(12.0));
+                });
+                form_row(ui, tr("On error"), |ui, _| {
+                    widgets::segmented(
+                        ui,
+                        t,
+                        &mut f.continue_on_error,
+                        &[(false, tr("Stop the job")), (true, tr("Go on and log"))],
+                    );
+                });
+            });
+        ui.add_space(6.0);
+        let note = if f.continue_on_error {
+            tr(
+                "Statements run one by one and are committed at once (unless the file has its own transaction). Failed statements are written to <file>.errors.log next to the file.",
+            )
+        } else {
+            tr(
+                "Statements run one by one and are committed at once (unless the file has its own transaction). At the first error the job stops; what ran before stays.",
+            )
+        };
+        ui.add(egui::Label::new(widgets::muted(t, note).size(12.0)).wrap());
+        ui.add(
+            egui::Label::new(
+                widgets::muted(t, tr("UTF-8, or UTF-16 with byte order mark. The file runs as a job.")).size(12.0),
+            )
+            .wrap(),
+        );
+        if c.production {
+            ui.add_space(8.0);
+            ui.checkbox(
+                &mut f.checked,
+                tr("I have checked the file: it runs on a production connection"),
+            );
+        }
+        if let Some(e) = &f.error {
+            ui.add_space(6.0);
+            ui.label(RichText::new(e).color(t.danger));
+        }
+        ui.add_space(14.0);
+        let mut out = Outcome::Keep;
+        let mut start = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let clicked = if c.production {
+                    ui.add_enabled_ui(f.checked, |ui| widgets::danger(ui, t, tr("Run on production")))
+                        .inner
+                        .clicked()
+                } else {
+                    widgets::primary(ui, t, tr("Run")).clicked()
+                };
+                if clicked {
+                    start = true;
+                }
+                if widgets::secondary(ui, t, tr("Cancel")).clicked() {
+                    out = Outcome::Close;
+                }
+            });
+        });
+        if start {
+            match self.s.execute("sqlfile.run", &f.params()) {
+                Ok(_) => {
+                    self.show_bottom(crate::app::BottomTab::Jobs);
+                    out = Outcome::Close;
+                }
+                Err(e) => f.error = Some(e.0),
+            }
+        }
+        out
+    }
+}
+
+impl App {
+    /// Read the file's start again (`import.preview`). A mapping the user chose stays, also
+    /// when the engine refuses it (the error says why).
+    fn import_refresh(&mut self, f: &mut ImportForm) {
+        match self.s.execute("import.preview", &f.params()) {
+            Ok(r) => {
+                let mut pv = ImportPreview::from_json(&r);
+                if f.mapped
+                    && pv.error.is_some()
+                    && let Some(old) = &f.preview
+                {
+                    pv.columns = old.columns.clone();
+                }
+                f.preview = Some(pv);
+                f.error = None;
+            }
+            Err(e) => {
+                f.preview = None;
+                f.error = Some(e.0);
+            }
+        }
+    }
+
+    /// Import a CSV file into an existing table: file and format, then a preview of the
+    /// mapping and the first rows, then the job. Production: one confirmation, red button.
+    fn import_dialog(&mut self, ui: &mut Ui, t: &Tokens, f: &mut ImportForm) -> Outcome {
+        let Some(c) = self.conn(f.table.conn).cloned() else {
+            return Outcome::Close;
+        };
+        ui.set_width(W_WIDE);
+        let name = if f.table.schema.is_empty() {
+            f.table.table.clone()
+        } else {
+            format!("{}.{}", f.table.schema, f.table.table)
+        };
+        header(
+            ui,
+            t,
+            Icon::Upload,
+            t.accent,
+            &trf("Import CSV into {table}", &[("table", &name)]),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if c.production {
+                widgets::badge(ui, t, tr("PRODUCTION"), t.danger);
+            }
+            ui.label(RichText::new(format!("{} · {}", c.name, f.table.db)).strong());
+        });
+        ui.add_space(8.0);
+        let mut reload = false;
+        egui::Grid::new("import")
+            .num_columns(2)
+            .spacing(vec2(14.0, 10.0))
+            .show(ui, |ui| {
+                form_row(ui, tr("File"), |ui, l| {
+                    let r = ui
+                        .add(
+                            TextEdit::singleline(&mut f.path)
+                                .hint_text("~/Downloads/data.csv")
+                                .desired_width(400.0),
+                        )
+                        .labelled_by(l);
+                    if r.changed() {
+                        f.preview = None;
+                        f.mapped = false;
+                        f.error = None;
+                    }
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        reload = true;
+                    }
+                    if widgets::secondary(ui, t, tr("Preview")).clicked() {
+                        reload = true;
+                    }
+                });
+                form_row(ui, tr("Separator"), |ui, _| {
+                    if widgets::segmented(
+                        ui,
+                        t,
+                        &mut f.delimiter,
+                        &[
+                            (None, tr("Auto")),
+                            (Some(','), ","),
+                            (Some(';'), ";"),
+                            (Some('\t'), tr("Tab")),
+                            (Some('|'), "|"),
+                        ],
+                    ) {
+                        f.mapped = false;
+                        reload |= f.preview.is_some();
+                    }
+                });
+                form_row(ui, "", |ui, _| {
+                    ui.vertical(|ui| {
+                        if ui
+                            .checkbox(&mut f.header, tr("Column names in the first row"))
+                            .changed()
+                        {
+                            f.mapped = false;
+                            reload |= f.preview.is_some();
+                        }
+                        ui.checkbox(
+                            &mut f.empty_is_null,
+                            tr("Empty fields are NULL (\"\" stays empty text)"),
+                        );
+                    });
+                });
+                form_row(ui, tr("Transaction"), |ui, _| {
+                    widgets::segmented(
+                        ui,
+                        t,
+                        &mut f.blocks,
+                        &[(false, tr("One for the whole file")), (true, tr("Blocks of 1000 rows"))],
+                    );
+                });
+            });
+        ui.add_space(6.0);
+        let note = if f.blocks {
+            tr(
+                "Every 1000 rows are committed. A block with an error is rolled back and its lines are written to <file>.errors.log; the import goes on.",
+            )
+        } else {
+            tr("Any error rolls back the whole import: either all rows arrive or none.")
+        };
+        ui.add(egui::Label::new(widgets::muted(t, note).size(12.0)).wrap());
+        ui.add(
+            egui::Label::new(
+                widgets::muted(
+                    t,
+                    tr("UTF-8, or UTF-16 with byte order mark. Values are sent as parameters. The import runs as a job."),
+                )
+                .size(12.0),
+            )
+            .wrap(),
+        );
+        if reload {
+            self.import_refresh(f);
+        }
+        let mut remap = false;
+        if let Some(pv) = &mut f.preview {
+            ui.add_space(10.0);
+            ui.label(RichText::new(tr("Columns")).strong());
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt("import-map")
+                .max_height(110.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("import-map-grid")
+                        .num_columns(3)
+                        .spacing(vec2(12.0, 6.0))
+                        .show(ui, |ui| {
+                            for (i, src) in pv.source.iter().enumerate() {
+                                let l = ui.label(RichText::new(src).monospace()).id;
+                                icons::show(ui, Icon::ChevronRight, 14.0, t.text_muted);
+                                let Some(cur) = pv.columns.get_mut(i) else {
+                                    ui.end_row();
+                                    continue;
+                                };
+                                let shown = cur.clone().unwrap_or_else(|| tr("not imported").to_string());
+                                let mut pick = cur.clone();
+                                egui::ComboBox::from_id_salt(("import-col", i))
+                                    .selected_text(RichText::new(shown).monospace())
+                                    .width(200.0)
+                                    .height(300.0)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut pick, None, tr("not imported"));
+                                        for col in &pv.table_columns {
+                                            ui.selectable_value(&mut pick, Some(col.clone()), col);
+                                        }
+                                    })
+                                    .response
+                                    .labelled_by(l);
+                                if pick != *cur {
+                                    *cur = pick;
+                                    remap = true;
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+            if let Some(e) = &pv.error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(e).color(t.danger));
+            }
+            if let Some(col) = &pv.identity {
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut f.identity_insert,
+                    trf(
+                        "Write the file's values into the identity column {name} (IDENTITY_INSERT)",
+                        &[("name", col)],
+                    ),
+                );
+                if !f.identity_insert {
+                    ui.label(
+                        widgets::muted(
+                            t,
+                            tr("Or set this column to \"not imported\": the server numbers the rows."),
+                        )
+                        .size(12.0),
+                    );
+                }
+            }
+            ui.add_space(10.0);
+            let n = pv.rows.len().to_string();
+            let what = if pv.more {
+                trf("First {n} rows", &[("n", &n)])
+            } else {
+                trf("All {n} rows", &[("n", &n)])
+            };
+            ui.label(RichText::new(what).strong());
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(t.surface_alt)
+                .corner_radius(t.r_small())
+                .inner_margin(6.0)
+                .show(ui, |ui| {
+                    egui::ScrollArea::both()
+                        .id_salt("import-rows")
+                        .max_height(120.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            egui::Grid::new("import-rows-grid")
+                                .num_columns(pv.source.len())
+                                .spacing(vec2(14.0, 3.0))
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    for (i, src) in pv.source.iter().enumerate() {
+                                        let used = pv.columns.get(i).is_some_and(Option::is_some);
+                                        let text = RichText::new(src).monospace().strong().size(12.0);
+                                        ui.label(if used { text } else { text.color(t.text_muted) });
+                                    }
+                                    ui.end_row();
+                                    for row in &pv.rows {
+                                        for (i, cell) in row.iter().enumerate() {
+                                            let mut s: String = cell
+                                                .chars()
+                                                .take(40)
+                                                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                                                .collect();
+                                            if cell.chars().count() > 40 {
+                                                s.push('…');
+                                            }
+                                            let used = pv.columns.get(i).is_some_and(Option::is_some);
+                                            let text = RichText::new(s).monospace().size(12.0);
+                                            ui.label(if used { text } else { text.color(t.text_muted) });
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                });
+        }
+        if remap {
+            f.mapped = true;
+            self.import_refresh(f);
+        }
+        if c.production {
+            ui.add_space(8.0);
+            ui.checkbox(
+                &mut f.checked,
+                tr("I have checked file and columns: the rows go into a production database"),
+            );
+        }
+        if let Some(e) = &f.error {
+            ui.add_space(6.0);
+            ui.label(RichText::new(e).color(t.danger));
+        }
+        let ready = f
+            .preview
+            .as_ref()
+            .is_some_and(|pv| pv.error.is_none() && (pv.identity.is_none() || f.identity_insert))
+            && (!c.production || f.checked);
+        ui.add_space(14.0);
+        let mut out = Outcome::Keep;
+        let mut start = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let clicked = if c.production {
+                    ui.add_enabled_ui(ready, |ui| widgets::danger(ui, t, tr("Import into production")))
+                        .inner
+                        .clicked()
+                } else {
+                    ui.add_enabled_ui(ready, |ui| widgets::primary(ui, t, tr("Import")))
+                        .inner
+                        .clicked()
+                };
+                start |= clicked;
+                if widgets::secondary(ui, t, tr("Cancel")).clicked() {
+                    out = Outcome::Close;
+                }
+                if f.preview.is_none() {
+                    ui.label(widgets::muted(t, tr("Preview the file first")).size(12.0));
+                }
+            });
+        });
+        if start {
+            match self.s.execute("import.run", &f.params()) {
+                Ok(r) if r.get("identity").is_some_and(|v| !v.is_null()) => {
+                    // The mapping changed since the preview; show the question.
+                    self.import_refresh(f);
+                }
+                Ok(_) => {
+                    self.show_bottom(crate::app::BottomTab::Jobs);
+                    out = Outcome::Close;
+                }
+                Err(e) => f.error = Some(e.0),
+            }
         }
         out
     }

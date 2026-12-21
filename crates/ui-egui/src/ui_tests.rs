@@ -25,6 +25,10 @@ const SCENES: &[&str] = &[
     "agents",
     "drop",
     "export",
+    "runfile",
+    "blobload",
+    "dump",
+    "import",
     "palette",
     "jobs",
     "history",
@@ -77,8 +81,6 @@ fn every_scene_renders_and_every_widget_has_a_name() {
     for scene in SCENES {
         let mut h = harness(scene);
         steps(&mut h, 3);
-        // Running jobs animate forever; settle only checks the UI is consistent.
-        h.state_mut().jobs.clear();
         assert!(h.try_run().is_ok(), "{scene}: the UI should settle");
     }
 }

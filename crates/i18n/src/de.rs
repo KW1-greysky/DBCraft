@@ -939,10 +939,6 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Copy all as INSERT", "Alles als INSERT kopieren"),
     ("Copy row as INSERT", "Zeile als INSERT kopieren"),
     ("Format JSON", "JSON formatieren"),
-    (
-        "Loading and saving binary content as files comes with import and export (M7).",
-        "Binärinhalte als Datei laden und speichern kommt mit Import und Export (M7).",
-    ),
     ("Loading the full value …", "Der vollständige Wert wird geladen …"),
     ("Not valid JSON: {error}", "Kein gültiges JSON: {error}"),
     ("Only the beginning is shown.", "Gezeigt wird nur der Anfang."),
@@ -1366,4 +1362,83 @@ pub const TABLE: &[(&str, &str)] = &[
         "tables muss eine Liste von Tabellennamen sein",
     ),
     ("{n} objects not dumped", "{n} Objekte nicht im Dump"),
+    (
+        "Apply or discard the change of this cell first",
+        "Erst die Änderung dieser Zelle übernehmen oder verwerfen",
+    ),
+    (
+        "At most 64 MB; text columns take UTF-8 files. The row is changed at once with one UPDATE (not a pending change).",
+        "Höchstens 64 MB; Textspalten nehmen UTF-8-Dateien. Die Zeile wird sofort mit einem UPDATE geändert (keine vorgemerkte Änderung).",
+    ),
+    (
+        "Column {name} cannot be written",
+        "Spalte {name} kann nicht geschrieben werden",
+    ),
+    (
+        "I have checked the statement: it runs on a production connection",
+        "Ich habe die Anweisung geprüft: sie läuft auf einer Produktiv-Verbindung",
+    ),
+    ("Load", "Laden"),
+    (
+        "Load a file (at most 64 MB) into one cell: one UPDATE of that row (job)",
+        "Eine Datei (höchstens 64 MB) in eine Zelle laden: ein UPDATE dieser Zeile (Job)",
+    ),
+    ("Load a file into {column}", "Datei in {column} laden"),
+    ("Load from file…", "Aus Datei laden …"),
+    (
+        "Only binary and text columns can be loaded from a file",
+        "Nur Binär- und Textspalten können aus einer Datei geladen werden",
+    ),
+    (
+        "Save one cell's value (binary or text) to a file (job)",
+        "Den Wert einer Zelle (binär oder Text) als Datei speichern (Job)",
+    ),
+    ("Save to file…", "Als Datei speichern …"),
+    ("Save {column} to a file", "{column} als Datei speichern"),
+    (
+        "The file has {n} characters; the column ({type}) takes at most {max}",
+        "Die Datei hat {n} Zeichen; die Spalte ({type}) nimmt höchstens {max}",
+    ),
+    (
+        "The file has {size}; the column ({type}) takes at most {n} bytes",
+        "Die Datei hat {size}; die Spalte ({type}) nimmt höchstens {n} Bytes",
+    ),
+    (
+        "The file has {size}; the server takes at most {max} per statement (max_allowed_packet). Raise it on the server or choose a smaller file",
+        "Die Datei hat {size}; der Server nimmt höchstens {max} je Anweisung (max_allowed_packet). Am Server erhöhen oder eine kleinere Datei wählen",
+    ),
+    (
+        "The file is not UTF-8 text; a text column takes only UTF-8 files",
+        "Die Datei ist kein UTF-8-Text; eine Textspalte nimmt nur UTF-8-Dateien",
+    ),
+    (
+        "The full value is read from the server and written to the file (binary as it is, text as UTF-8).",
+        "Der vollständige Wert wird vom Server gelesen und in die Datei geschrieben (binär unverändert, Text als UTF-8).",
+    ),
+    (
+        "The key matches more than one row",
+        "Der Schlüssel trifft mehr als eine Zeile",
+    ),
+    (
+        "The row was not found (changed or deleted meanwhile?)",
+        "Die Zeile wurde nicht gefunden (inzwischen geändert oder gelöscht?)",
+    ),
+    (
+        "The value is NULL: there is nothing to save",
+        "Der Wert ist NULL: es gibt nichts zu speichern",
+    ),
+    (
+        "The value was not read completely",
+        "Der Wert wurde nicht vollständig gelesen",
+    ),
+    (
+        "This cell cannot be written",
+        "Diese Zelle kann nicht geschrieben werden",
+    ),
+    (
+        "{path} has {size}; at most {max} can be loaded into a cell",
+        "{path} hat {size}; höchstens {max} können in eine Zelle geladen werden",
+    ),
+    ("{size} loaded into {column}", "{size} in {column} geladen"),
+    ("{size} saved", "{size} gespeichert"),
 ];

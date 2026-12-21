@@ -676,16 +676,8 @@ fn data_preview(s: &mut Session, p: &Json) -> Result<Json> {
     Ok(json!({ "statements": stmts.iter().map(|s| s.display.clone()).collect::<Vec<_>>() }))
 }
 
-/// The full value of one cell (data pages cut long values): `{conn, db, schema?, table, key,
-/// column}`; up to 16 MB.
-fn data_cell(s: &mut Session, p: &Json) -> Result<Json> {
-    let conn = req_conn(s, p)?;
-    let path = path(p)?;
-    let t = described(s, conn, &path)?;
-    let column = req_str(p, "column")?;
-    if !t.columns.iter().any(|c| c.name == column) {
-        return err(trf("Unknown column {name}", &[("name", column)]));
-    }
+/// The row a cell command means: `key` must name exactly the table's key columns.
+fn row_key(t: &TableInfo, p: &Json) -> Result<Vec<(String, Value)>> {
     let key_names: Vec<String> = t
         .key_columns()
         .into_iter()
@@ -698,7 +690,7 @@ fn data_cell(s: &mut Session, p: &Json) -> Result<Json> {
             &[("cols", &key_names.join(", "))],
         ));
     }
-    let key: Vec<(String, Value)> = key_names
+    Ok(key_names
         .iter()
         .filter_map(|k| {
             let ty = t
@@ -709,7 +701,20 @@ fn data_cell(s: &mut Session, p: &Json) -> Result<Json> {
                 .unwrap_or("");
             given.get(k).map(|v| (k.clone(), typed(json_to_value(v), ty)))
         })
-        .collect();
+        .collect())
+}
+
+/// The full value of one cell (data pages cut long values): `{conn, db, schema?, table, key,
+/// column}`; up to 16 MB.
+fn data_cell(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let path = path(p)?;
+    let t = described(s, conn, &path)?;
+    let column = req_str(p, "column")?;
+    if !t.columns.iter().any(|c| c.name == column) {
+        return err(trf("Unknown column {name}", &[("name", column)]));
+    }
+    let key = row_key(&t, p)?;
     let key_r: Vec<(&str, &Value)> = key.iter().map(|(c, v)| (c.as_str(), v)).collect();
     let st = generate::select_cell(&path, dialect(s, conn), column, &key_r);
     let limits = Limits {
@@ -1472,6 +1477,85 @@ fn dump_run(s: &mut Session, p: &Json) -> Result<Json> {
     Ok(json!({ "job": id }))
 }
 
+/// The cell a `blob.*` command means, as a job spec.
+fn blob_spec(s: &mut Session, p: &Json, conn: ConnId) -> Result<crate::blob::BlobSpec> {
+    let table = path(p)?;
+    let t = described(s, conn, &table)?;
+    let column = req_str(p, "column")?;
+    let Some(col) = t.columns.iter().find(|c| c.name == column) else {
+        return err(trf("Unknown column {name}", &[("name", column)]));
+    };
+    Ok(crate::blob::BlobSpec {
+        column: col.name.clone(),
+        ty: col.ty.clone(),
+        key: row_key(&t, p)?,
+        table,
+        path: std::path::PathBuf::from(req_str(p, "path")?.trim()),
+        overwrite: opt_bool(p, "overwrite", false),
+        dialect: dialect(s, conn),
+    })
+}
+
+fn blob_save(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let spec = blob_spec(s, p, conn)?;
+    let file = spec.path.clone();
+    if file.exists() && !spec.overwrite && !file.is_dir() {
+        return Ok(json!({ "exists": true, "path": file.display().to_string() }));
+    }
+    crate::export::check_path(&file, spec.overwrite).map_err(EngineError)?;
+    let id = s.start_job(
+        conn,
+        crate::jobs::NewJob {
+            kind: "blob",
+            label: trf("Save {column} to a file", &[("column", &spec.column)]),
+            path: file.display().to_string(),
+            work: crate::blob::save_work(spec),
+        },
+    )?;
+    Ok(json!({ "job": id }))
+}
+
+fn blob_load(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let spec = blob_spec(s, p, conn)?;
+    let t = described(s, conn, &spec.table)?;
+    if t.columns
+        .iter()
+        .any(|c| c.name == spec.column && !crate::csvimport::writable(c, spec.dialect))
+    {
+        return err(trf("Column {name} cannot be written", &[("name", &spec.column)]));
+    }
+    if !spec.path.is_file() {
+        return err(trf(
+            "{path} is not a file",
+            &[("path", &spec.path.display().to_string())],
+        ));
+    }
+    // Checked here too, so the dialog can say it before anything runs.
+    let size = std::fs::metadata(&spec.path).map(|m| m.len()).unwrap_or(0);
+    let preview = crate::blob::preview(&spec, size);
+    if opt_bool(p, "preview", false) {
+        crate::blob::file_value(&spec.path, &spec.ty).map_err(EngineError)?;
+        return Ok(json!({ "statement": preview, "size": size }));
+    }
+    if s.conn(conn).is_some_and(|c| c.production) && !opt_bool(p, "confirmed", false) {
+        return err(tr(
+            "Production connection: confirm the statements first (confirmed: true)",
+        ));
+    }
+    let id = s.start_job(
+        conn,
+        crate::jobs::NewJob {
+            kind: "blob",
+            label: trf("Load a file into {column}", &[("column", &spec.column)]),
+            path: spec.path.display().to_string(),
+            work: crate::blob::load_work(spec),
+        },
+    )?;
+    Ok(json!({ "job": id, "statement": preview }))
+}
+
 fn sqlfile_run(s: &mut Session, p: &Json) -> Result<Json> {
     let conn = req_conn(s, p)?;
     let file = std::path::PathBuf::from(req_str(p, "path")?.trim());
@@ -1881,6 +1965,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Export a table or query result to a file (job)",
         "{conn, path, format: csv|json|sql, overwrite? (else answers {exists: true}), db, schema?, table, where?, orderBy?, desc? | db?, sql (read only); csv: delimiter? (, ; tab |), header? (default true), bom?; sql: rowsPerStatement? (100), insertTable? (query results)}",
         export_run
+    ),
+    spec!(
+        "blob.save",
+        "Save one cell's value (binary or text) to a file (job)",
+        "{conn, db, schema?, table, key: {column: value}, column, path, overwrite? (else answers {exists: true})}",
+        blob_save
+    ),
+    spec!(
+        "blob.load",
+        "Load a file (at most 64 MB) into one cell: one UPDATE of that row (job)",
+        "{conn, db, schema?, table, key: {column: value}, column, path, preview? (only check and answer {statement, size}), confirmed? (required on production)}",
+        blob_load
     ),
     spec!(
         "dump.run",

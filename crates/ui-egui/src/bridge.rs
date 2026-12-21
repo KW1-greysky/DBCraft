@@ -386,6 +386,19 @@ impl App {
                 Event::RequestDone(req) => self.request_done(req),
                 Event::JobDone(id) => {
                     use dbcraft_engine::jobs::JobState;
+                    // A file loaded into a cell: tabs of that table without changes show it.
+                    if let Some(obj) = self.blob_loads.remove(&id)
+                        && self.s.jobs.get(id).is_some_and(|j| j.state == JobState::Done)
+                    {
+                        for tab in &mut self.tabs {
+                            if let Tab::Data(d) = tab
+                                && d.obj == obj
+                                && d.pending() == 0
+                            {
+                                d.reload();
+                            }
+                        }
+                    }
                     if let Some(j) = self.s.jobs.get(id) {
                         let text = match &j.state {
                             JobState::Done => format!("{}: {}", j.label, j.summary),
@@ -924,6 +937,16 @@ impl App {
                 {
                     v.text = "{\"de\": \"Wanderschuh\", \"en\": \"Hiking shoe\", \"sizes\": [38, 39, 40]}".into();
                 }
+            }
+            // Connection 1 is production: the checked UPDATE and the confirmation.
+            "blobload" => {
+                let obj = ObjRef::new(1, "shop", "", "products");
+                self.open_data(obj.clone());
+                self.pump();
+                let mut f = crate::app::BlobForm::new(obj, serde_json::json!({"id": 7}), "image", "mediumblob", true);
+                f.path = "~/Downloads/wanderschuh.png".into();
+                f.statement = Some("UPDATE `products` SET `image` = <wanderschuh.png, 1.2 MB> WHERE `id` = 7".into());
+                self.dialog = Some(Dialog::Blob(Box::new(f)));
             }
             "newdb" => {
                 self.structure(StructOp::NewDb {

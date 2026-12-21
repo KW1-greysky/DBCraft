@@ -26,6 +26,7 @@ const SCENES: &[&str] = &[
     "drop",
     "export",
     "runfile",
+    "blobload",
     "dump",
     "import",
     "palette",

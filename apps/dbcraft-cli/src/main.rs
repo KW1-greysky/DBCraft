@@ -10,6 +10,7 @@
 //!   export CONN (TABLE | --sql SQL) --out FILE [--format csv|json|sql] …
 //!   dump CONN [TABLE …] --out FILE [--db DB] [--schema S] [--structure-only | --data-only] …
 //!   run-file CONN FILE [--db DB] [--continue] [--confirmed]
+//!   blob-save CONN TABLE COLUMN FILE --key k=v[,k=v] …  /  blob-load … [--confirmed] [--preview]
 //!   import CONN TABLE FILE [--db DB] [--schema S] [--columns a,-,b] [--blocks] …
 //! ```
 //! CONN is a connection id or name. Exit codes: 0 ok, 1 error, 2 wrong usage.
@@ -40,6 +41,13 @@ const USAGE: &str = "dbcraft-cli [--demo] <command>
                                     first error unless --continue (errors then go to
                                     FILE.errors.log, exit code 1); production connections
                                     need --confirmed
+  blob-save CONN TABLE COLUMN FILE --key K=V[,K=V] [--db DB] [--schema S] [--overwrite]
+                                    save one cell (binary or text) to FILE; --key names the
+                                    row by its key columns
+  blob-load CONN TABLE COLUMN FILE --key K=V[,K=V] [--db DB] [--schema S] [--confirmed]
+         [--preview]                load FILE (at most 64 MB; text columns: UTF-8) into one cell
+                                    with one UPDATE; --preview prints it without running;
+                                    production connections need --confirmed
   import CONN TABLE FILE [--db DB] [--schema S] [--delimiter , ; tab |] [--no-header]
          [--columns a,-,b] [--keep-empty] [--blocks] [--identity-insert] [--confirmed] [--preview]
                                     import a CSV file into an existing table; columns by header
@@ -467,6 +475,66 @@ fn run(s: &mut Session, mut args: Vec<String>) -> Result<(), Fail> {
             }
             connect(s, conn)?;
             let r = exec(s, "sqlfile.run", &p)?;
+            let job = r
+                .get("job")
+                .and_then(Json::as_u64)
+                .ok_or_else(|| Fail("no job started".into(), 1))?;
+            let summary = wait_job(s, job)?;
+            eprintln!("{summary}");
+            demo_note(s, conn);
+            Ok(())
+        }
+        "blob-save" | "blob-load" => {
+            let load = cmd == "blob-load";
+            let db = take_opt(&mut args, "--db")?;
+            let schema = take_opt(&mut args, "--schema")?;
+            let key = take_opt(&mut args, "--key")?.ok_or_else(|| usage("--key K=V[,K=V] is needed"))?;
+            let overwrite = take_flag(&mut args, "--overwrite");
+            let confirmed = take_flag(&mut args, "--confirmed");
+            let preview = take_flag(&mut args, "--preview");
+            if args.len() != 4 {
+                return Err(usage(
+                    "blob-save/blob-load need a connection, a table, a column and a file",
+                ));
+            }
+            let mut k = serde_json::Map::new();
+            for pair in key.split(',') {
+                let (name, value) = pair
+                    .split_once('=')
+                    .ok_or_else(|| usage("--key needs K=V pairs, separated by commas"))?;
+                k.insert(name.trim().to_string(), json!(value.trim()));
+            }
+            let conn = find_conn(s, &args[0])?;
+            let default_schema = if s.conn(conn).is_some_and(|c| c.kind.has_schemas()) {
+                "dbo"
+            } else {
+                ""
+            };
+            let p = json!({
+                "conn": conn,
+                "db": db.or_else(|| s.conn(conn).map(|c| c.database.clone())).unwrap_or_default(),
+                "schema": schema.unwrap_or_else(|| default_schema.into()),
+                "table": args[1],
+                "column": args[2],
+                "path": args[3],
+                "key": k,
+                "overwrite": overwrite,
+                "confirmed": confirmed,
+                "preview": preview,
+            });
+            connect(s, conn)?;
+            exec_wait(s, "table.describe", &p)?;
+            let r = exec(s, if load { "blob.load" } else { "blob.save" }, &p)?;
+            if r.get("exists").and_then(Json::as_bool) == Some(true) {
+                return Err(Fail(
+                    format!("{} exists already; add --overwrite to replace it", args[3]),
+                    1,
+                ));
+            }
+            if load && (preview || r.get("job").is_none()) {
+                println!("{}", r.get("statement").and_then(Json::as_str).unwrap_or(""));
+                return Ok(());
+            }
             let job = r
                 .get("job")
                 .and_then(Json::as_u64)

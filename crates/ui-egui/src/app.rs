@@ -870,6 +870,7 @@ pub enum Dialog {
     Export(Box<ExportForm>),
     RunFile(Box<RunFileForm>),
     Dump(Box<DumpForm>),
+    Blob(Box<BlobForm>),
     Import(Box<ImportForm>),
     About,
     /// The engine needs a password for this connection (`ssh`: for its SSH tunnel).
@@ -930,6 +931,70 @@ pub struct ValueEdit {
     pub editable: bool,
     pub nullable: bool,
     pub error: Option<String>,
+    /// The saved row's key (`blob.*`); `None` for new rows and tables without a key.
+    pub key: Option<Json>,
+    /// The column can be written (not generated, row not marked deleted).
+    pub writable: bool,
+}
+
+/// One cell to or from a file (from the value editor).
+pub struct BlobForm {
+    pub obj: ObjRef,
+    pub key: Json,
+    pub column: String,
+    pub ty: String,
+    /// Load a file into the cell (else save the cell to a file).
+    pub load: bool,
+    pub path: String,
+    /// Load: the UPDATE as checked by `blob.load` with `preview`.
+    pub statement: Option<String>,
+    /// Save: the file exists; the next click overwrites it.
+    pub overwrite: bool,
+    /// Production connections: "I have checked the statement".
+    pub checked: bool,
+    pub error: Option<String>,
+}
+
+impl BlobForm {
+    pub fn new(obj: ObjRef, key: Json, column: &str, ty: &str, load: bool) -> Self {
+        let mut dir = dbcraft_engine::export::default_dir().display().to_string();
+        dir.push(std::path::MAIN_SEPARATOR);
+        if !load {
+            let ext = if dbcraft_engine::csvimport::kind(ty) == dbcraft_engine::csvimport::Kind::Text {
+                "txt"
+            } else {
+                "bin"
+            };
+            let name: String = format!("{}-{column}.{ext}", obj.table)
+                .chars()
+                .map(|c| if matches!(c, '/' | '\\' | ':') { '_' } else { c })
+                .collect();
+            dir.push_str(&name);
+        }
+        Self {
+            obj,
+            key,
+            column: column.to_string(),
+            ty: ty.to_string(),
+            load,
+            path: dir,
+            statement: None,
+            overwrite: false,
+            checked: false,
+            error: None,
+        }
+    }
+
+    /// Engine parameters for `blob.save` / `blob.load`.
+    pub fn params(&self) -> Json {
+        let mut p = self.obj.params();
+        p["key"] = self.key.clone();
+        p["column"] = json!(self.column);
+        p["path"] = json!(self.path.trim());
+        p["overwrite"] = json!(self.overwrite);
+        p["confirmed"] = json!(self.checked);
+        p
+    }
 }
 
 /// What happens after the user chose to discard unsaved changes (or when there were none).
@@ -1056,6 +1121,8 @@ pub struct App {
     pub dialog: Option<Dialog>,
     /// Connection dialog put aside while a host key is confirmed (its test hit a new key).
     pub parked_form: Option<Box<ConnForm>>,
+    /// Running `blob.load` jobs: the table whose data tabs reload when it is done.
+    pub blob_loads: HashMap<dbcraft_engine::jobs::JobId, ObjRef>,
     pub palette: Option<Palette>,
     pub notice: Option<(String, f64)>,
     pub now: f64,
@@ -1237,6 +1304,7 @@ impl App {
             bottom_tab: BottomTab::Jobs,
             dialog: None,
             parked_form: None,
+            blob_loads: HashMap::new(),
             palette: None,
             notice: None,
             now: 0.0,
@@ -2074,7 +2142,19 @@ impl App {
             editable: keyed && column.generated.is_empty() && !d.deleted.contains(&row),
             nullable: column.nullable,
             error: None,
+            key: None,
+            writable: keyed && column.generated.is_empty() && !d.deleted.contains(&row),
         };
+        if keyed && row < n {
+            let rs_row = d.rows.as_ref().and_then(|rs| rs.rows.get(row));
+            let mut key = serde_json::Map::new();
+            for k in table.key_columns() {
+                if let (Some(c), Some(val)) = (table.columns.get(k), rs_row.and_then(|r| r.get(k))) {
+                    key.insert(c.name.clone(), serde_json::to_value(val).unwrap_or(Json::Null));
+                }
+            }
+            edit.key = Some(Json::Object(key));
+        }
         let mut load_key: Option<Json> = None;
         if row >= n {
             edit.text = d
@@ -2094,17 +2174,7 @@ impl App {
                     edit.blob = Some((*len, head.clone()));
                     edit.editable = false;
                 }
-                _ if crate::grid::is_cut(d, v) => {
-                    // The key of the row, as the engine expects it.
-                    let rs_row = d.rows.as_ref().and_then(|rs| rs.rows.get(row));
-                    let mut key = serde_json::Map::new();
-                    for k in table.key_columns() {
-                        if let (Some(c), Some(val)) = (table.columns.get(k), rs_row.and_then(|r| r.get(k))) {
-                            key.insert(c.name.clone(), serde_json::to_value(val).unwrap_or(Json::Null));
-                        }
-                    }
-                    load_key = Some(Json::Object(key));
-                }
+                _ if crate::grid::is_cut(d, v) => load_key = edit.key.clone(),
                 Value::Null => {}
                 other => edit.text = other.display(),
             }

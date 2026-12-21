@@ -351,7 +351,7 @@ impl App {
             let items: [(Icon, &str, &'static str); 3] = [
                 (Icon::Download, tr("Export"), "table.export"),
                 (Icon::Upload, tr("Import"), "table.import"),
-                (Icon::Database, tr("Dump"), "table.dump"),
+                (Icon::Database, tr("Dump"), "db.dump"),
             ];
             for (icon, label, id) in items {
                 if icons::tool(ui, t, icon, label, self.enabled(id)).clicked() {
@@ -925,7 +925,7 @@ impl App {
                         ui.close();
                     }
                     ui.separator();
-                    for id in ["db.runFile", "-", "table.new", "db.new", "-", "db.drop"] {
+                    for id in ["db.runFile", "db.dump", "-", "table.new", "db.new", "-", "db.drop"] {
                         if id == "-" {
                             ui.separator();
                         } else if let Some((label, _)) = command_meta(id)
@@ -935,10 +935,6 @@ impl App {
                             ui.close();
                         }
                     }
-                    ui.separator();
-                    // Not built yet: shown, but disabled and saying when it comes.
-                    ui.add_enabled(false, egui::Button::new(tr("SQL dump…")))
-                        .on_disabled_hover_text(tr("Comes with import and export (M7)"));
                     ui.separator();
                     if ui.button(tr("Copy name")).clicked() {
                         ui.ctx().copy_text(db.clone());

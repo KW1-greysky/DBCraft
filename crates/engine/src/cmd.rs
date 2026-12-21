@@ -1393,6 +1393,85 @@ fn export_run(s: &mut Session, p: &Json) -> Result<Json> {
     Ok(json!({ "job": id }))
 }
 
+fn dump_run(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let d = dialect(s, conn);
+    let file = std::path::PathBuf::from(req_str(p, "path")?.trim());
+    let overwrite = opt_bool(p, "overwrite", false);
+    if file.exists() && !overwrite && !file.is_dir() {
+        return Ok(json!({ "exists": true, "path": file.display().to_string() }));
+    }
+    crate::export::check_path(&file, overwrite).map_err(EngineError)?;
+    let db = req_str(p, "db")?.trim().to_string();
+    if db.is_empty() {
+        return err(tr("No database given"));
+    }
+    let schema = opt_str(p, "schema").trim().to_string();
+    let mut tables: Vec<String> = match p.get("tables").filter(|v| !v.is_null()) {
+        Some(Json::Array(list)) => list
+            .iter()
+            .map(|v| v.as_str().map(str::to_string).ok_or_else(|| missing("tables")))
+            .collect::<Result<_>>()?,
+        Some(_) => return err(tr("tables must be a list of table names")),
+        None => Vec::new(),
+    };
+    if let Some(t) = p.get("table").and_then(Json::as_str) {
+        tables.push(t.to_string());
+    }
+    // SQL Server: named tables live in one schema.
+    let schema = if schema.is_empty() && !tables.is_empty() && d == Dialect::MsSql {
+        "dbo".to_string()
+    } else {
+        schema
+    };
+    let structure = opt_bool(p, "structure", true);
+    let data = opt_bool(p, "data", true);
+    if !structure && !data {
+        return err(tr("Choose structure, data or both"));
+    }
+    // Rows expected: the tree's estimates, when the tree has listed them.
+    let total: u64 = s
+        .cache
+        .objects
+        .iter()
+        .filter(|((c, cdb, cschema), _)| *c == conn && *cdb == db && (schema.is_empty() || *cschema == schema))
+        .flat_map(|(_, o)| o.tables.iter())
+        .filter(|(n, _)| tables.is_empty() || tables.contains(n))
+        .map(|(_, r)| *r)
+        .sum();
+    let label = if tables.len() == 1 {
+        trf("SQL dump of {db}", &[("db", &format!("{db}.{}", tables[0]))])
+    } else {
+        trf("SQL dump of {db}", &[("db", &db)])
+    };
+    let spec = crate::dump::DumpSpec {
+        db,
+        schema,
+        tables,
+        structure,
+        data,
+        drop: opt_bool(p, "drop", false),
+        rows_per_statement: p
+            .get("rowsPerStatement")
+            .and_then(Json::as_u64)
+            .map_or(100, |n| n.clamp(1, 1000) as usize),
+        path: file.clone(),
+        overwrite,
+        dialect: d,
+        total_rows: Some(total).filter(|n| data && *n > 0),
+    };
+    let id = s.start_job(
+        conn,
+        crate::jobs::NewJob {
+            kind: "dump",
+            label: label.to_string(),
+            path: file.display().to_string(),
+            work: crate::dump::work(spec),
+        },
+    )?;
+    Ok(json!({ "job": id }))
+}
+
 fn sqlfile_run(s: &mut Session, p: &Json) -> Result<Json> {
     let conn = req_conn(s, p)?;
     let file = std::path::PathBuf::from(req_str(p, "path")?.trim());
@@ -1802,6 +1881,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Export a table or query result to a file (job)",
         "{conn, path, format: csv|json|sql, overwrite? (else answers {exists: true}), db, schema?, table, where?, orderBy?, desc? | db?, sql (read only); csv: delimiter? (, ; tab |), header? (default true), bom?; sql: rowsPerStatement? (100), insertTable? (query results)}",
         export_run
+    ),
+    spec!(
+        "dump.run",
+        "SQL dump of a database or some tables (job)",
+        "{conn, path, db, schema? (SQL Server: one schema; default all), tables? ([names]; default the whole database with views, routines, triggers) or table?, structure? (default true), data? (default true), drop? (default false: DROP … IF EXISTS before each CREATE), rowsPerStatement? (100), overwrite? (else answers {exists: true})}",
+        dump_run
     ),
     spec!(
         "sqlfile.run",

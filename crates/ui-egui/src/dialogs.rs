@@ -9,8 +9,8 @@ use dbcraft_sql::Dialect;
 use serde_json::{Value as Json, json};
 
 use crate::app::{
-    AfterTx, App, ConnForm, ConnSection, Dialog, ExportForm, ExportFormat, Follow, ImportForm, ImportPreview,
-    RunFileForm, StructOp, Tab,
+    AfterTx, App, ConnForm, ConnSection, Dialog, DumpContent, DumpForm, ExportForm, ExportFormat, Follow, ImportForm,
+    ImportPreview, RunFileForm, StructOp, Tab,
 };
 use crate::editor::sql_view;
 use crate::icons::{self, Icon};
@@ -89,6 +89,8 @@ impl App {
                 self.export_dialog(ui, t, f)
             } else if let Dialog::RunFile(f) = &mut d {
                 self.run_file_dialog(ui, t, f)
+            } else if let Dialog::Dump(f) = &mut d {
+                self.dump_dialog(ui, t, f)
             } else if let Dialog::Import(f) = &mut d {
                 self.import_dialog(ui, t, f)
             } else if matches!(d, Dialog::About) {
@@ -1668,6 +1670,124 @@ impl App {
         });
         if start {
             match self.s.execute("export.run", &f.params()) {
+                Ok(r) if r.get("exists").and_then(Json::as_bool) == Some(true) => f.overwrite = true,
+                Ok(_) => {
+                    self.show_bottom(crate::app::BottomTab::Jobs);
+                    out = Outcome::Close;
+                }
+                Err(e) => f.error = Some(e.0),
+            }
+        }
+        out
+    }
+
+    /// SQL dump of a database or one table, as a job. Reads only: no production check.
+    fn dump_dialog(&mut self, ui: &mut Ui, t: &Tokens, f: &mut DumpForm) -> Outcome {
+        let Some(c) = self.conn(f.conn).cloned() else {
+            return Outcome::Close;
+        };
+        ui.set_width(W_MEDIUM);
+        header(
+            ui,
+            t,
+            Icon::Database,
+            t.accent,
+            &trf("SQL dump of {db}", &[("db", &f.db)]),
+        );
+        ui.label(RichText::new(&c.name).strong());
+        ui.add_space(8.0);
+        egui::Grid::new("dump")
+            .num_columns(2)
+            .spacing(vec2(14.0, 10.0))
+            .show(ui, |ui| {
+                if let Some((_, table)) = f.table.clone() {
+                    form_row(ui, tr("Scope"), |ui, _| {
+                        let mut only = f.only_table;
+                        let one = trf("Only {table}", &[("table", &table)]);
+                        if widgets::segmented(ui, t, &mut only, &[(false, tr("Whole database")), (true, one.as_str())])
+                        {
+                            f.set_only_table(only);
+                        }
+                    });
+                }
+                form_row(ui, tr("Content"), |ui, _| {
+                    widgets::segmented(
+                        ui,
+                        t,
+                        &mut f.content,
+                        &[
+                            (DumpContent::Both, tr("Structure and data")),
+                            (DumpContent::Structure, tr("Structure")),
+                            (DumpContent::Data, tr("Data")),
+                        ],
+                    );
+                });
+                form_row(ui, tr("File"), |ui, l| {
+                    if ui
+                        .add(TextEdit::singleline(&mut f.path).desired_width(360.0))
+                        .labelled_by(l)
+                        .changed()
+                    {
+                        f.overwrite = false;
+                        f.error = None;
+                    }
+                });
+                if f.content != DumpContent::Data {
+                    form_row(ui, "", |ui, _| {
+                        ui.checkbox(
+                            &mut f.drop,
+                            tr("DROP … IF EXISTS before each CREATE (replaces existing objects)"),
+                        );
+                    });
+                }
+            });
+        ui.add_space(6.0);
+        let what = if f.only_table {
+            tr("Only the table: views, routines and triggers are left out.")
+        } else {
+            tr("Tables, views, routines and triggers; triggers and (SQL Server) foreign keys come after the data.")
+        };
+        ui.add(egui::Label::new(widgets::muted(t, what).size(12.0)).wrap());
+        ui.add(
+            egui::Label::new(
+                widgets::muted(
+                    t,
+                    tr("Not included: users, rights, CREATE DATABASE. Rows are read in one snapshot where the server allows it. The dump runs as a job."),
+                )
+                .size(12.0),
+            )
+            .wrap(),
+        );
+        if f.overwrite {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(trf(
+                    "{path} exists already and will be replaced.",
+                    &[("path", f.path.trim())],
+                ))
+                .color(t.warning),
+            );
+        }
+        if let Some(e) = &f.error {
+            ui.add_space(6.0);
+            ui.label(RichText::new(e).color(t.danger));
+        }
+        ui.add_space(14.0);
+        let mut out = Outcome::Keep;
+        let mut start = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if f.overwrite { tr("Replace") } else { tr("Dump") };
+                if widgets::primary(ui, t, label).clicked() {
+                    start = true;
+                }
+                if widgets::secondary(ui, t, tr("Cancel")).clicked() {
+                    out = Outcome::Close;
+                }
+            });
+        });
+        if start {
+            match self.s.execute("dump.run", &f.params()) {
                 Ok(r) if r.get("exists").and_then(Json::as_bool) == Some(true) => f.overwrite = true,
                 Ok(_) => {
                     self.show_bottom(crate::app::BottomTab::Jobs);

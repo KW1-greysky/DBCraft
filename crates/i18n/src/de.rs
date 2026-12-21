@@ -452,10 +452,6 @@ pub const TABLE: &[(&str, &str)] = &[
     ),
     ("Not dropped: {error}", "Nicht gelöscht: {error}"),
     (
-        "Not built in yet (planned for M7)",
-        "Noch nicht eingebaut (geplant für M7)",
-    ),
-    (
         "Closed a tab with unsaved changes (asking first comes in M4)",
         "Reiter mit ungespeicherten Änderungen geschlossen (Nachfragen kommt in M4)",
     ),
@@ -718,7 +714,6 @@ pub const TABLE: &[(&str, &str)] = &[
         "Comes with the table designer (M4)",
         "Kommt mit dem Tabellen-Designer (M4)",
     ),
-    ("Comes with import and export (M7)", "Kommt mit Import und Export (M7)"),
     // M4: designer, structure changes from the tree
     (
         "(demo database: nothing was changed)",
@@ -1331,4 +1326,44 @@ pub const TABLE: &[(&str, &str)] = &[
         "{n} Zeilen wurden vorher importiert (festgeschriebene Blöcke bleiben).",
     ),
     ("{n} rows, {size} of {total}", "{n} Zeilen, {size} von {total}"),
+    ("Choose structure, data or both", "Struktur, Daten oder beides wählen"),
+    ("Content", "Inhalt"),
+    (
+        "DROP … IF EXISTS before each CREATE (replaces existing objects)",
+        "DROP … IF EXISTS vor jedem CREATE (ersetzt vorhandene Objekte)",
+    ),
+    ("Data of {table}: {error}", "Daten von {table}: {error}"),
+    ("No database given", "Keine Datenbank angegeben"),
+    (
+        "Not included: users, rights, CREATE DATABASE. Rows are read in one snapshot where the server allows it. The dump runs as a job.",
+        "Nicht enthalten: Benutzer, Rechte, CREATE DATABASE. Die Zeilen werden in einem Snapshot gelesen, wo der Server das erlaubt. Der Dump läuft als Job.",
+    ),
+    (
+        "Only the table: views, routines and triggers are left out.",
+        "Nur die Tabelle: Views, Routinen und Trigger fehlen.",
+    ),
+    ("Only {table}", "Nur {table}"),
+    (
+        "SQL dump of a database or some tables (job)",
+        "SQL-Dump einer Datenbank oder einzelner Tabellen (Job)",
+    ),
+    ("SQL dump of the database…", "SQL-Dump der Datenbank …"),
+    ("Scope", "Umfang"),
+    ("Structure", "Struktur"),
+    ("Structure and data", "Struktur und Daten"),
+    (
+        "Tables, views, routines and triggers; triggers and (SQL Server) foreign keys come after the data.",
+        "Tabellen, Views, Routinen und Trigger; Trigger und (SQL Server) Fremdschlüssel kommen nach den Daten.",
+    ),
+    ("Unknown table: {table}", "Unbekannte Tabelle: {table}"),
+    ("Whole database", "Ganze Datenbank"),
+    (
+        "no consistent snapshot (see the file head)",
+        "kein konsistenter Snapshot (siehe Dateikopf)",
+    ),
+    (
+        "tables must be a list of table names",
+        "tables muss eine Liste von Tabellennamen sein",
+    ),
+    ("{n} objects not dumped", "{n} Objekte nicht im Dump"),
 ];

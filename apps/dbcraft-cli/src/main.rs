@@ -8,6 +8,7 @@
 //!   tables CONN [--db DB] [--schema S]
 //!   query CONN SQL [--db DB] [--format table|csv|json] [--max-rows N]
 //!   export CONN (TABLE | --sql SQL) --out FILE [--format csv|json|sql] …
+//!   dump CONN [TABLE …] --out FILE [--db DB] [--schema S] [--structure-only | --data-only] …
 //!   run-file CONN FILE [--db DB] [--continue] [--confirmed]
 //!   import CONN TABLE FILE [--db DB] [--schema S] [--columns a,-,b] [--blocks] …
 //! ```
@@ -28,6 +29,12 @@ const USAGE: &str = "dbcraft-cli [--demo] <command>
   query CONN SQL [--db DB] [--format table|csv|json] [--max-rows N]
   export CONN (TABLE | --sql SQL) --out FILE [--db DB] [--schema S] [--format csv|json|sql]
          [--where W] [--delimiter , ; tab |] [--bom] [--no-header] [--overwrite]
+  dump CONN [TABLE ...] --out FILE [--db DB] [--schema S] [--structure-only | --data-only]
+         [--drop] [--overwrite]
+                                    SQL dump of the database (tables, views, routines,
+                                    triggers, data) or of the given tables only; --drop adds
+                                    DROP ... IF EXISTS; objects that could not be read are
+                                    named in the file and FILE.errors.log (exit code 1)
   run-file CONN FILE [--db DB] [--continue] [--confirmed]
                                     run an SQL file (UTF-8, or UTF-16 with BOM); stops at the
                                     first error unless --continue (errors then go to
@@ -396,6 +403,44 @@ fn run(s: &mut Session, mut args: Vec<String>) -> Result<(), Fail> {
             }
             connect(s, conn)?;
             let r = exec(s, "export.run", &p)?;
+            if r.get("exists").and_then(Json::as_bool) == Some(true) {
+                return Err(Fail(format!("{out} exists already; add --overwrite to replace it"), 1));
+            }
+            let job = r
+                .get("job")
+                .and_then(Json::as_u64)
+                .ok_or_else(|| Fail("no job started".into(), 1))?;
+            let summary = wait_job(s, job)?;
+            eprintln!("{summary}");
+            demo_note(s, conn);
+            Ok(())
+        }
+        "dump" => {
+            let db = take_opt(&mut args, "--db")?;
+            let schema = take_opt(&mut args, "--schema")?;
+            let out = take_opt(&mut args, "--out")?.ok_or_else(|| usage("dump needs --out FILE"))?;
+            let structure_only = take_flag(&mut args, "--structure-only");
+            let data_only = take_flag(&mut args, "--data-only");
+            if structure_only && data_only {
+                return Err(usage("--structure-only and --data-only exclude each other"));
+            }
+            let drop = take_flag(&mut args, "--drop");
+            let overwrite = take_flag(&mut args, "--overwrite");
+            let conn = find_conn(s, args.first().ok_or_else(|| usage("dump needs a connection"))?)?;
+            let db = db
+                .or_else(|| s.conn(conn).map(|c| c.database.clone()))
+                .unwrap_or_default();
+            if db.is_empty() {
+                return Err(usage("dump needs --db DB (the connection has no default database)"));
+            }
+            let tables: Vec<&String> = args.iter().skip(1).collect();
+            let mut p = json!({"conn": conn, "path": out, "db": db, "tables": tables,
+                "structure": !data_only, "data": !structure_only, "drop": drop, "overwrite": overwrite});
+            if let Some(sc) = schema {
+                p["schema"] = json!(sc);
+            }
+            connect(s, conn)?;
+            let r = exec(s, "dump.run", &p)?;
             if r.get("exists").and_then(Json::as_bool) == Some(true) {
                 return Err(Fail(format!("{out} exists already; add --overwrite to replace it"), 1));
             }

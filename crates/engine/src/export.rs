@@ -214,7 +214,7 @@ impl RowSink for FileSink<'_> {
 /// SELECT for a table export; for SQL INSERT only columns that can be written (no generated
 /// columns, no SQL Server rowversion). Returns the SQL, the target path and whether the
 /// INSERTs need IDENTITY_INSERT.
-fn table_select(
+pub(crate) fn table_select(
     conn: &mut dyn Connection,
     path: &ObjectPath,
     filter: &str,

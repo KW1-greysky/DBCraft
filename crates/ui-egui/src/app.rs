@@ -648,6 +648,90 @@ impl RunFileForm {
     }
 }
 
+/// What a dump holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DumpContent {
+    Both,
+    Structure,
+    Data,
+}
+
+/// The "SQL dump" dialog: a database, or one of its tables.
+pub struct DumpForm {
+    pub conn: ConnId,
+    pub db: String,
+    /// The table selected when the dialog opened: (schema, table).
+    pub table: Option<(String, String)>,
+    /// Only that table (else the whole database).
+    pub only_table: bool,
+    pub content: DumpContent,
+    pub drop: bool,
+    pub path: String,
+    /// The file exists: the next "Dump" overwrites it (after the user saw the warning).
+    pub overwrite: bool,
+    pub error: Option<String>,
+}
+
+impl DumpForm {
+    pub fn new(conn: ConnId, db: &str, table: Option<(String, String)>, only_table: bool) -> Self {
+        let mut f = Self {
+            conn,
+            db: db.to_string(),
+            only_table: only_table && table.is_some(),
+            table,
+            content: DumpContent::Both,
+            drop: false,
+            path: String::new(),
+            overwrite: false,
+            error: None,
+        };
+        f.path = f.default_path();
+        f
+    }
+
+    /// `~/Downloads/<db>.sql`, `<db>-<table>.sql` for one table.
+    pub fn default_path(&self) -> String {
+        let name = match (&self.table, self.only_table) {
+            (Some((_, t)), true) => format!("{}-{t}.sql", self.db),
+            _ => format!("{}.sql", self.db),
+        };
+        let name: String = name
+            .chars()
+            .map(|c| if matches!(c, '/' | '\\' | ':') { '_' } else { c })
+            .collect();
+        dbcraft_engine::export::default_dir().join(name).display().to_string()
+    }
+
+    /// Switch between the whole database and the table; a file name not changed by the user
+    /// follows.
+    pub fn set_only_table(&mut self, only: bool) {
+        let was_default = self.path == self.default_path();
+        self.only_table = only && self.table.is_some();
+        if was_default {
+            self.path = self.default_path();
+        }
+        self.overwrite = false;
+    }
+
+    /// Engine parameters for `dump.run`.
+    pub fn params(&self) -> Json {
+        let mut p = json!({
+            "conn": self.conn,
+            "db": self.db,
+            "path": self.path.trim(),
+            "overwrite": self.overwrite,
+            "drop": self.drop,
+            "structure": self.content != DumpContent::Data,
+            "data": self.content != DumpContent::Structure,
+        });
+        if let (Some((schema, table)), true) = (&self.table, self.only_table) {
+            p["schema"] = json!(schema);
+            p["tables"] = json!([table]);
+        }
+        p
+    }
+}
+
 /// What `import.preview` answered: file columns, their target columns, the first rows.
 pub struct ImportPreview {
     pub delimiter: String,
@@ -785,6 +869,7 @@ pub enum Dialog {
     },
     Export(Box<ExportForm>),
     RunFile(Box<RunFileForm>),
+    Dump(Box<DumpForm>),
     Import(Box<ImportForm>),
     About,
     /// The engine needs a password for this connection (`ssh`: for its SSH tunnel).
@@ -1022,6 +1107,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     u("table.export", "Export…", None),
     u("table.import", "Import CSV…", None),
     u("table.dump", "SQL dump…", None),
+    u("db.dump", "SQL dump of the database…", None),
     u("table.drop", "Drop table…", None),
     u("design.add", "Add (column, index, key or check)", None),
     u("design.remove", "Remove the selected row", None),
@@ -1059,6 +1145,7 @@ pub const MENUS: &[(&str, &[&str])] = &[
             "-",
             "query.new",
             "db.runFile",
+            "db.dump",
             "-",
             "app.settings",
             "-",
@@ -1294,6 +1381,7 @@ impl App {
             | "table.drop" | "table.truncate" | "table.rename" => self.current_table().is_some(),
             "table.new" | "db.drop" => self.selected_db().is_some_and(|(c, _, _)| self.s.is_open(c)),
             "db.new" | "db.runFile" => sel_conn.is_some_and(|c| self.s.is_open(c)),
+            "db.dump" => self.dump_target().is_some(),
             "design.add" => {
                 matches!(tab, Some(Tab::Design(d)) if !matches!(d.section, DesignSection::Options | DesignSection::Ddl))
             }
@@ -1544,7 +1632,18 @@ impl App {
                     self.dialog = Some(Dialog::Import(Box::new(ImportForm::new(obj))));
                 }
             }
-            "table.dump" => self.notify(tr("Not built in yet (planned for M7)")),
+            "table.dump" => {
+                if let Some(obj) = self.current_table() {
+                    let table = Some((obj.schema.clone(), obj.table.clone()));
+                    self.dialog = Some(Dialog::Dump(Box::new(DumpForm::new(obj.conn, &obj.db, table, true))));
+                }
+            }
+            "db.dump" => {
+                if let Some((conn, db)) = self.dump_target() {
+                    let table = self.current_table().map(|o| (o.schema, o.table));
+                    self.dialog = Some(Dialog::Dump(Box::new(DumpForm::new(conn, &db, table, false))));
+                }
+            }
             "table.drop" | "table.truncate" | "table.rename" => {
                 if let Some(obj) = self.current_table() {
                     let op = match id {
@@ -2277,6 +2376,19 @@ impl App {
     /// Advance the UI clock (notices).
     pub fn advance(&mut self, dt: f64) {
         self.now += dt;
+    }
+
+    /// The database a dump is for: selected in the tree (or of the active tab), else the
+    /// connection's default database; the connection must be open.
+    fn dump_target(&self) -> Option<(ConnId, String)> {
+        self.selected_db()
+            .filter(|(c, _, _)| Some(*c) == self.selected_conn())
+            .map(|(c, db, _)| (c, db))
+            .or_else(|| {
+                self.selected_conn()
+                    .map(|c| (c, self.conn(c).map(|x| x.database.clone()).unwrap_or_default()))
+            })
+            .filter(|(c, db)| !db.is_empty() && self.s.is_open(*c))
     }
 
     /// Export dialog for the selected table; from its data tab with that tab's filter and order.

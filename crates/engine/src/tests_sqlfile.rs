@@ -120,7 +120,7 @@ macro_rules! need_server {
 }
 
 /// Run `bytes` as an SQL file on a connection of its own, starting in `db`.
-fn run_file(
+pub(crate) fn run_file(
     cfg: &ConnConfig,
     pass: &str,
     path: PathBuf,

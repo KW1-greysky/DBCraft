@@ -1039,6 +1039,12 @@ impl App {
                 });
             }
             "export" => self.run("table.export"),
+            "dump" => {
+                self.expanded
+                    .extend(["c/1/shop".to_string(), "c/1/shop//tables".into()]);
+                self.tree_sel = Some(App::table_key(&ObjRef::new(1, "shop", "", "orders")));
+                self.run("db.dump");
+            }
             // Connection 1 is production: the dialog asks for the check.
             "runfile" => {
                 let mut f = crate::app::RunFileForm::new(1, "shop");

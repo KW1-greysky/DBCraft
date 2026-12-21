@@ -7,6 +7,7 @@
 pub mod cmd;
 pub mod csvimport;
 pub mod demo;
+pub mod dump;
 pub mod export;
 pub mod jobs;
 pub mod known_hosts;
@@ -19,6 +20,8 @@ mod worker;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_dump;
 #[cfg(test)]
 mod tests_import;
 #[cfg(test)]

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=DBCraft
+GenericName=Database Client
+Comment=Native client for MySQL, MariaDB and SQL Server
+Comment[de]=Nativer Client für MySQL, MariaDB und SQL Server
+Exec=dbcraft
+Icon=dbcraft
+Terminal=false
+Categories=Development;Database;
+Keywords=sql;mysql;mariadb;mssql;database;
+StartupWMClass=dbcraft

@@ -69,10 +69,29 @@ fn cylinder() -> Vec<Line> {
     lines
 }
 
-/// Window icon for eframe.
+/// The icon in a `size`×`size` picture with a transparent border of `margin` pixels.
+fn padded(size: u32, margin: u32) -> Vec<u8> {
+    let inner = size.saturating_sub(2 * margin);
+    let mut px = vec![0u8; (size * size * 4) as usize];
+    let row = (inner * 4) as usize;
+    if row == 0 {
+        return px;
+    }
+    for (y, line) in rgba(inner).chunks_exact(row).enumerate() {
+        let at = ((y + margin as usize) * size as usize + margin as usize) * 4;
+        if let Some(target) = px.get_mut(at..at + row) {
+            target.copy_from_slice(line);
+        }
+    }
+    px
+}
+
+/// Window icon for eframe. In the macOS Dock a picture filled to its edges looks larger than
+/// the icons around it, so there it gets a narrow border.
 pub fn icon_data() -> egui::IconData {
+    let margin = if cfg!(target_os = "macos") { 20 } else { 0 };
     egui::IconData {
-        rgba: rgba(256),
+        rgba: padded(256, margin),
         width: 256,
         height: 256,
     }
@@ -148,6 +167,17 @@ mod tests {
             *b.get(i + 2)?,
             *b.get(i + 3)?,
         ]))
+    }
+
+    #[test]
+    fn the_border_is_transparent_and_the_middle_is_not() {
+        let px = padded(64, 5);
+        let alpha = |x: usize, y: usize| px.get((y * 64 + x) * 4 + 3).copied();
+        assert_eq!(px.len(), 64 * 64 * 4);
+        assert_eq!(alpha(4, 32), Some(0));
+        assert_eq!(alpha(5, 32), Some(255));
+        assert_eq!(alpha(58, 32), Some(255));
+        assert_eq!(alpha(59, 32), Some(0));
     }
 
     #[test]

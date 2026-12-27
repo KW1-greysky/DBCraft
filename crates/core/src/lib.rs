@@ -135,7 +135,7 @@ pub struct ConnConfig {
     #[serde(default)]
     pub agent_login: String,
     /// Column name patterns agents see as `[redacted]`, e.g. `*password*`.
-    #[serde(default)]
+    #[serde(default = "default_redact")]
     pub redact: Vec<String>,
     /// Demo data set served by the in-memory driver instead of a real server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -189,10 +189,21 @@ impl ConnConfig {
 }
 
 pub fn default_redact() -> Vec<String> {
-    ["*password*", "*token*", "*secret*"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect()
+    [
+        "*password*",
+        "*passwd*",
+        "*passwort*",
+        "*kennwort*",
+        "*pwd*",
+        "*token*",
+        "*secret*",
+        "*api_key*",
+        "*apikey*",
+        "*hash*",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
 }
 
 /// Case-insensitive glob with `*` (any run) and `?` (one character).

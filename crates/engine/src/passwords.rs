@@ -44,7 +44,7 @@ pub(crate) enum Stored {
 }
 
 impl Session {
-    fn store_password(&mut self, account: &str, password: &str) -> Stored {
+    pub(crate) fn store_password(&mut self, account: &str, password: &str) -> Stored {
         if self.store.is_none() {
             return Stored::SessionOnly;
         }

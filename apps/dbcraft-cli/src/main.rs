@@ -2,6 +2,8 @@
 //!
 //! ```text
 //! dbcraft-cli [--demo] <command>
+//!   mcp                              MCP server for AI agents (stdio, read only)
+//!   mcp-password CONN                save the password of the agent login
 //!   commands                         all engine commands (JSON)
 //!   exec ID [JSON]                   run a command; waits for its request, prints JSON
 //!   conns                            list connections
@@ -19,10 +21,13 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use dbcraft_core::{Outcome, ResultSet};
+use dbcraft_engine::agent::{Agent, AgentSource};
 use dbcraft_engine::{Reply, ReqState, Session};
 use serde_json::{Value as Json, json};
 
 const USAGE: &str = "dbcraft-cli [--demo] <command>
+  mcp                               MCP server for AI agents on stdin/stdout (read only)
+  mcp-password CONN                 save the password of the agent login (read from stdin)
   commands                          all engine commands (JSON)
   exec ID [JSON]                    run a command; waits for its request, prints JSON
   conns                             list connections
@@ -78,6 +83,15 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
+    if matches!(args.first().map(String::as_str), Some("mcp" | "mcp-password")) {
+        return match mcp(args, demo) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(Fail(msg, code)) => {
+                eprintln!("{msg}");
+                ExitCode::from(code)
+            }
+        };
+    }
     let mut s = if demo {
         dbcraft_engine::demo::session()
     } else {
@@ -100,6 +114,29 @@ fn main() -> ExitCode {
             eprintln!("{msg}");
             ExitCode::from(code)
         }
+    }
+}
+
+/// The MCP server and the password of its login. Apart from the other commands: it shares no
+/// session with them and never unlocks the vault.
+fn mcp(mut args: Vec<String>, demo: bool) -> Result<(), Fail> {
+    let agent = Agent::new(if demo { AgentSource::Demo } else { AgentSource::User });
+    let cmd = args.remove(0);
+    match (cmd.as_str(), args.as_slice()) {
+        ("mcp", []) => dbcraft_mcp::serve(&agent, std::io::BufReader::new(std::io::stdin()), std::io::stdout())
+            .map_err(|e| Fail(e.to_string(), 1)),
+        ("mcp-password", [conn]) => {
+            let mut line = String::new();
+            std::io::stdin()
+                .read_line(&mut line)
+                .map_err(|e| Fail(e.to_string(), 1))?;
+            let password = line.trim_end_matches(['\r', '\n']);
+            if password.is_empty() {
+                return Err(usage("mcp-password reads the password from stdin"));
+            }
+            agent.save_password(conn, password).map_err(|e| Fail(e, 1))
+        }
+        _ => Err(usage("Wrong arguments for mcp")),
     }
 }
 

@@ -387,13 +387,13 @@ impl App {
                     ui.radio_value(
                         &mut f.agent,
                         AgentAccess::ReadOnly,
-                        tr("Read only: SELECT, SHOW, EXPLAIN (recommended)"),
+                        tr("Read only: SELECT and EXPLAIN (recommended)"),
                     );
-                    ui.add_enabled_ui(!f.production, |ui| {
+                    ui.add_enabled_ui(false, |ui| {
                         ui.radio_value(
                             &mut f.agent,
                             AgentAccess::ReadWrite,
-                            tr("Read and write: INSERT, UPDATE, DELETE with a WHERE clause"),
+                            tr("Read and write: not available yet (agents can only read)"),
                         );
                     });
                 });
@@ -428,7 +428,7 @@ impl App {
                     ui.add_space(8.0);
                     ui.label(widgets::muted(
                         t,
-                        tr("Always: never DROP or TRUNCATE, at most 500 rows per answer, 30 s per query, passwords are never shown. Redacted columns appear as [redacted]."),
+                        tr("Always: at most 500 rows per answer, 30 s per query, no passwords of connections. Redacted columns cannot be queried. Only a database login without write rights is a hard limit."),
                     ));
                 });
             }

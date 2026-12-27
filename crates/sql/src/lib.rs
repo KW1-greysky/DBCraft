@@ -5,6 +5,7 @@
 
 use std::ops::Range;
 
+pub mod agent;
 mod classify;
 pub mod csv;
 pub mod ddl;

@@ -1462,6 +1462,46 @@ impl App {
         }
     }
 
+    /// `ui.state` of the control port: what is shown, without any content.
+    pub(crate) fn control_state(&self) -> Json {
+        let tabs: Vec<Json> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                let kind = match t {
+                    Tab::Data(_) => "data",
+                    Tab::Query(_) => "query",
+                    Tab::Design(_) => "design",
+                };
+                json!({
+                    "kind": kind,
+                    "title": t.title(),
+                    "connection": self.conn(t.conn()).map(|c| c.name.clone()),
+                })
+            })
+            .collect();
+        json!({
+            "tabs": tabs,
+            "activeTab": self.active,
+            "dialogOpen": self.dialog.is_some(),
+        })
+    }
+
+    /// `ui.run` of the control port: view commands only, and never behind the user's dialog.
+    pub(crate) fn control_run(&mut self, id: &str) -> Result<Json, String> {
+        if !crate::control::UI_ALLOWED.contains(&id) {
+            return Err("this command is not available over the control port (see commands)".into());
+        }
+        if self.dialog.is_some() {
+            return Err("a dialog is open".into());
+        }
+        if !self.enabled(id) {
+            return Err("not possible right now".into());
+        }
+        self.run(id);
+        Ok(json!({ "done": id }))
+    }
+
     pub fn run(&mut self, id: &str) {
         match id {
             "conn.new" => self.dialog = Some(Dialog::Connection(Box::new(ConnForm::new(DbKind::MySql)))),

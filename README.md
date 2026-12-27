@@ -13,8 +13,8 @@ can use it from the command line.
 
 > **Status: early development (version 0.0.1).** There are no release builds yet; build it from source
 > (see below). The features listed here are built and tested against real MariaDB and SQL Server
-> servers. A first read-only [MCP server](docs/MCP.md) for AI agents is in; the remote control port is
-> next (see [Roadmap](#roadmap)).
+> servers. A first read-only [MCP server](docs/MCP.md) for AI agents and a read-only
+> [control port](docs/CONTROL.md) are in (see [Roadmap](#roadmap)).
 
 ## Features
 
@@ -124,6 +124,7 @@ dbcraft-cli blob-save CONN TABLE COLUMN FILE --key id=7
 dbcraft-cli commands                                every engine command (JSON)
 dbcraft-cli exec ID '{…}'                           run any engine command
 dbcraft-cli mcp                                     read-only MCP server (docs/MCP.md)
+dbcraft-cli control PORT METHOD [JSON]              ask a running app (docs/CONTROL.md)
 ```
 
 `--demo` uses built-in demo connections, which never reach a real server. Passwords for scripts come from
@@ -148,8 +149,7 @@ The binaries are `dbcraft` (the app) and `dbcraft-cli`. The code is checked for 
 
 ## Roadmap
 
-- **Next:** a token-protected local control
-  port for the running app. Writing through MCP is not available yet.
+- **Next:** writing for agents, once there is a security concept for it.
 - **Then:** polish, accessibility, Windows tests, CI and a first release (v0.1.0) with downloads.
 - **Later:** SQLite and PostgreSQL, a native file dialog, Windows-1252 CSV files.
 

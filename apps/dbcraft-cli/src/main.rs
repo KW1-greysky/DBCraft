@@ -3,6 +3,7 @@
 //! ```text
 //! dbcraft-cli [--demo] <command>
 //!   mcp                              MCP server for AI agents (stdio, read only)
+//!   control PORT METHOD [JSON]       ask a running app (docs/CONTROL.md)
 //!   mcp-password CONN                save the password of the agent login
 //!   commands                         all engine commands (JSON)
 //!   exec ID [JSON]                   run a command; waits for its request, prints JSON
@@ -27,6 +28,7 @@ use serde_json::{Value as Json, json};
 
 const USAGE: &str = "dbcraft-cli [--demo] <command>
   mcp                               MCP server for AI agents on stdin/stdout (read only)
+  control PORT METHOD [JSON]        ask a running `dbcraft --control PORT` (read only)
   mcp-password CONN                 save the password of the agent login (read from stdin)
   commands                          all engine commands (JSON)
   exec ID [JSON]                    run a command; waits for its request, prints JSON
@@ -83,8 +85,16 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    if matches!(args.first().map(String::as_str), Some("mcp" | "mcp-password")) {
-        return match mcp(args, demo) {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("mcp" | "mcp-password" | "control")
+    ) {
+        let apart = if args[0] == "control" {
+            control(&args[1..])
+        } else {
+            mcp(args, demo)
+        };
+        return match apart {
             Ok(()) => ExitCode::SUCCESS,
             Err(Fail(msg, code)) => {
                 eprintln!("{msg}");
@@ -137,6 +147,48 @@ fn mcp(mut args: Vec<String>, demo: bool) -> Result<(), Fail> {
             agent.save_password(conn, password).map_err(|e| Fail(e, 1))
         }
         _ => Err(usage("Wrong arguments for mcp")),
+    }
+}
+
+/// Talk to a running `dbcraft --control PORT`. The token comes from `DBCRAFT_CONTROL_TOKEN`
+/// or the app's token file.
+fn control(args: &[String]) -> Result<(), Fail> {
+    use std::io::{BufRead, BufReader, Write};
+    let (port, method) = match args {
+        [port, method] | [port, method, _] => (port.parse::<u16>(), method),
+        _ => return Err(usage("control PORT METHOD [JSON]")),
+    };
+    let port = port.map_err(|_| usage("control: PORT is a number"))?;
+    let params: Json = match args.get(2) {
+        None => json!({}),
+        Some(p) => serde_json::from_str(p).map_err(|e| usage(&format!("Invalid JSON: {e}")))?,
+    };
+    let token = std::env::var("DBCRAFT_CONTROL_TOKEN")
+        .ok()
+        .or_else(|| {
+            let file = dbcraft_engine::store::config_dir()?.join(format!("control-{port}.token"));
+            std::fs::read_to_string(file).ok().map(|t| t.trim().to_string())
+        })
+        .ok_or_else(|| Fail(format!("No control token: is `dbcraft --control {port}` running?"), 1))?;
+    let io = |e: std::io::Error| Fail(format!("127.0.0.1:{port}: {e}"), 1);
+    let conn = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(io)?;
+    let mut out = conn.try_clone().map_err(io)?;
+    let mut reader = BufReader::new(conn);
+    let mut ask = |request: Json| -> Result<Json, Fail> {
+        writeln!(out, "{request}").map_err(io)?;
+        let mut line = String::new();
+        reader.read_line(&mut line).map_err(io)?;
+        serde_json::from_str(&line).map_err(|_| Fail("The app sent no answer".into(), 1))
+    };
+    let mut reply = ask(json!({ "id": 0, "method": "auth", "params": { "token": token } }))?;
+    if reply["ok"] == json!(true) {
+        reply = ask(json!({ "id": 1, "method": method, "params": params }))?;
+    }
+    println!("{}", serde_json::to_string_pretty(&reply).unwrap_or_default());
+    if reply["ok"] == json!(true) {
+        Ok(())
+    } else {
+        Err(Fail("The request failed".into(), 1))
     }
 }
 

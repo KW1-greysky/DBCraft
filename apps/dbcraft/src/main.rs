@@ -10,7 +10,7 @@
 
 use dbcraft_ui_egui::{DbCraftApp, Lang, Options, ThemeMode};
 
-const USAGE: &str = "dbcraft [--demo] [--theme light|dark|system] [--scene NAME] [--screenshot out.png] [--size WxH] [--native-frame] [--lang de|en] [--write-icon file.png|file.ico]";
+const USAGE: &str = "dbcraft [--demo] [--theme light|dark|system] [--scene NAME] [--screenshot out.png] [--size WxH] [--native-frame] [--lang de|en] [--write-icon file.png|file.ico] [--control PORT]";
 
 /// The icon set while running. Inside a Mac app bundle there is none: macOS already shows the
 /// bundle's own icon, and one set at runtime appears larger in the Dock than that.
@@ -39,6 +39,14 @@ fn main() -> eframe::Result {
                 }
             }
             "--scene" => opts.scene = args.next(),
+            "--control" => {
+                let port = args.next().and_then(|p| p.parse().ok());
+                if port.is_none() {
+                    eprintln!("--control needs a port number\n{USAGE}");
+                    std::process::exit(2);
+                }
+                opts.control = port;
+            }
             "--demo" => opts.demo = true,
             "--native-frame" => opts.native_frame = true,
             "--lang" => {

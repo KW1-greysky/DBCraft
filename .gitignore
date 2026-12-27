@@ -3,9 +3,10 @@
 .claude/
 *.swp
 .DS_Store
-# Internal project notes stay private; only the public MCP guide is tracked
+# Internal project notes stay private; only the public guides are tracked
 /docs/*
 !/docs/MCP.md
+!/docs/CONTROL.md
 !/docs/images/
 /dist/
 /graphify-out/

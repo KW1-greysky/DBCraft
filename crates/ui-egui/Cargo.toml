@@ -18,6 +18,7 @@ egui.workspace = true
 eframe.workspace = true
 image.workspace = true
 jiff.workspace = true
+getrandom.workspace = true
 
 [dev-dependencies]
 egui_kittest = { version = "0.37", default-features = false }

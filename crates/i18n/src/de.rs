@@ -109,7 +109,6 @@ pub const TABLE: &[(&str, &str)] = &[
     ("unencrypted", "unverschlüsselt"),
     ("SSH tunnel", "SSH-Tunnel"),
     ("Agents: read only", "Agenten: nur lesen"),
-    ("Agents: read and write", "Agenten: lesen und schreiben"),
     ("No connection in use", "Keine Verbindung in Benutzung"),
     ("Transaction open", "Transaktion offen"),
     ("Auto-commit", "Auto-Commit"),

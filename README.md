@@ -148,7 +148,7 @@ The binaries are `dbcraft` (the app) and `dbcraft-cli`. The code is checked for 
 
 ## Roadmap
 
-- **Next:** test the [MCP server](docs/MCP.md) against real servers, then a token-protected local control
+- **Next:** a token-protected local control
   port for the running app. Writing through MCP is not available yet.
 - **Then:** polish, accessibility, Windows tests, CI and a first release (v0.1.0) with downloads.
 - **Later:** SQLite and PostgreSQL, a native file dialog, Windows-1252 CSV files.

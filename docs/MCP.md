@@ -3,7 +3,7 @@
 Gives AI agents **read-only** access to the connections you share with them. It talks MCP over
 stdin/stdout.
 
-> Early state: tested with the built-in demo data, not yet against real MariaDB or SQL Server servers.
+> Early state: tested against MariaDB 11.4 and SQL Server 2022 test servers, not yet in daily use.
 
 ## Set up
 

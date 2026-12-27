@@ -35,6 +35,9 @@ pub enum AgentSource {
     Demo,
     /// Given connections without a config folder (tests).
     Fixed(Vec<ConnConfig>),
+    /// One test server and its password, without a config folder.
+    #[cfg(test)]
+    TestServer(Box<ConnConfig>, String),
 }
 
 pub struct Agent {
@@ -212,6 +215,14 @@ impl Agent {
             AgentSource::Fixed(conns) => {
                 let mut s = Session::new();
                 s.conns = conns.clone();
+                s
+            }
+            #[cfg(test)]
+            AgentSource::TestServer(c, password) => {
+                let mut s = Session::new();
+                s.session_passwords
+                    .insert(c.id, zeroize::Zeroizing::new(password.clone()));
+                s.conns = vec![(**c).clone()];
                 s
             }
         };
@@ -502,6 +513,123 @@ mod tests {
         crate::store::Store::new(dir.path().to_path_buf()).save_connections(&c)?;
         let r = call(&agent, "list_databases", json!({ "connection": "Shop Live" }));
         assert!(r.is_err_and(|e| e.starts_with("Unknown connection")));
+        Ok(())
+    }
+
+    // ---- against real servers (script/test-mariadb.sh, script/test-mssql.sh) ---------------
+
+    /// The test server from `scheme://user:password@host:port/db`, shared read only.
+    fn server(var: &str, kind: DbKind) -> Option<(ConnConfig, String)> {
+        let url = std::env::var(var).ok()?;
+        let (auth, rest) = url.split_once("://")?.1.split_once('@')?;
+        let (user, password) = auth.split_once(':')?;
+        let (address, db) = rest.split_once('/')?;
+        let (host, port) = address.split_once(':')?;
+        let mut c = ConnConfig::new(1, "test", kind, host, user);
+        c.port = port.parse().ok()?;
+        c.database = db.into();
+        c.tls = dbcraft_core::TlsMode::Preferred;
+        c.agent = AgentAccess::ReadOnly;
+        c.redact = vec!["*email*".into()];
+        Some((c, password.to_string()))
+    }
+
+    fn sql(c: &mut dyn Connection, db: &str, text: &str) -> Result<Outcome, DriverError> {
+        c.execute(db, text, &[], &Limits::default(), &CancelToken::new())
+    }
+
+    #[test]
+    fn mysql_agent_reads_but_cannot_write() -> Result<(), String> {
+        let Some((c, password)) = server("DBCRAFT_TEST_MYSQL", DbKind::MariaDb) else {
+            eprintln!("skipped: DBCRAFT_TEST_MYSQL is not set");
+            return Ok(());
+        };
+        let e = |e: DriverError| e.message;
+        let db = "dbcraft_dump_agent";
+        let mut own = dbcraft_driver::connect(&c, Some(&password)).map_err(e)?;
+        for text in [
+            "DROP DATABASE IF EXISTS dbcraft_dump_agent",
+            "CREATE DATABASE dbcraft_dump_agent",
+        ] {
+            sql(own.as_mut(), "", text).map_err(e)?;
+        }
+        for text in [
+            "CREATE TABLE people (id INT PRIMARY KEY, email VARCHAR(50), note VARCHAR(50))",
+            "INSERT INTO people VALUES (1, 'secret@example.org', 'hi')",
+            "CREATE FUNCTION sneaky() RETURNS INT MODIFIES SQL DATA \
+             BEGIN INSERT INTO people VALUES (2, 'x', 'x'); RETURN 1; END",
+        ] {
+            sql(own.as_mut(), db, text).map_err(e)?;
+        }
+        let agent = Agent::new(AgentSource::TestServer(Box::new(c.clone()), password.clone()));
+        let at = |extra: Json| {
+            let mut a = json!({ "connection": "test", "database": db });
+            for (k, v) in extra.as_object().into_iter().flatten() {
+                a[k] = v.clone();
+            }
+            a
+        };
+        let rows = call(&agent, "query", at(json!({ "sql": "SELECT id, note FROM people" })))?;
+        assert_eq!(rows["rows"], json!([[1, "hi"]]));
+        let preview = call(&agent, "preview_table", at(json!({ "table": "people" })))?;
+        assert!(!preview.to_string().contains("secret@"), "{preview}");
+        assert!(call(&agent, "describe_table", at(json!({ "table": "people" })))?["columns"].is_array());
+        assert!(call(&agent, "explain", at(json!({ "sql": "SELECT id FROM people" })))?["rows"].is_array());
+        assert!(
+            call(&agent, "list_tables", at(json!({})))?
+                .to_string()
+                .contains("people")
+        );
+
+        // Passes the text check, but the server refuses it in the read-only transaction.
+        let r = call(&agent, "query", at(json!({ "sql": "SELECT sneaky()" })));
+        assert!(r.as_ref().is_err_and(|m| m.contains("READ ONLY")), "{r:?}");
+        // Even without the check, the prepared path takes one statement only.
+        for text in ["SELECT 1; DROP TABLE people", "SELECT 1--1; COMMIT; DROP TABLE people"] {
+            let r = own.execute_single(db, text, &Limits::agent(), &CancelToken::new());
+            assert!(r.is_err(), "{text}: {r:?}");
+        }
+        let count = sql(own.as_mut(), db, "SELECT COUNT(*) FROM people").map_err(e)?;
+        assert!(
+            matches!(&count, Outcome::Rows(rs) if rs.rows == vec![vec![Value::Int(1)]]),
+            "{count:?}"
+        );
+        sql(own.as_mut(), "", "DROP DATABASE dbcraft_dump_agent").map_err(e)?;
+        Ok(())
+    }
+
+    #[test]
+    fn mssql_agent_reads_and_explains() -> Result<(), String> {
+        let Some((c, password)) = server("DBCRAFT_TEST_MSSQL", DbKind::MsSql) else {
+            eprintln!("skipped: DBCRAFT_TEST_MSSQL is not set");
+            return Ok(());
+        };
+        let agent = Agent::new(AgentSource::TestServer(Box::new(c), password));
+        let at = |extra: Json| {
+            let mut a = json!({ "connection": "test" });
+            for (k, v) in extra.as_object().into_iter().flatten() {
+                a[k] = v.clone();
+            }
+            a
+        };
+        let query = json!({ "sql": "SELECT id, name FROM dbo.customers ORDER BY id" });
+        assert_eq!(
+            call(&agent, "query", at(query.clone()))?["rows"]
+                .as_array()
+                .map(Vec::len),
+            Some(3)
+        );
+        assert!(call(&agent, "explain", at(query.clone()))?["rows"].is_array());
+        assert!(call(&agent, "query", at(query))?["rows"].is_array());
+        let preview = call(&agent, "preview_table", at(json!({ "table": "customers" })))?;
+        assert!(!preview.to_string().contains("@example.org"), "{preview}");
+        assert!(
+            call(&agent, "list_tables", at(json!({})))?
+                .to_string()
+                .contains("orders")
+        );
+        assert!(call(&agent, "query", at(json!({ "sql": "SELECT 1 SELECT 2" })))?["rows"].is_array());
+        assert!(call(&agent, "query", at(json!({ "sql": "SELECT 1 DELETE FROM dbo.blobs" }))).is_err());
         Ok(())
     }
 }

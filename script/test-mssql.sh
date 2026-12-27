@@ -5,7 +5,7 @@
 #   script/test-mssql.sh stop    # removes the container and its data
 #   script/test-mssql.sh test    # start, run the SQL Server tests, stop
 #
-# Needs Podman (Linux: sudo apt install podman; macOS: brew install podman, see need-podman.sh). The image (mcr.microsoft.com/mssql/server, about
+# Needs Podman (Linux: sudo apt install podman; macOS: see need-podman.sh). The image (mcr.microsoft.com/mssql/server, about
 # 1.5 GB) stays in Podman's store; `podman rmi` removes it. The container needs about 2 GB RAM.
 # Starting it accepts the SQL Server EULA (ACCEPT_EULA=Y) for this local test server; the
 # Developer edition is free for development and tests.

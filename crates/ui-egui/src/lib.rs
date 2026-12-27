@@ -4,6 +4,7 @@
 pub mod app;
 pub mod app_icon;
 mod bridge;
+pub mod control;
 mod design;
 mod dialogs;
 mod editor;
@@ -20,6 +21,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use dbcraft_engine::agent::{Agent, AgentSource};
+
 pub use app::App;
 pub use dbcraft_i18n::Lang;
 pub use theme::ThemeMode;
@@ -34,6 +37,8 @@ pub struct Options {
     /// Named demo state, see [`App::apply_scene`].
     pub scene: Option<String>,
     /// Save a PNG of the window after a few frames and quit.
+    /// Port of the control channel ([`control`]); `None` = closed.
+    pub control: Option<u16>,
     pub screenshot: Option<PathBuf>,
     /// Use the operating system's window frame instead of DBCraft's own title bar.
     pub native_frame: bool,
@@ -42,6 +47,7 @@ pub struct Options {
 pub struct DbCraftApp {
     app: App,
     shot: Option<Shot>,
+    control: Option<control::Control>,
     frame: u64,
 }
 
@@ -77,13 +83,99 @@ impl DbCraftApp {
             requested: false,
             done: Arc::new(AtomicBool::new(false)),
         });
-        Self { app, shot, frame: 0 }
+        let demo = opts.demo || opts.scene.is_some();
+        let control = opts
+            .control
+            .and_then(|port| open_control(port, demo, cc.egui_ctx.clone()));
+        Self {
+            app,
+            shot,
+            control,
+            frame: 0,
+        }
+    }
+}
+
+fn open_control(port: u16, demo: bool, ctx: egui::Context) -> Option<control::Control> {
+    let source = if demo { AgentSource::Demo } else { AgentSource::User };
+    let token = std::env::var("DBCRAFT_CONTROL_TOKEN").ok();
+    let dir = dbcraft_engine::store::config_dir();
+    match control::start(port, token, dir, Agent::new(source), move || ctx.request_repaint()) {
+        Ok(c) => {
+            match &c.token_file {
+                Some(f) => eprintln!("control: 127.0.0.1:{} (token in {})", c.port, f.display()),
+                None => eprintln!("control: 127.0.0.1:{} (token from DBCRAFT_CONTROL_TOKEN)", c.port),
+            }
+            Some(c)
+        }
+        Err(e) => {
+            eprintln!("control: {e}");
+            None
+        }
+    }
+}
+
+/// Write a PNG into a new file readable by the user only: a screenshot may show data.
+fn write_new_png(path: &std::path::Path, img: &image::RgbaImage) -> Result<(), String> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut file, &png.into_inner()).map_err(|e| e.to_string())
+}
+
+/// Answer `ui.screenshot`: a new `.png` file only, so nothing can be overwritten.
+fn control_screenshot(ctx: &egui::Context, request: control::Request) {
+    let path = PathBuf::from(request.params["path"].as_str().unwrap_or(""));
+    let png = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    if !path.is_absolute() || !png || path.symlink_metadata().is_ok() {
+        let _ = request
+            .reply
+            .send(Err("path: an absolute .png file that does not exist yet".into()));
+        return;
+    }
+    let reply = request.reply;
+    ctx.request_screenshot(move |img| {
+        let [w, h] = img.size;
+        let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+        let saved = image::RgbaImage::from_raw(w as u32, h as u32, bytes)
+            .ok_or_else(|| "invalid image buffer".to_string())
+            .and_then(|buf| write_new_png(&path, &buf));
+        let _ = reply.send(saved.map(|()| serde_json::json!({ "path": path })));
+    });
+}
+
+impl DbCraftApp {
+    /// Answer control requests between frames.
+    fn handle_control(&mut self, ctx: &egui::Context) {
+        let Some(c) = &self.control else { return };
+        while let Ok(request) = c.requests.try_recv() {
+            let answer = match request.method.as_str() {
+                "ui.screenshot" => {
+                    control_screenshot(ctx, request);
+                    continue;
+                }
+                "ui.state" => Ok(self.app.control_state()),
+                "ui.run" => self.app.control_run(request.params["id"].as_str().unwrap_or("")),
+                _ => Err("unknown method".into()),
+            };
+            let _ = request.reply.send(answer);
+            ctx.request_repaint();
+        }
     }
 }
 
 impl eframe::App for DbCraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame += 1;
+        self.handle_control(ui.ctx());
         self.app.show(ui);
 
         if let Some(shot) = &mut self.shot {

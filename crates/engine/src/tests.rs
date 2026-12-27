@@ -1367,3 +1367,52 @@ fn mysql_lost_connections_are_opened_again_without_repeating() -> T {
     assert_ne!(third, second);
     Ok(())
 }
+
+/// A failed plan must not leave the session in SHOWPLAN mode, where queries only give plans.
+fn failed_explain_leaves_no_plan_mode(s: &mut Session, conn: u32, db: &str) -> T {
+    let failed = statements(run(
+        s,
+        "query.run",
+        json!({"conn": conn, "db": db, "sql": "SELECT * FROM dbo.no_such_table", "explain": true}),
+    )?)?;
+    assert!(failed.iter().any(|st| st.outcome.is_err()), "{failed:?}");
+    let after = statements(run(
+        s,
+        "query.run",
+        json!({"conn": conn, "db": db, "sql": "SELECT id FROM dbo.customers WHERE id = 1"}),
+    )?)?;
+    assert!(
+        matches!(&after[..], [st] if matches!(&st.outcome, Ok(Outcome::Rows(r)) if r.columns == ["id"])),
+        "{after:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_explain_on_the_demo_does_not_keep_plan_mode() -> T {
+    let mut s = demo::session();
+    failed_explain_leaves_no_plan_mode(&mut s, 3, "ErpShop")
+}
+
+#[test]
+fn mssql_failed_explain_does_not_keep_plan_mode() -> T {
+    let Ok(url) = std::env::var("DBCRAFT_TEST_MSSQL") else {
+        eprintln!("skipped: DBCRAFT_TEST_MSSQL is not set");
+        return Ok(());
+    };
+    // mssql://user:password@host:port/db
+    let parts = url.strip_prefix("mssql://").and_then(|rest| {
+        let (auth, rest) = rest.split_once('@')?;
+        let (address, db) = rest.split_once('/')?;
+        Some((auth.split_once(':')?, address.split_once(':')?, db))
+    });
+    let ((user, password), (host, port), db) = parts.ok_or("DBCRAFT_TEST_MSSQL")?;
+    let mut c = dbcraft_core::ConnConfig::new(1, "test", dbcraft_core::DbKind::MsSql, host, user);
+    c.port = port.parse().map_err(|_| "port")?;
+    c.tls = dbcraft_core::TlsMode::Preferred;
+    let mut s = Session::new();
+    s.conns = vec![c];
+    s.session_passwords
+        .insert(1, zeroize::Zeroizing::new(password.to_string()));
+    failed_explain_leaves_no_plan_mode(&mut s, 1, db)
+}

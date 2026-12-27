@@ -1039,7 +1039,10 @@ fn query_run(s: &mut Session, p: &Json) -> Result<Json> {
         ..Limits::default()
     };
     let statements: Vec<String> = list.iter().map(|(s, _)| s.clone()).collect();
-    let id = run_statements(s, (conn, session), &db, Purpose::Query, list, limits, None);
+    // The worker stops at the first error. Plan mode must end even then, or every later query
+    // of this session would only return plans.
+    let on_error = (opt_bool(p, "explain", false) && d == Dialect::MsSql).then(|| "SET SHOWPLAN_ALL OFF".to_string());
+    let id = run_statements(s, (conn, session), &db, Purpose::Query, list, limits, on_error);
     // Marked open after queueing: the BEGIN itself is not part of an earlier transaction.
     if begins {
         s.open_tx.insert((conn, session), true);

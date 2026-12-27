@@ -2,6 +2,7 @@
 //! commands (`bridge.rs`), so the CLI and (from M8) MCP can do the same things.
 
 pub mod app;
+pub mod app_icon;
 mod bridge;
 mod design;
 mod dialogs;

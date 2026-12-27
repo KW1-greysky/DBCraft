@@ -3,14 +3,27 @@
 //! DBCraft desktop app.
 //!
 //! ```text
-//! dbcraft [--demo] [--theme light|dark|system] [--scene NAME] [--screenshot out.png] [--size 1440x900] [--native-frame] [--lang de|en]
+//! dbcraft [--demo] [--theme light|dark|system] [--scene NAME] [--screenshot out.png] [--size 1440x900] [--native-frame] [--lang de|en] [--write-icon file.png|file.ico]
 //! ```
 //! Scenes: empty, main, edits, filter, readonly, live, query, complete, mssql, explain, design, ddl,
 //! connect, ssh, agents, drop, export, palette, jobs, history, log.
 
 use dbcraft_ui_egui::{DbCraftApp, Lang, Options, ThemeMode};
 
-const USAGE: &str = "dbcraft [--demo] [--theme light|dark|system] [--scene NAME] [--screenshot out.png] [--size WxH] [--native-frame] [--lang de|en]";
+const USAGE: &str = "dbcraft [--demo] [--theme light|dark|system] [--scene NAME] [--screenshot out.png] [--size WxH] [--native-frame] [--lang de|en] [--write-icon file.png|file.ico]";
+
+/// The icon set while running. Inside a Mac app bundle there is none: macOS already shows the
+/// bundle's own icon, and one set at runtime appears larger in the Dock than that.
+fn window_icon() -> eframe::egui::IconData {
+    let bundled = cfg!(target_os = "macos")
+        && std::env::current_exe().is_ok_and(|exe| exe.parent().is_some_and(|p| p.ends_with("Contents/MacOS")));
+    if bundled {
+        // eframe leaves the system's icon alone for an empty one.
+        eframe::egui::IconData::default()
+    } else {
+        dbcraft_ui_egui::app_icon::icon_data()
+    }
+}
 
 fn main() -> eframe::Result {
     let mut opts = Options::default();
@@ -43,6 +56,14 @@ fn main() -> eframe::Result {
                     size = [w, h];
                 }
             }
+            "--write-icon" => {
+                let path = args.next().unwrap_or_else(|| "dbcraft.png".into());
+                if let Err(e) = dbcraft_ui_egui::app_icon::write_icon(std::path::Path::new(&path), 512) {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
             "--help" | "-h" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -54,6 +75,7 @@ fn main() -> eframe::Result {
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("DBCraft")
         .with_app_id("dbcraft")
+        .with_icon(std::sync::Arc::new(window_icon()))
         .with_inner_size(size)
         .with_min_inner_size([1024.0, 640.0]);
     if !opts.native_frame {

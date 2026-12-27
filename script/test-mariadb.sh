@@ -1,23 +1,37 @@
 #!/usr/bin/env bash
-# Throwaway MariaDB for the driver tests, run as the current user (no sudo, no container).
+# Throwaway MariaDB for the driver tests. With the server installed it runs as the current user
+# (no sudo); without it (macOS: Homebrew has no Intel build any more) in a Podman container.
 #
 #   script/test-mariadb.sh start   # prints the export line for the tests
 #   script/test-mariadb.sh stop    # stops the server and deletes its data
 #   script/test-mariadb.sh test    # start, run the MySQL tests, stop
 #
-# Needs the MariaDB server package (mariadbd, mariadb-install-db). Data lives in
+# Needs the MariaDB server (mariadbd, mariadb-install-db; macOS: brew install mariadb). Data lives in
 # $DBCRAFT_MARIADB_DIR (default /tmp/dbcraft-mariadb), port $DBCRAFT_MARIADB_PORT (33306).
+# Container: image $DBCRAFT_MARIADB_IMAGE (mariadb:11.4), port only on 127.0.0.1.
 set -euo pipefail
+PATH="$PATH:/opt/podman/bin" # the macOS installer's folder, not in every shell's PATH
 cd "$(dirname "$0")/.."
 DIR=${DBCRAFT_MARIADB_DIR:-/tmp/dbcraft-mariadb}
 PORT=${DBCRAFT_MARIADB_PORT:-33306}
 SOCK="$DIR/mysqld.sock"
 URL="mysql://dbcraft:dbcraft-test-pw@127.0.0.1:$PORT/dbcraft_test"
 
-client() { mariadb --no-defaults --socket="$SOCK" -u "$(id -un)" "$@"; }
+NAME=dbcraft-mariadb
+IMAGE=${DBCRAFT_MARIADB_IMAGE:-docker.io/library/mariadb:11.4}
+if command -v mariadbd >/dev/null; then
+  CONTAINER=0
+  FROM=127.0.0.1 # where the tests' user connects from
+  client() { mariadb --no-defaults --socket="$SOCK" -u "$(id -un)" "$@"; }
+  running() { [ -S "$SOCK" ]; }
+else
+  CONTAINER=1
+  FROM=% # connections arrive through Podman's port forwarding
+  client() { podman exec -i "$NAME" mariadb -u root "$@"; }
+  running() { [ "$(podman inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null || true)" = "true" ]; }
+fi
 
-start() {
-  if [ -S "$SOCK" ]; then echo "already running"; echo "export DBCRAFT_TEST_MYSQL=$URL"; return; fi
+start_server() {
   rm -rf "$DIR"; mkdir -p "$DIR"
   mariadb-install-db --no-defaults --user="$(id -un)" --datadir="$DIR/data" \
     --auth-root-authentication-method=socket --skip-test-db >"$DIR/install.log" 2>&1
@@ -26,14 +40,32 @@ start() {
     --skip-name-resolve >/dev/null 2>&1 &
   for _ in $(seq 1 100); do [ -S "$SOCK" ] && break; sleep 0.1; done
   [ -S "$SOCK" ] || { echo "MariaDB did not start:"; tail -20 "$DIR/error.log"; exit 1; }
-  client <<'SQL'
+}
+
+start_container() {
+  script/need-podman.sh
+  podman rm -f -v "$NAME" >/dev/null 2>&1 || true
+  # Root without password, reachable only from inside the container.
+  podman run -d --name "$NAME" -e MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1 -e MARIADB_ROOT_HOST=localhost \
+    -p "127.0.0.1:$PORT:3306" "$IMAGE" --skip-name-resolve >/dev/null
+  ready() { podman exec "$NAME" healthcheck.sh --connect --innodb_initialized >/dev/null 2>&1; }
+  for _ in $(seq 1 120); do ready && break; sleep 1; done
+  ready || { echo "MariaDB did not start:"; podman logs --tail 30 "$NAME"; exit 1; }
+}
+
+start() {
+  if running; then echo "already running"; echo "export DBCRAFT_TEST_MYSQL=$URL"; return; fi
+  if [ "$CONTAINER" = 1 ]; then start_container; else start_server; fi
+  client <<SQL
 CREATE DATABASE dbcraft_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 CREATE DATABASE dbcraft_other;
-CREATE USER 'dbcraft'@'127.0.0.1' IDENTIFIED BY 'dbcraft-test-pw';
-GRANT ALL ON dbcraft_test.* TO 'dbcraft'@'127.0.0.1';
-GRANT SELECT ON dbcraft_other.* TO 'dbcraft'@'127.0.0.1';
-GRANT ALL ON dbcraft_scratch.* TO 'dbcraft'@'127.0.0.1';
-GRANT ALL ON `dbcraft\_dump%`.* TO 'dbcraft'@'127.0.0.1';
+CREATE USER 'dbcraft'@'$FROM' IDENTIFIED BY 'dbcraft-test-pw';
+GRANT ALL ON dbcraft_test.* TO 'dbcraft'@'$FROM';
+GRANT SELECT ON dbcraft_other.* TO 'dbcraft'@'$FROM';
+GRANT ALL ON dbcraft_scratch.* TO 'dbcraft'@'$FROM';
+GRANT ALL ON \`dbcraft\_dump%\`.* TO 'dbcraft'@'$FROM';
+SQL
+  client <<'SQL'
 USE dbcraft_test;
 CREATE TABLE customers (
   id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -79,6 +111,7 @@ SQL
 }
 
 stop() {
+  if [ "$CONTAINER" = 1 ]; then podman rm -f -v "$NAME" >/dev/null 2>&1 || true; return; fi
   # Wait for the process itself: it still writes files after the socket is gone.
   if [ -f "$DIR/mysqld.pid" ]; then
     pid=$(cat "$DIR/mysqld.pid")
@@ -94,11 +127,11 @@ case "${1:-}" in
   test)
     # A server that was already running (e.g. started for trying the app) stays running;
     # only a server started here is stopped again.
-    if [ -S "$SOCK" ]; then
+    if running; then
       echo "using the running test server (it keeps running)"
       # Servers started before a grant was added get it now (idempotent).
-      client -e "GRANT ALL ON dbcraft_scratch.* TO 'dbcraft'@'127.0.0.1'"
-      client -e "GRANT ALL ON \`dbcraft\\_dump%\`.* TO 'dbcraft'@'127.0.0.1'"
+      client -e "GRANT ALL ON dbcraft_scratch.* TO 'dbcraft'@'$FROM'"
+      client -e "GRANT ALL ON \`dbcraft\\_dump%\`.* TO 'dbcraft'@'$FROM'"
     else
       start >/dev/null
       trap stop EXIT

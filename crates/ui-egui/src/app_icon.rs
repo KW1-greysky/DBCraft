@@ -23,7 +23,7 @@ pub fn rgba(size: u32) -> Vec<u8> {
         let t = ((px * vx + py * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
         ((px - vx * t).powi(2) + (py - vy * t).powi(2)).sqrt()
     };
-    let w = n * 0.042; // stroke half width
+    let w = n * 0.039; // stroke half width
     let lines = cylinder();
     for y in 0..size {
         for x in 0..size {
@@ -50,10 +50,10 @@ type Line = [(f32, f32); 2];
 
 /// The cylinder: the full top ellipse, the front halves of the middle and bottom one, two sides.
 fn cylinder() -> Vec<Line> {
-    const RX: f32 = 0.25;
-    const RY: f32 = 0.095;
-    const TOP: f32 = 0.27;
-    const BOTTOM: f32 = 0.73;
+    const RX: f32 = 0.225;
+    const RY: f32 = 0.086;
+    const TOP: f32 = 0.293;
+    const BOTTOM: f32 = 0.707;
     const STEPS: u16 = 32; // per half ellipse
     let point = |cy: f32, step: u16| {
         let a = std::f32::consts::PI * f32::from(step) / f32::from(STEPS);
@@ -69,29 +69,10 @@ fn cylinder() -> Vec<Line> {
     lines
 }
 
-/// The icon in a `size`×`size` picture with a transparent border of `margin` pixels.
-fn padded(size: u32, margin: u32) -> Vec<u8> {
-    let inner = size.saturating_sub(2 * margin);
-    let mut px = vec![0u8; (size * size * 4) as usize];
-    let row = (inner * 4) as usize;
-    if row == 0 {
-        return px;
-    }
-    for (y, line) in rgba(inner).chunks_exact(row).enumerate() {
-        let at = ((y + margin as usize) * size as usize + margin as usize) * 4;
-        if let Some(target) = px.get_mut(at..at + row) {
-            target.copy_from_slice(line);
-        }
-    }
-    px
-}
-
-/// Window icon for eframe. In the macOS Dock a picture filled to its edges looks larger than
-/// the icons around it, so there it gets a narrow border.
+/// Window icon for eframe.
 pub fn icon_data() -> egui::IconData {
-    let margin = if cfg!(target_os = "macos") { 20 } else { 0 };
     egui::IconData {
-        rgba: padded(256, margin),
+        rgba: rgba(256),
         width: 256,
         height: 256,
     }
@@ -167,17 +148,6 @@ mod tests {
             *b.get(i + 2)?,
             *b.get(i + 3)?,
         ]))
-    }
-
-    #[test]
-    fn the_border_is_transparent_and_the_middle_is_not() {
-        let px = padded(64, 5);
-        let alpha = |x: usize, y: usize| px.get((y * 64 + x) * 4 + 3).copied();
-        assert_eq!(px.len(), 64 * 64 * 4);
-        assert_eq!(alpha(4, 32), Some(0));
-        assert_eq!(alpha(5, 32), Some(255));
-        assert_eq!(alpha(58, 32), Some(255));
-        assert_eq!(alpha(59, 32), Some(0));
     }
 
     #[test]

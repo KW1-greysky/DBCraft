@@ -1428,12 +1428,8 @@ impl App {
                     }
                     if c.agent_access() != AgentAccess::None {
                         icons::show(ui, Icon::Agent, 12.0, t.text_muted);
-                        let a = if c.agent_access() == AgentAccess::ReadOnly {
-                            tr("Agents: read only")
-                        } else {
-                            tr("Agents: read and write")
-                        };
-                        ui.label(widgets::muted(t, a).size(12.0));
+                        // Writing is not available yet, whatever is configured.
+                        ui.label(widgets::muted(t, tr("Agents: read only")).size(12.0));
                     }
                 }
                 None => {

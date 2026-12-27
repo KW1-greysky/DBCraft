@@ -5,6 +5,7 @@
 
 use std::ops::Range;
 
+pub mod agent;
 mod classify;
 pub mod csv;
 pub mod ddl;
@@ -77,7 +78,7 @@ pub fn tokenize(src: &str, d: Dialect) -> Vec<Token> {
                 i += 1;
             }
             TokenKind::Whitespace
-        } else if (c == '-' && at(i + 1) == Some('-')) || (c == '#' && d == Dialect::MySql) {
+        } else if is_line_comment(d, c, at(i + 1), at(i + 2)) {
             while at(i).is_some_and(|c| c != '\n') {
                 i += 1;
             }
@@ -200,6 +201,20 @@ pub fn tokenize(src: &str, d: Dialect) -> Vec<Token> {
         });
     }
     out
+}
+
+/// `--` (or `#` in MySQL) up to the end of the line. MySQL takes `--` as a comment only before
+/// a space or control character: `1--1` is `1 - (-1)`, and what follows it is run.
+fn is_line_comment(d: Dialect, c: char, next: Option<char>, after: Option<char>) -> bool {
+    match d {
+        Dialect::MySql => {
+            c == '#'
+                || (c == '-'
+                    && next == Some('-')
+                    && after.is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control()))
+        }
+        Dialect::MsSql => c == '-' && next == Some('-'),
+    }
 }
 
 fn is_national_string(d: Dialect, c: char, next: Option<char>) -> bool {

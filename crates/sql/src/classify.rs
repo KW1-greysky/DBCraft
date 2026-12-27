@@ -157,6 +157,19 @@ mod tests {
     }
 
     #[test]
+    fn mysql_double_dash_needs_a_space_to_be_a_comment() {
+        // The server reads `1--1` as 1 - (-1), so what follows is real SQL.
+        let sql = "SELECT 1--1; DROP TABLE t";
+        assert_eq!(writing_statements(sql, Dialect::MySql), vec!["DROP TABLE t"]);
+        assert!(!is_read_only("SELECT 1--1 INTO OUTFILE '/tmp/x'", Dialect::MySql));
+        assert!(is_read_only("SELECT 1 -- DROP TABLE t", Dialect::MySql));
+        assert!(is_read_only("SELECT 1 --\tDROP TABLE t", Dialect::MySql));
+        assert!(is_read_only("SELECT 1 --", Dialect::MySql));
+        // T-SQL: `--` always starts a comment.
+        assert!(is_read_only("SELECT 1--DROP TABLE t", Dialect::MsSql));
+    }
+
+    #[test]
     fn explaining_runs_only_with_analyze_or_showplan_off() {
         assert!(!explain_runs("SELECT 1", Dialect::MySql));
         assert!(!explain_runs("UPDATE t SET a = 1", Dialect::MySql));

@@ -4,6 +4,7 @@
 //! comes back as a request result in [`Session::tick`]. Commands (`cmd.rs`) are the only way
 //! to change the state, so every client can do the same things.
 
+pub mod agent;
 pub mod blob;
 pub mod cmd;
 pub mod csvimport;

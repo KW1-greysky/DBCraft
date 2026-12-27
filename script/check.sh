@@ -69,14 +69,24 @@ missing_i18n() {
 step fmt cargo fmt --all --check
 step build cargo build --workspace
 step clippy cargo clippy --workspace --all-targets -- -D warnings
+# macOS: these two need extra tools; say so instead of failing when they are missing.
+# (brew install mingw-w64 && rustup target add x86_64-pc-windows-gnu; cargo install cargo-audit)
 if [ "$quick" -eq 0 ]; then
-  step clippy-windows cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+  if [ "$(uname -s)" = Darwin ] && ! command -v x86_64-w64-mingw32-gcc >/dev/null; then
+    echo "SKIP  clippy-windows (mingw-w64 is missing)"
+  else
+    step clippy-windows cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+  fi
 fi
 step test cargo test --workspace
 step i18n missing_i18n
 step licences python3 script/licenses.py
 if [ "$quick" -eq 0 ]; then
-  step audit cargo audit
+  if [ "$(uname -s)" = Darwin ] && ! cargo audit --version >/dev/null 2>&1; then
+    echo "SKIP  audit (cargo-audit is not installed)"
+  else
+    step audit cargo audit
+  fi
 fi
 if [ "$mariadb" -eq 1 ]; then
   step mariadb script/test-mariadb.sh test

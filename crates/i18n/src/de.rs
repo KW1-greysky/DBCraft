@@ -109,7 +109,6 @@ pub const TABLE: &[(&str, &str)] = &[
     ("unencrypted", "unverschlüsselt"),
     ("SSH tunnel", "SSH-Tunnel"),
     ("Agents: read only", "Agenten: nur lesen"),
-    ("Agents: read and write", "Agenten: lesen und schreiben"),
     ("No connection in use", "Keine Verbindung in Benutzung"),
     ("Transaction open", "Transaktion offen"),
     ("Auto-commit", "Auto-Commit"),
@@ -269,12 +268,12 @@ pub const TABLE: &[(&str, &str)] = &[
         "Nichts: Agenten sehen diese Verbindung nicht",
     ),
     (
-        "Read only: SELECT, SHOW, EXPLAIN (recommended)",
-        "Nur lesen: SELECT, SHOW, EXPLAIN (empfohlen)",
+        "Read only: SELECT and EXPLAIN (recommended)",
+        "Nur lesen: SELECT und EXPLAIN (empfohlen)",
     ),
     (
-        "Read and write: INSERT, UPDATE, DELETE with a WHERE clause",
-        "Lesen und schreiben: INSERT, UPDATE, DELETE mit WHERE-Bedingung",
+        "Read and write: not available yet (agents can only read)",
+        "Lesen und schreiben: noch nicht verfügbar (Agenten können nur lesen)",
     ),
     (
         "Production connections are always read only for agents.",
@@ -287,8 +286,8 @@ pub const TABLE: &[(&str, &str)] = &[
     ),
     ("Redact columns", "Spalten schwärzen"),
     (
-        "Always: never DROP or TRUNCATE, at most 500 rows per answer, 30 s per query, passwords are never shown. Redacted columns appear as [redacted].",
-        "Immer: nie DROP oder TRUNCATE, höchstens 500 Zeilen pro Antwort, 30 s pro Abfrage, Passwörter werden nie gezeigt. Geschwärzte Spalten erscheinen als [redacted].",
+        "Always: at most 500 rows per answer, 30 s per query, no passwords of connections. Redacted columns cannot be queried. Only a database login without write rights is a hard limit.",
+        "Immer: höchstens 500 Zeilen pro Antwort, 30 s pro Abfrage, keine Passwörter der Verbindungen. Geschwärzte Spalten sind nicht abfragbar. Eine harte Grenze ist nur ein Datenbank-Login ohne Schreibrechte.",
     ),
     ("Test connection", "Verbindung testen"),
     ("Save", "Speichern"),

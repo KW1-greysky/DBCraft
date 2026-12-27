@@ -5,12 +5,13 @@
 #   script/test-mssql.sh stop    # removes the container and its data
 #   script/test-mssql.sh test    # start, run the SQL Server tests, stop
 #
-# Needs Podman (sudo apt install podman). The image (mcr.microsoft.com/mssql/server, about
+# Needs Podman (Linux: sudo apt install podman; macOS: see need-podman.sh). The image (mcr.microsoft.com/mssql/server, about
 # 1.5 GB) stays in Podman's store; `podman rmi` removes it. The container needs about 2 GB RAM.
 # Starting it accepts the SQL Server EULA (ACCEPT_EULA=Y) for this local test server; the
 # Developer edition is free for development and tests.
 # Port $DBCRAFT_MSSQL_PORT (14333), only on 127.0.0.1.
 set -euo pipefail
+PATH="$PATH:/opt/podman/bin" # the macOS installer's folder, not in every shell's PATH
 cd "$(dirname "$0")/.."
 NAME=dbcraft-mssql
 IMAGE=${DBCRAFT_MSSQL_IMAGE:-mcr.microsoft.com/mssql/server:2022-latest}
@@ -32,7 +33,7 @@ sql() {
 }
 
 start() {
-  command -v podman >/dev/null || { echo "Podman is missing: sudo apt install -y podman"; exit 1; }
+  script/need-podman.sh
   if running; then echo "already running"; echo "export DBCRAFT_TEST_MSSQL=$URL"; return; fi
   podman rm -f "$NAME" >/dev/null 2>&1 || true
   podman run -d --name "$NAME" -e ACCEPT_EULA=Y -e "MSSQL_SA_PASSWORD=$SA_PW" -e MSSQL_PID=Developer \

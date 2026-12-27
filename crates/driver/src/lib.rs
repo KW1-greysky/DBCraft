@@ -204,6 +204,12 @@ pub trait Connection: Send {
         cancel: &CancelToken,
     ) -> Result<Outcome>;
 
+    /// Run `sql` so that the server accepts exactly one statement (agent queries). Drivers
+    /// whose plain path takes several statements per call (MySQL) must override this.
+    fn execute_single(&mut self, db: &str, sql: &str, limits: &Limits, cancel: &CancelToken) -> Result<Outcome> {
+        self.execute(db, sql, &[], limits, cancel)
+    }
+
     /// Like [`Connection::execute`], with every result of the statement: a T-SQL batch can give
     /// several result sets and row counts. An error ends the list.
     fn execute_all(
@@ -281,6 +287,9 @@ struct Tunneled {
 impl Connection for Tunneled {
     fn info(&self) -> &ServerInfo {
         self.inner.info()
+    }
+    fn execute_single(&mut self, db: &str, sql: &str, limits: &Limits, cancel: &CancelToken) -> Result<Outcome> {
+        self.inner.execute_single(db, sql, limits, cancel)
     }
     fn databases(&mut self) -> Result<Vec<String>> {
         self.inner.databases()

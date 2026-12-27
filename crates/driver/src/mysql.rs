@@ -527,6 +527,75 @@ async fn watch(
     }
 }
 
+impl MySqlConn {
+    /// `prepared`: use the binary protocol even without parameters. The server prepares only
+    /// one statement, while the text protocol runs everything separated by `;`.
+    fn run(
+        &mut self,
+        db: &str,
+        sql: &str,
+        params: &[Value],
+        limits: &Limits,
+        cancel: &CancelToken,
+        prepared: bool,
+    ) -> Result<Outcome> {
+        cancel.check()?;
+        self.use_db(db)?;
+        let params: Vec<mysql_async::Value> = params.iter().map(param).collect::<Result<_>>()?;
+        let opts = self.opts.clone();
+        let rt = &self.rt;
+        let conn = self
+            .conn
+            .as_mut()
+            .ok_or_else(|| err(ErrorKind::Connect, "The connection is closed"))?;
+        let id = conn.id();
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let max_rows = limits.max_rows;
+        let max_cell = limits.max_cell_bytes;
+        let fut = async {
+            let watcher = tokio::spawn(watch(
+                opts,
+                id,
+                cancel.clone(),
+                stop.clone(),
+                done.clone(),
+                limits.timeout_ms,
+            ));
+            // Text protocol without parameters (every statement works), binary with them.
+            let result = if params.is_empty() && !prepared {
+                match conn.query_iter(sql).await {
+                    Ok(res) => read_result(res, max_rows, max_cell, &stop).await,
+                    Err(e) => Err(e),
+                }
+            } else {
+                match conn.exec_iter(sql, Params::Positional(params)).await {
+                    Ok(res) => read_result(res, max_rows, max_cell, &stop).await,
+                    Err(e) => Err(e),
+                }
+            };
+            done.store(true, Ordering::SeqCst);
+            let _ = watcher.await;
+            result
+        };
+        let r = rt.block_on(fut);
+        match r {
+            Ok(o) => Ok(o),
+            Err(e) => {
+                let mapped = map_err(e);
+                if mapped.kind == ErrorKind::Cancelled && !cancel.is_cancelled() {
+                    Err(err(
+                        ErrorKind::Cancelled,
+                        format!("Stopped after the time limit of {} s", limits.timeout_ms / 1000),
+                    ))
+                } else {
+                    Err(mapped)
+                }
+            }
+        }
+    }
+}
+
 impl Connection for MySqlConn {
     fn ping(&mut self) -> Result<()> {
         let rt = &self.rt;
@@ -780,60 +849,11 @@ impl Connection for MySqlConn {
         limits: &Limits,
         cancel: &CancelToken,
     ) -> Result<Outcome> {
-        cancel.check()?;
-        self.use_db(db)?;
-        let params: Vec<mysql_async::Value> = params.iter().map(param).collect::<Result<_>>()?;
-        let opts = self.opts.clone();
-        let rt = &self.rt;
-        let conn = self
-            .conn
-            .as_mut()
-            .ok_or_else(|| err(ErrorKind::Connect, "The connection is closed"))?;
-        let id = conn.id();
-        let stop = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
-        let max_rows = limits.max_rows;
-        let max_cell = limits.max_cell_bytes;
-        let fut = async {
-            let watcher = tokio::spawn(watch(
-                opts,
-                id,
-                cancel.clone(),
-                stop.clone(),
-                done.clone(),
-                limits.timeout_ms,
-            ));
-            // Text protocol without parameters (every statement works), binary with them.
-            let result = if params.is_empty() {
-                match conn.query_iter(sql).await {
-                    Ok(res) => read_result(res, max_rows, max_cell, &stop).await,
-                    Err(e) => Err(e),
-                }
-            } else {
-                match conn.exec_iter(sql, Params::Positional(params)).await {
-                    Ok(res) => read_result(res, max_rows, max_cell, &stop).await,
-                    Err(e) => Err(e),
-                }
-            };
-            done.store(true, Ordering::SeqCst);
-            let _ = watcher.await;
-            result
-        };
-        let r = rt.block_on(fut);
-        match r {
-            Ok(o) => Ok(o),
-            Err(e) => {
-                let mapped = map_err(e);
-                if mapped.kind == ErrorKind::Cancelled && !cancel.is_cancelled() {
-                    Err(err(
-                        ErrorKind::Cancelled,
-                        format!("Stopped after the time limit of {} s", limits.timeout_ms / 1000),
-                    ))
-                } else {
-                    Err(mapped)
-                }
-            }
-        }
+        self.run(db, sql, params, limits, cancel, false)
+    }
+
+    fn execute_single(&mut self, db: &str, sql: &str, limits: &Limits, cancel: &CancelToken) -> Result<Outcome> {
+        self.run(db, sql, &[], limits, cancel, true)
     }
 
     fn stream(

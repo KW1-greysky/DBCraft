@@ -17,6 +17,7 @@ dbcraft-sql = { path = "crates/sql" }       # L1 (text tools, uses core)
 dbcraft-driver = { path = "crates/driver" } # L1 (uses sql for the demo database)
 dbcraft-engine = { path = "crates/engine" } # L2
 dbcraft-ui-egui = { path = "crates/ui-egui" } # L3
+dbcraft-mcp = { path = "crates/mcp" }       # L3
 # external
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1102,6 +1102,7 @@ dependencies = [
  "dbcraft-core",
  "dbcraft-engine",
  "dbcraft-i18n",
+ "dbcraft-mcp",
  "serde_json",
 ]
 
@@ -1153,6 +1154,15 @@ name = "dbcraft-i18n"
 version = "0.0.1"
 dependencies = [
  "jiff",
+]
+
+[[package]]
+name = "dbcraft-mcp"
+version = "0.0.1"
+dependencies = [
+ "dbcraft-driver",
+ "dbcraft-engine",
+ "serde_json",
 ]
 
 [[package]]

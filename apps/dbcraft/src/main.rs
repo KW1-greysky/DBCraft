@@ -87,7 +87,15 @@ fn main() -> eframe::Result {
         .with_inner_size(size)
         .with_min_inner_size([1024.0, 640.0]);
     if !opts.native_frame {
-        viewport = viewport.with_decorations(false);
+        viewport = if cfg!(target_os = "macos") {
+            // Keep the system's window buttons and resizing, draw our title bar below them.
+            viewport
+                .with_fullsize_content_view(true)
+                .with_titlebar_shown(false)
+                .with_title_shown(false)
+        } else {
+            viewport.with_decorations(false)
+        };
     }
     let native = eframe::NativeOptions {
         viewport,

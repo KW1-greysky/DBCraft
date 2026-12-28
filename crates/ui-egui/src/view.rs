@@ -95,6 +95,9 @@ enum TreeAction {
     ShowDdl(ObjRef),
 }
 
+/// Room for the close, minimize and zoom buttons of macOS.
+const MAC_BUTTONS_W: f32 = 70.0;
+
 impl App {
     pub fn show(&mut self, ui: &mut Ui) {
         let t = Tokens::for_theme(ui.ctx().theme());
@@ -215,6 +218,13 @@ impl App {
         ui.ctx().set_theme(self.theme.preference());
     }
 
+    /// A command picked in the system's menu bar: same rules as for a shortcut.
+    pub fn menu_command(&mut self, id: &'static str) {
+        if self.dialog.is_none() && self.palette.is_none() && self.enabled(id) {
+            self.run(id);
+        }
+    }
+
     // ---- shortcuts ------------------------------------------------------------------------
 
     fn shortcuts(&mut self, ui: &mut Ui) {
@@ -283,11 +293,17 @@ impl App {
             w.open.bg_stroke = Stroke::NONE;
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.spacing_mut().button_padding.x = 8.0;
+            // macOS draws its window buttons over the left end of this bar.
+            let mac_frame = self.custom_frame && cfg!(target_os = "macos");
+            if mac_frame {
+                ui.add_space(MAC_BUTTONS_W);
+            }
             logo(ui, t);
             ui.add_space(6.0);
             ui.label(RichText::new("DBCraft").strong().size(14.0));
             ui.add_space(12.0);
-            for (menu, ids) in MENUS {
+            let menus: &[(&str, &[&str])] = if self.native_menu { &[] } else { MENUS };
+            for (menu, ids) in menus {
                 ui.menu_button(RichText::new(tr(menu)).color(t.text_muted), |ui| {
                     ui.set_min_width(250.0);
                     for id in *ids {
@@ -310,7 +326,7 @@ impl App {
                 });
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.custom_frame {
+                if self.custom_frame && !mac_frame {
                     window_controls(ui, t);
                     ui.add_space(10.0);
                 }

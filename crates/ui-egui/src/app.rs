@@ -1111,6 +1111,8 @@ pub struct App {
     pub theme: ThemeMode,
     pub lang: Lang,
     pub custom_frame: bool,
+    /// The system's menu bar shows the menus (macOS).
+    pub native_menu: bool,
     pub expanded: HashSet<String>,
     pub tree_sel: Option<String>,
     /// Tabs changed their position: text field state kept by position is stale.
@@ -1298,6 +1300,7 @@ impl App {
             theme,
             lang,
             custom_frame: true,
+            native_menu: false,
             expanded: HashSet::new(),
             tree_sel: None,
             tabs_moved: false,

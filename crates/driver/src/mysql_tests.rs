@@ -490,3 +490,16 @@ fn mysql_switches_databases_and_reports_server_errors() -> T {
     assert!(e.is_err());
     Ok(())
 }
+
+/// The cancel watcher must not add its 40 ms tick to each statement (100 would take 4 s).
+#[test]
+fn mysql_short_statements_do_not_wait_for_the_cancel_watcher() -> T {
+    let (cfg, pass) = need_server!();
+    let mut c = open(&cfg, &pass)?;
+    let started = Instant::now();
+    for _ in 0..100 {
+        rows(&mut c, "SELECT 1", &[])?;
+    }
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    Ok(())
+}

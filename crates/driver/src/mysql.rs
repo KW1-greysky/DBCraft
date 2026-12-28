@@ -21,6 +21,7 @@ use dbcraft_sql::{Dialect, quote_ident};
 use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Column, Conn, Opts, OptsBuilder, Params, Row, SslOpts};
+use tokio::sync::Notify;
 
 use crate::{
     CATALOG_BYTES, CATALOG_ROWS, CATALOG_TIME, CATALOG_TOO_MUCH, CancelToken, Connection, DriverError, ErrorKind,
@@ -530,20 +531,15 @@ async fn stream_result<P: mysql_async::prelude::Protocol>(
 }
 
 /// Watches a running statement: on cancel or time-out it sends KILL QUERY on a second
-/// connection. Ends when `done` is set.
-async fn watch(
-    opts: Opts,
-    id: u32,
-    cancel: CancelToken,
-    stop: Arc<AtomicBool>,
-    done: Arc<AtomicBool>,
-    timeout_ms: u64,
-) {
+/// connection. Ends as soon as `done` is notified (waiting for the next tick would add up to 40 ms
+/// to every statement).
+async fn watch(opts: Opts, id: u32, cancel: CancelToken, stop: Arc<AtomicBool>, done: Arc<Notify>, timeout_ms: u64) {
     let start = tokio::time::Instant::now();
     loop {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        if done.load(Ordering::SeqCst) {
-            return;
+        // `notify_one` keeps a permit, so a statement that ended before this line is not missed.
+        tokio::select! {
+            () = done.notified() => return,
+            () = tokio::time::sleep(Duration::from_millis(40)) => {}
         }
         let timed_out = timeout_ms > 0 && start.elapsed() >= Duration::from_millis(timeout_ms);
         if cancel.is_cancelled() || stop.load(Ordering::SeqCst) || timed_out {
@@ -579,7 +575,7 @@ impl MySqlConn {
             .ok_or_else(|| err(ErrorKind::Connect, "The connection is closed"))?;
         let id = conn.id();
         let stop = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(Notify::new());
         let max_rows = limits.max_rows;
         let max_cell = limits.max_cell_bytes;
         let fut = async {
@@ -603,7 +599,7 @@ impl MySqlConn {
                     Err(e) => Err(e),
                 }
             };
-            done.store(true, Ordering::SeqCst);
+            done.notify_one();
             let _ = watcher.await;
             result
         };
@@ -904,7 +900,7 @@ impl Connection for MySqlConn {
             .ok_or_else(|| err(ErrorKind::Connect, "The connection is closed"))?;
         let id = conn.id();
         let stop = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(Notify::new());
         let fut = async {
             let watcher = tokio::spawn(watch(opts, id, cancel.clone(), stop.clone(), done.clone(), 0));
             let result = if params.is_empty() {
@@ -918,7 +914,7 @@ impl Connection for MySqlConn {
                     Err(e) => Err(map_err(e)),
                 }
             };
-            done.store(true, Ordering::SeqCst);
+            done.notify_one();
             let _ = watcher.await;
             result
         };

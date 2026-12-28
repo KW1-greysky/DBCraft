@@ -34,7 +34,7 @@ jobs:
       - run: cargo test --workspace --locked
       - name: Licences and translations
         if: runner.os == 'Linux'
-        run: python3 script/licenses.py && test -z "$(python3 script/i18n-keys.py --missing)"
+        run: python3 script/licenses.py && python3 script/third-party-licenses.py "$RUNNER_TEMP/notices.txt" && test -z "$(python3 script/i18n-keys.py --missing)"
 
   # MariaDB, SQL Server and an OpenSSH tunnel in Podman containers. Starting SQL Server accepts
   # Microsoft's EULA for this throwaway test server (see script/test-mssql.sh).

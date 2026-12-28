@@ -2391,10 +2391,10 @@ impl App {
 fn about(ui: &mut Ui, t: &Tokens) -> Outcome {
     ui.set_width(W_MEDIUM);
     header(ui, t, Icon::Database, t.accent, "DBCraft");
-    ui.label(trf("Version {v} · clickdummy", &[("v", env!("CARGO_PKG_VERSION"))]));
+    ui.label(trf("Version {v}", &[("v", env!("CARGO_PKG_VERSION"))]));
     ui.add_space(6.0);
     ui.label(tr(
-        "Native database client for MySQL, MariaDB and SQL Server. Pure Rust, every action also via CLI and MCP.",
+        "Native database client for MySQL, MariaDB and SQL Server, written in Rust. Scriptable from the command line; AI agents can read via MCP.",
     ));
     ui.add_space(6.0);
     ui.label(widgets::muted(t, "MIT OR Apache-2.0"));

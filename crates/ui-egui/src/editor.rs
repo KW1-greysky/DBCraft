@@ -1,7 +1,4 @@
 //! Query tab: SQL editor with highlighting and completion; statements run in the engine.
-//!
-//! Execution is simulated on the demo data (the clickdummy has no driver yet) and every
-//! message says so; it understands just enough SQL to make the screens meaningful.
 
 use std::ops::Range;
 use std::sync::Arc;

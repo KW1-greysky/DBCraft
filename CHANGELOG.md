@@ -1,0 +1,20 @@
+# Changelog
+
+## 0.1.0 (unreleased)
+
+First release.
+
+- MySQL ≥ 5.7, MariaDB ≥ 10.4 and SQL Server ≥ 2017, with TLS, SSH tunnel and passwords in the system
+  keychain or an encrypted vault.
+- Connection tree, data grid with filters and safe editing, SQL editor with explain, history and saved
+  queries, table designer with ALTER preview.
+- Export (CSV, JSON, SQL), CSV import, SQL dump and running SQL files as background jobs.
+- Extra care for production connections.
+- Command line client `dbcraft-cli`; read-only MCP server and control port for AI agents.
+- English and German, dark and light theme. Packages for Linux, Windows and macOS.
+
+Known limits:
+
+- Packages are not signed or notarized.
+- On macOS, hints in the window say "Ctrl" where ⌘ is meant.
+- Agents cannot write.

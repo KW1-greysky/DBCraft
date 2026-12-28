@@ -1,7 +1,7 @@
 # DBCraft
 
-A native, open-source database client for **MySQL, MariaDB and SQL Server**, written in pure Rust, for Linux
-and Windows. It works the way you expect: connections and tables on the left, tabs on the right, F5 and
+A native, open-source database client for **MySQL, MariaDB and SQL Server**, written in pure Rust, for Linux,
+Windows and macOS. It works the way you expect: connections and tables on the left, tabs on the right, F5 and
 Ctrl+Enter. It changes nothing on a server before it has shown you the SQL, and it treats production
 databases with extra care. Everything the interface can do is also a command, so scripts and AI agents
 can use it from the command line.
@@ -11,10 +11,23 @@ can use it from the command line.
   <img alt="DBCraft: the connection tree on the left with tables, views and routines, a data tab with the orders table on the right" src="docs/images/main-en-light.png">
 </picture>
 
-> **Status: early development (version 0.0.1).** There are no release builds yet; build it from source
-> (see below). The features listed here are built and tested against real MariaDB and SQL Server
-> servers. A first read-only [MCP server](docs/MCP.md) for AI agents and a read-only
-> [control port](docs/CONTROL.md) are in (see [Roadmap](#roadmap)).
+> **Status: first release (0.1.0).** The features listed here are built and tested against real MariaDB
+> and SQL Server servers. Agents can only read: see the [MCP server](docs/MCP.md) and the
+> [control port](docs/CONTROL.md). What changed: [CHANGELOG](CHANGELOG.md).
+
+## Download
+
+Get the package for your system from the [releases page](https://github.com/KW1-greysky/DBCraft/releases).
+The packages are **not signed** with a paid certificate, so the system warns on the first start.
+
+| System | File | First start |
+|---|---|---|
+| macOS 11 or later (Apple Silicon and Intel) | `dbcraft-<version>-macos-universal.dmg` | Drag DBCraft to Applications, start it once, then allow it under System Settings → Privacy & Security. |
+| Windows 64-bit | `dbcraft-<version>-windows-x86_64.zip` | Unpack and run `dbcraft.exe`. In the SmartScreen notice choose "More info" → "Run anyway". |
+| Linux 64-bit | `dbcraft-<version>-linux-x86_64.tar.gz` | Unpack and run `./dbcraft` (needs a current glibc, and a desktop with Wayland or X11). |
+
+Each release is built by GitHub Actions and carries a build provenance, which you can check with
+`gh attestation verify <file> --repo KW1-greysky/DBCraft`.
 
 ## Features
 
@@ -94,6 +107,8 @@ be cancelled and do not block the rest of the app.
 
 ## Keyboard
 
+On macOS use ⌘ where the table says Ctrl (in the app, hints still read "Ctrl").
+
 | Key | Action |
 |---|---|
 | Ctrl+K | command palette |
@@ -144,13 +159,13 @@ cargo build --release
 ./target/release/dbcraft             # your own connections
 ```
 
-The binaries are `dbcraft` (the app) and `dbcraft-cli`. The code is checked for Windows
-(`x86_64-pc-windows-gnu`), but it has not been tried on Windows yet.
+The binaries are `dbcraft` (the app) and `dbcraft-cli`. CI builds and tests on Linux, Windows and macOS;
+the Windows app has not been tried by hand yet.
 
 ## Roadmap
 
-- **Next:** writing for agents, once there is a security concept for it.
-- **Then:** polish, accessibility, Windows tests, CI and a first release (v0.1.0) with downloads.
+- **Next:** polish, accessibility, signed packages.
+- **Then:** an entity relationship diagram, and writing for agents once there is a security concept for it.
 - **Later:** SQLite and PostgreSQL, a native file dialog, Windows-1252 CSV files.
 
 ## Design principles

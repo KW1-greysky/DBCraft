@@ -334,10 +334,10 @@ pub const TABLE: &[(&str, &str)] = &[
         "{path} (simulated, no file is written)",
         "{path} (simuliert, es wird keine Datei geschrieben)",
     ),
-    ("Version {v} · clickdummy", "Version {v} · Clickdummy"),
+    ("Version {v}", "Version {v}"),
     (
-        "Native database client for MySQL, MariaDB and SQL Server. Pure Rust, every action also via CLI and MCP.",
-        "Nativer Datenbank-Client für MySQL, MariaDB und SQL Server. Reines Rust, jede Aktion auch über CLI und MCP.",
+        "Native database client for MySQL, MariaDB and SQL Server, written in Rust. Scriptable from the command line; AI agents can read via MCP.",
+        "Nativer Datenbank-Client für MySQL, MariaDB und SQL Server, in Rust geschrieben. Über die Kommandozeile skriptbar; KI-Agenten können per MCP lesen.",
     ),
     // M1: engine commands (labels in `dbcraft-cli commands`) and messages
     ("List connections", "Verbindungen auflisten"),

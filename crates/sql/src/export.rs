@@ -3,6 +3,8 @@
 //! through f64, NULL is empty in CSV (empty text in export files `""`) and `null` in JSON, binary values are hex (`0x…`). No IO:
 //! [`Encoder`] turns rows into text pieces that the caller writes.
 
+use std::borrow::Cow;
+
 use dbcraft_core::{ObjectPath, Value};
 
 use crate::{Dialect, generate, quote_ident};
@@ -27,6 +29,21 @@ pub fn plain(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Bytes { len, head } if complete(*len, head) => hex(head),
         other => other.display(),
+    }
+}
+
+/// A spreadsheet runs text as a formula when it starts like one: such text gets a `'` in front.
+/// Numbers and phone numbers (`-12`, `+49 170 1`) stay as they are.
+pub fn formula_safe(s: &str) -> Cow<'_, str> {
+    let formula = match s.chars().next() {
+        Some('=' | '@' | '\t' | '\r') => true,
+        Some('+' | '-') => s.chars().any(|c| c.is_alphabetic() || c == '|' || c == '!'),
+        _ => false,
+    };
+    if formula {
+        Cow::Owned(format!("'{s}"))
+    } else {
+        Cow::Borrowed(s)
     }
 }
 
@@ -81,6 +98,16 @@ pub fn json_object(columns: &[String], row: &[Value]) -> String {
     out
 }
 
+/// `-?digits[.digits]`.
+fn is_decimal(s: &str) -> bool {
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let s = s.strip_prefix('-').unwrap_or(s);
+    match s.split_once('.') {
+        Some((whole, part)) => digits(whole) && digits(part),
+        None => digits(s),
+    }
+}
+
 /// SQL literal that the server reads back as the same value. MySQL: backslashes escaped (the
 /// default `sql_mode` treats them as escapes); T-SQL: text as `N'…'` (Unicode). Binary values
 /// that were not read completely cannot be written: `None`.
@@ -88,6 +115,8 @@ pub fn sql_literal(v: &Value, d: Dialect) -> Option<String> {
     Some(match v {
         Value::Null => "NULL".into(),
         Value::Float(f) if !f.is_finite() => "NULL".into(),
+        // A decimal is the server's text: written bare only when it really is a number.
+        Value::Dec(s) if !is_decimal(s) => return sql_literal(&Value::Text(s.clone()), d),
         Value::Int(_) | Value::UInt(_) | Value::Float(_) | Value::Dec(_) | Value::Bool(_) => generate::literal(v),
         Value::Bytes { len, head } if complete(*len, head) => match d {
             Dialect::MySql if head.is_empty() => "X''".into(),
@@ -148,6 +177,8 @@ pub enum Format {
     Csv {
         delimiter: char,
         header: bool,
+        /// See [`formula_safe`].
+        guard: bool,
     },
     /// An array of objects, one per line.
     Json,
@@ -186,8 +217,19 @@ impl Encoder {
             Format::Csv {
                 delimiter,
                 header: true,
+                guard,
             } => {
-                let mut s = csv_line(columns.iter().map(String::as_str), *delimiter);
+                let names: Vec<Cow<'_, str>> = columns
+                    .iter()
+                    .map(|c| {
+                        if *guard {
+                            formula_safe(c)
+                        } else {
+                            Cow::Borrowed(c.as_str())
+                        }
+                    })
+                    .collect();
+                let mut s = csv_line(names.iter().map(AsRef::as_ref), *delimiter);
                 s.push_str("\r\n");
                 s
             }
@@ -209,12 +251,13 @@ impl Encoder {
     pub fn row(&mut self, row: Vec<Value>) -> String {
         self.rows += 1;
         match &self.format {
-            Format::Csv { delimiter, .. } => {
+            Format::Csv { delimiter, guard, .. } => {
                 // NULL is an empty field, empty text `""`: the import tells them apart.
                 let cells: Vec<String> = row
                     .iter()
                     .map(|v| match v {
                         Value::Text(t) if t.is_empty() => "\"\"".to_string(),
+                        Value::Text(t) if *guard => csv_field(&formula_safe(t), *delimiter),
                         v => csv_field(&plain(v), *delimiter),
                     })
                     .collect();
@@ -280,6 +323,23 @@ impl Encoder {
 mod tests {
     use super::*;
 
+    #[test]
+    fn text_that_a_spreadsheet_would_run_is_defused() {
+        for text in ["=1+1", "@SUM(A1)", "+cmd|' /C calc'!A0", "-HYPERLINK(1)"] {
+            assert!(formula_safe(text).starts_with('\''), "{text}");
+        }
+        for text in ["-12.50", "+49 170 123", "a=b", ""] {
+            assert_eq!(formula_safe(text), text);
+        }
+    }
+
+    #[test]
+    fn a_decimal_that_is_no_number_is_quoted() {
+        let lit = |s: &str| sql_literal(&Value::Dec(s.into()), Dialect::MySql);
+        assert_eq!(lit("-12.50").as_deref(), Some("-12.50"));
+        assert_eq!(lit("1); DROP TABLE x; -- ").as_deref(), Some("'1); DROP TABLE x; -- '"));
+    }
+
     fn run(format: Format, cols: &[&str], rows: Vec<Vec<Value>>) -> String {
         let cols: Vec<String> = cols.iter().map(|c| c.to_string()).collect();
         let mut e = Encoder::new(format);
@@ -297,6 +357,7 @@ mod tests {
             Format::Csv {
                 delimiter: ';',
                 header: true,
+                guard: true,
             },
             &["id", "note;x"],
             vec![

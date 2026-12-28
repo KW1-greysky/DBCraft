@@ -88,6 +88,37 @@ fn is_name(k: TokenKind) -> bool {
     matches!(k, TokenKind::Keyword | TokenKind::Ident | TokenKind::QuotedIdent)
 }
 
+/// A number directly followed by a word, or a word by `#` / `$`: the server may split the text
+/// elsewhere than [`tokenize`] does.
+pub(crate) fn glued(sql: &str, tokens: &[Token]) -> bool {
+    tokens.windows(2).any(|w| {
+        let [a, b] = w else {
+            return false;
+        };
+        let next = sql.get(b.range.clone()).unwrap_or("");
+        match a.kind {
+            TokenKind::Number => is_name(b.kind) || next.starts_with(['$', '#', '@']),
+            TokenKind::Keyword | TokenKind::Ident => next.starts_with(['#', '$']),
+            _ => false,
+        }
+    })
+}
+
+/// Is the `(` at `open` a column list, as in `(…) AS x(a, b)`? Type arguments (`decimal(10,2)`,
+/// `nvarchar(max)`) are no names.
+fn renames_columns(sql: &str, t: &[&Token], open: usize) -> bool {
+    let at = |back: usize| open.checked_sub(back).and_then(|i| t.get(i));
+    let text = |tok: &Token| sql.get(tok.range.clone()).unwrap_or("");
+    let alias = at(1).is_some_and(|a| matches!(a.kind, TokenKind::Ident | TokenKind::QuotedIdent));
+    let after_parens = at(2).is_some_and(|p| {
+        text(p) == ")" || (text(p).eq_ignore_ascii_case("AS") && at(3).is_some_and(|p| text(p) == ")"))
+    });
+    let named = t
+        .get(open + 1)
+        .is_some_and(|n| is_name(n.kind) && !text(n).eq_ignore_ascii_case("MAX"));
+    alias && after_parens && named
+}
+
 /// Check one query of an agent and return it without a trailing `;`. `is_secret` says whether
 /// a name is a redacted column; `redacting` = the connection has any such pattern.
 pub fn check_agent_query(
@@ -109,6 +140,10 @@ pub fn check_agent_query(
     }
     let mut t: Vec<&Token> = all.iter().filter(|t| t.kind != TokenKind::Whitespace).collect();
     let text = |t: &Token| sql.get(t.range.clone()).unwrap_or("");
+    // `1eDELETE`: T-SQL reads the number `1e` and then `DELETE`, so words that touch cannot be trusted.
+    if glued(sql, &all) {
+        return no("a number or name runs into the next word: put a space between them");
+    }
     if t.last().is_some_and(|t| text(t) == ";") {
         t.pop();
     }
@@ -143,6 +178,14 @@ pub fn check_agent_query(
             if BANNED.contains(&upper.as_str()) {
                 return Err(format!("\"{name}\" is not allowed"));
             }
+            // Built-in `fn_…` functions read files and the log without a schema; own ones need one.
+            let qualified =
+                i >= 2 && t.get(i - 1).is_some_and(|p| text(p) == ".") && t.get(i - 2).is_some_and(|p| is_name(p.kind));
+            if d == Dialect::MsSql && upper.starts_with("FN_") && !qualified {
+                return Err(format!(
+                    "\"{name}\" is not allowed: name the schema of your own functions"
+                ));
+            }
             if is_system_name(&name) {
                 return Err(format!("system schema \"{name}\" is not allowed"));
             }
@@ -162,6 +205,10 @@ pub fn check_agent_query(
                     ));
                 }
             }
+        }
+        // `(…) AS x(a, b)` renames columns without naming them.
+        if redacting && raw == "(" && renames_columns(sql, &t, i) {
+            return no("column lists after a table alias are not allowed on connections with redacted columns");
         }
         // `*` would fetch redacted columns, and they could then be renamed.
         if redacting && raw == "*" {
@@ -249,6 +296,34 @@ mod tests {
     }
 
     #[test]
+    fn words_that_touch_and_builtin_functions_are_refused() {
+        for (sql, d) in [
+            ("SELECT 1eDELETE FROM t", Dialect::MsSql),
+            ("SELECT 1.eEXEC p", Dialect::MsSql),
+            ("SELECT 1 AS a, 1eCOMMIT", Dialect::MsSql),
+            ("SELECT 1.1e*1.1e,3 FROM users", Dialect::MySql),
+            ("SELECT 2fa_code FROM u", Dialect::MySql),
+            ("SELECT u.2fa_code FROM u", Dialect::MySql),
+            ("SELECT a FROM fn_trace_gettable('x', default)", Dialect::MsSql),
+            ("SELECT a FROM [fn_dblog](NULL, NULL)", Dialect::MsSql),
+            (
+                "SELECT a FROM db..fn_get_audit_file('x', default, default)",
+                Dialect::MsSql,
+            ),
+        ] {
+            assert!(check(sql, d).is_err(), "{sql}");
+        }
+        for (sql, d) in [
+            ("SELECT 1e5, 0x1F, price*2 FROM t", Dialect::MySql),
+            ("SELECT dbo.fn_x(1)", Dialect::MsSql),
+            ("SELECT[id]FROM t", Dialect::MsSql),
+        ] {
+            assert!(check(sql, d).is_ok(), "{sql}: {:?}", check(sql, d));
+        }
+        assert!(!is_read_only("SELECT 1eDELETE FROM t", Dialect::MsSql));
+    }
+
+    #[test]
     fn redacted_columns_cannot_be_reached() {
         for (sql, d) in [
             ("SELECT password AS x FROM users", Dialect::MySql),
@@ -265,6 +340,8 @@ mod tests {
             ("WITH c(a, b) AS (SELECT * FROM users) SELECT a FROM c", Dialect::MsSql),
             ("SELECT CHECKSUM(*) FROM users", Dialect::MsSql),
             ("SELECT id FROM users NATURAL JOIN guesses", Dialect::MySql),
+            ("SELECT b FROM dbo.f() AS x(a, b)", Dialect::MsSql),
+            ("SELECT b FROM dbo.f() x (a, b)", Dialect::MsSql),
         ] {
             assert!(check(sql, d).is_err(), "{sql}");
         }

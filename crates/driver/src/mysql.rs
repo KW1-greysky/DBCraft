@@ -22,7 +22,10 @@ use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Column, Conn, Opts, OptsBuilder, Params, Row, SslOpts};
 
-use crate::{CancelToken, Connection, DriverError, ErrorKind, Result, RowSink};
+use crate::{
+    CATALOG_BYTES, CATALOG_ROWS, CATALOG_TIME, CATALOG_TOO_MUCH, CancelToken, Connection, DriverError, ErrorKind,
+    Result, RowSink,
+};
 
 /// Binary values: how many leading bytes are kept for the hex preview.
 const BYTES_HEAD: usize = 64;
@@ -191,7 +194,33 @@ impl MySqlConn {
             .conn
             .as_mut()
             .ok_or_else(|| err(ErrorKind::Connect, "The connection is closed"))?;
-        rt.block_on(conn.exec::<Row, _, _>(sql, p)).map_err(map_err)
+        let read = async {
+            let mut result = conn.exec_iter(sql, p).await?;
+            let mut rows = Vec::new();
+            let mut bytes = 0;
+            while let Some(row) = result.next().await? {
+                bytes += (0..row.len())
+                    .map(|i| match row.as_ref(i) {
+                        Some(mysql_async::Value::Bytes(b)) => b.len(),
+                        _ => 8,
+                    })
+                    .sum::<usize>();
+                if rows.len() >= CATALOG_ROWS || bytes > CATALOG_BYTES {
+                    return Ok(None);
+                }
+                rows.push(row);
+            }
+            Ok::<_, mysql_async::Error>(Some(rows))
+        };
+        match rt.block_on(async { tokio::time::timeout(CATALOG_TIME, read).await }) {
+            Ok(Ok(Some(rows))) => Ok(rows),
+            Ok(Err(e)) => Err(map_err(e)),
+            // The rest of the answer is still on the wire: the connection cannot be used on.
+            Ok(Ok(None)) | Err(_) => {
+                self.conn = None;
+                Err(err(ErrorKind::Connect, CATALOG_TOO_MUCH))
+            }
+        }
     }
 
     fn server_info(&mut self, verified: bool) -> Result<ServerInfo> {

@@ -158,6 +158,13 @@ pub const STREAM_CELL_MAX: usize = 64 * 1024 * 1024;
 /// Receives a streamed result ([`Connection::stream`]): the columns once, then every row with
 /// complete values (nothing cut; binary values carry all their bytes in `head`). An `Err` from
 /// the sink stops the statement on the server and is returned by `stream`.
+/// Limits of the internal catalog queries: a hostile or broken server must not fill the memory
+/// or keep the worker waiting for ever.
+pub(crate) const CATALOG_ROWS: usize = 200_000;
+pub(crate) const CATALOG_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const CATALOG_TIME: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const CATALOG_TOO_MUCH: &str = "The server's schema information is too large or took too long";
+
 pub trait RowSink {
     fn columns(&mut self, columns: &[String], types: &[String]) -> Result<()>;
     fn row(&mut self, row: Vec<Value>) -> Result<()>;

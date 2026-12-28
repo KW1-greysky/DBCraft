@@ -1659,6 +1659,7 @@ impl App {
                         ui.vertical(|ui| {
                             ui.checkbox(&mut f.header, tr("Column names in the first row"));
                             ui.checkbox(&mut f.bom, tr("Byte order mark (for Excel)"));
+                            ui.checkbox(&mut f.guard, tr("Defuse spreadsheet formulas (adds ' in front)"));
                         });
                     });
                 }

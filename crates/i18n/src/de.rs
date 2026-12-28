@@ -33,6 +33,10 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Show all", "Alle einblenden"),
     ("Window", "Fenster"),
     ("Zoom", "Zoomen"),
+    (
+        "Defuse spreadsheet formulas (adds ' in front)",
+        "Tabellenformeln entschärfen (stellt ' voran)",
+    ),
     ("New query", "Neue Abfrage"),
     ("New query for this table", "Neue Abfrage für diese Tabelle"),
     ("Next page", "Nächste Seite"),

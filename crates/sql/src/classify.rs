@@ -64,6 +64,10 @@ pub fn is_read_only(sql: &str, d: Dialect) -> bool {
     {
         return false;
     }
+    // T-SQL splits `1eDELETE` into the number `1e` and `DELETE`: ask rather than guess.
+    if d == Dialect::MsSql && crate::agent::glued(sql, &tokenize(sql, d)) {
+        return false;
+    }
     let words = words(sql, d);
     let Some(first) = words.first() else {
         return true;

@@ -10,6 +10,8 @@ mod dialogs;
 mod editor;
 mod grid;
 pub mod icons;
+#[cfg(target_os = "macos")]
+mod mac_menu;
 pub mod theme;
 mod view;
 pub mod widgets;
@@ -48,6 +50,8 @@ pub struct DbCraftApp {
     app: App,
     shot: Option<Shot>,
     control: Option<control::Control>,
+    #[cfg(target_os = "macos")]
+    menu: Option<mac_menu::MacMenu>,
     frame: u64,
 }
 
@@ -87,8 +91,29 @@ impl DbCraftApp {
         let control = opts
             .control
             .and_then(|port| open_control(port, demo, cc.egui_ctx.clone()));
+        // The macOS menu bar replaces the menu inside the window. A screenshot keeps the latter,
+        // it could not show the former.
+        #[cfg(target_os = "macos")]
+        let menu = (app.custom_frame && shot.is_none()).then(|| {
+            let ctx = cc.egui_ctx.clone();
+            mac_menu::MacMenu::install(app.lang, move || ctx.request_repaint())
+        });
+        #[cfg(target_os = "macos")]
+        let menu = match menu {
+            Some(Ok(m)) => {
+                app.native_menu = true;
+                Some(m)
+            }
+            Some(Err(e)) => {
+                eprintln!("menu bar: {e}");
+                None
+            }
+            None => None,
+        };
         Self {
             app,
+            #[cfg(target_os = "macos")]
+            menu,
             shot,
             control,
             frame: 0,
@@ -176,6 +201,12 @@ impl eframe::App for DbCraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame += 1;
         self.handle_control(ui.ctx());
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &mut self.menu
+            && let Err(e) = menu.update(&mut self.app)
+        {
+            eprintln!("menu bar: {e}");
+        }
         self.app.show(ui);
 
         if let Some(shot) = &mut self.shot {

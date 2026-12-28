@@ -1976,7 +1976,7 @@ impl App {
             return Outcome::Close;
         };
         ui.set_width(W_MEDIUM);
-        header(ui, t, Icon::PlayAll, t.accent, tr("Run SQL file"));
+        header(ui, t, Icon::PlayAll, t.accent, tr("Import SQL file"));
         ui.horizontal_wrapped(|ui| {
             if c.production {
                 widgets::badge(ui, t, tr("PRODUCTION"), t.danger);

@@ -110,6 +110,10 @@ pub struct DataTab {
     /// WHERE text being typed, and the one in effect.
     pub filter: String,
     pub filter_open: bool,
+    /// The filter was just opened: put the caret into it.
+    pub focus_filter: bool,
+    /// Suggestions while typing the WHERE text.
+    pub completion: Option<Completion>,
     pub applied_filter: String,
     pub sort: Option<(usize, bool)>,
     /// Changed cells: (row in page, column) -> new value (`None` = NULL).
@@ -140,6 +144,8 @@ impl DataTab {
             page_size: 1000,
             filter: String::new(),
             filter_open: false,
+            focus_filter: false,
+            completion: None,
             applied_filter: String::new(),
             sort: None,
             edits: BTreeMap::new(),
@@ -1105,8 +1111,12 @@ pub struct App {
     pub theme: ThemeMode,
     pub lang: Lang,
     pub custom_frame: bool,
+    /// The system's menu bar shows the menus (macOS).
+    pub native_menu: bool,
     pub expanded: HashSet<String>,
     pub tree_sel: Option<String>,
+    /// Tabs changed their position: text field state kept by position is stale.
+    pub tabs_moved: bool,
     pub tree_filter: String,
     pub history_filter: String,
     /// Tree data being loaded: request -> tree key; and errors per key.
@@ -1174,7 +1184,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     u("table.export", "Export…", None),
     u("table.import", "Import CSV…", None),
     u("table.dump", "SQL dump…", None),
-    u("db.dump", "SQL dump of the database…", None),
+    u("db.dump", "Export database (SQL)…", None),
     u("table.drop", "Drop table…", None),
     u("design.add", "Add (column, index, key or check)", None),
     u("design.remove", "Remove the selected row", None),
@@ -1185,7 +1195,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     u("table.truncate", "Empty table…", None),
     u("db.new", "New database…", None),
     u("db.drop", "Drop database…", None),
-    u("db.runFile", "Run SQL file…", None),
+    u("db.runFile", "Import SQL file…", None),
     u("design.save", "Save design…", None),
     u("design.discard", "Discard design changes", None),
     u("tab.close", "Close tab", Some("Ctrl+W")),
@@ -1290,8 +1300,10 @@ impl App {
             theme,
             lang,
             custom_frame: true,
+            native_menu: false,
             expanded: HashSet::new(),
             tree_sel: None,
+            tabs_moved: false,
             tree_filter: String::new(),
             history_filter: String::new(),
             loading: HashMap::new(),
@@ -1604,6 +1616,7 @@ impl App {
             "data.filter" => {
                 if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active) {
                     d.filter_open = !d.filter_open;
+                    d.focus_filter = d.filter_open;
                 }
             }
             "data.prevPage" | "data.nextPage" => {
@@ -2307,6 +2320,24 @@ impl App {
     }
 
     /// Close without asking; a query tab's session (server connection) closes too.
+    /// Move a tab in front of the tab now at `to` (`to == len`: to the end).
+    pub fn move_tab(&mut self, from: usize, to: usize) {
+        let to = if to > from { to - 1 } else { to }.min(self.tabs.len().saturating_sub(1));
+        if from >= self.tabs.len() || from == to {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        // The same tab stays active.
+        self.active = match self.active {
+            a if a == from => to,
+            a if from < a && a <= to => a - 1,
+            a if to <= a && a < from => a + 1,
+            a => a,
+        };
+        self.tabs_moved = true;
+    }
+
     pub fn close_tab_now(&mut self, i: usize) {
         if i < self.tabs.len() {
             if let Some(Tab::Query(q)) = self.tabs.get(i)
@@ -2316,6 +2347,7 @@ impl App {
                 self.exec("session.close", p);
             }
             self.tabs.remove(i);
+            self.tabs_moved = true;
             if self.active >= self.tabs.len() {
                 self.active = self.tabs.len().saturating_sub(1);
             } else if i < self.active {

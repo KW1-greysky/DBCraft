@@ -899,3 +899,139 @@ fn completion_loads_the_columns_of_tables_in_the_text() {
     let names = app.completion_names();
     assert!(names.iter().any(|(n, k)| n == "email" && *k == "column"));
 }
+
+fn click_first_data_cell(h: &mut Harness<'static, App>) {
+    if let Some(Tab::Data(d)) = h.state_mut().tabs.iter_mut().find(|t| matches!(t, Tab::Data(_))) {
+        d.cursor = Some((0, 0));
+    }
+    steps(h, 2);
+}
+
+fn cursor(h: &Harness<'static, App>) -> Option<(usize, usize)> {
+    match h.state().active_tab() {
+        Some(Tab::Data(d)) => d.cursor,
+        _ => None,
+    }
+}
+
+#[test]
+fn tab_moves_the_cell_cursor_without_editing() {
+    let mut h = harness("main");
+    settle(&mut h);
+    click_first_data_cell(&mut h);
+    h.key_press(Key::Tab);
+    steps(&mut h, 2);
+    assert_eq!(cursor(&h), Some((0, 1)));
+    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::Tab);
+    steps(&mut h, 2);
+    assert_eq!(cursor(&h), Some((0, 0)));
+    assert!(matches!(h.state().active_tab(), Some(Tab::Data(d)) if d.editing.is_none()));
+}
+
+#[test]
+fn the_cell_editor_fits_into_its_row() {
+    let mut h = harness("main");
+    // The app's spacing: its controls are higher than a grid row.
+    crate::theme::install(&h.ctx, ThemeMode::Dark);
+    settle(&mut h);
+    click_first_data_cell(&mut h);
+    h.key_press(Key::ArrowRight);
+    steps(&mut h, 1);
+    h.key_press(Key::Enter);
+    steps(&mut h, 3);
+    let focused = h.ctx.memory(|m| m.focused());
+    let rect = focused.and_then(|id| h.ctx.read_response(id)).map(|r| r.rect);
+    let height = rect.map_or(f32::MAX, |r| r.height());
+    assert!(height <= crate::grid::ROW_H, "editor is {height} high");
+}
+
+#[test]
+fn a_dragged_tab_moves_and_stays_active() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness("main");
+    steps(&mut h, 2);
+    h.state_mut().run("query.new");
+    h.state_mut().run("query.new");
+    steps(&mut h, 2);
+    let titles = |h: &Harness<'static, App>| h.state().tabs.iter().map(Tab::title).collect::<Vec<_>>();
+    let before = titles(&h);
+    let active = before.get(h.state().active).cloned();
+    let n = before.len();
+    h.state_mut().move_tab(0, n);
+    assert_eq!(titles(&h).last(), before.first());
+    assert_eq!(titles(&h).get(h.state().active).cloned(), active);
+    h.state_mut().move_tab(n - 1, 0);
+    assert_eq!(titles(&h), before);
+
+    // With the mouse: the first tab onto the right end of the bar.
+    steps(&mut h, 2);
+    let from = h.get_by_label(&tab_label(&h, 0)).rect().center();
+    let to = h.get_by_label(&tab_label(&h, n - 1)).rect().right_center();
+    h.event(egui::Event::PointerMoved(from));
+    h.event(egui::Event::PointerButton {
+        pos: from,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    steps(&mut h, 1);
+    h.event(egui::Event::PointerMoved(to));
+    steps(&mut h, 2);
+    h.event(egui::Event::PointerButton {
+        pos: to,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    steps(&mut h, 2);
+    assert_eq!(titles(&h).last(), before.first(), "the dragged tab is last now");
+}
+
+fn tab_label(h: &Harness<'static, App>, i: usize) -> String {
+    let app = h.state();
+    app.tabs.get(i).map_or_else(String::new, |t| match app.conn(t.conn()) {
+        Some(c) => format!("{} ({})", t.title(), c.name),
+        None => t.title(),
+    })
+}
+
+#[test]
+fn the_where_field_suggests_columns_and_tab_or_enter_takes_the_first() {
+    let mut h = harness("main");
+    steps(&mut h, 2);
+    h.state_mut().run("data.filter");
+    steps(&mut h, 2);
+    let filter = |h: &Harness<'static, App>| data_tab(h).map(|d| d.filter.clone()).unwrap_or_default();
+    let offered = |h: &Harness<'static, App>| {
+        data_tab(h)
+            .and_then(|d| d.completion.as_ref())
+            .and_then(|c| c.items.first())
+            .map(|(n, _)| n.clone())
+    };
+    let columns: Vec<String> = data_tab(&h)
+        .and_then(|d| d.rows.as_ref())
+        .map(|rs| rs.columns.clone())
+        .unwrap_or_default();
+    let column = columns.get(1).cloned().unwrap_or_default();
+    let typed: String = column.chars().take(2).collect();
+    h.event(egui::Event::Text(typed.clone()));
+    steps(&mut h, 2);
+    let first = offered(&h).unwrap_or_default();
+    assert!(columns.contains(&first), "a column is offered for {typed:?}: {first:?}");
+    h.key_press(Key::Tab);
+    steps(&mut h, 2);
+    assert_eq!(filter(&h), first);
+    assert_eq!(offered(&h), None);
+
+    // Typing goes on in the same field; Enter takes the suggestion, the next Enter applies.
+    h.event(egui::Event::Text(" IS NOT NU".into()));
+    steps(&mut h, 2);
+    assert_eq!(offered(&h).as_deref(), Some("NULL"));
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    let text = format!("{first} IS NOT NULL");
+    assert_eq!(filter(&h), text);
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    assert_eq!(data_tab(&h).map(|d| d.applied_filter.clone()), Some(text));
+}

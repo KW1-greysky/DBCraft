@@ -60,6 +60,26 @@ enum RowKind {
     Saved(u32),
 }
 
+/// Connection and database of a tree key `c/<conn>/<db>/…`.
+fn db_of_key(key: &str) -> Option<(ConnId, String)> {
+    let mut parts = key.strip_prefix("c/")?.split('/');
+    let conn = parts.next()?.parse().ok()?;
+    Some((conn, parts.next()?.to_string()))
+}
+
+/// Context menu entries that run a command with `key` selected.
+fn menu_items(ui: &mut Ui, ids: &[&'static str], key: &str, actions: &mut Vec<TreeAction>) {
+    ui.set_min_width(200.0);
+    for &id in ids {
+        if let Some((label, _)) = command_meta(id)
+            && ui.button(tr(label)).clicked()
+        {
+            actions.push(TreeAction::Run(id, key.to_string()));
+            ui.close();
+        }
+    }
+}
+
 enum TreeAction {
     Toggle(String, Option<ConnId>),
     Select(String),
@@ -80,6 +100,14 @@ impl App {
         let t = Tokens::for_theme(ui.ctx().theme());
         let dt = f64::from(ui.input(|i| i.stable_dt).min(0.1));
         let busy = self.update();
+        if std::mem::take(&mut self.tabs_moved) {
+            // Or undo in one SQL tab would bring back the text of another.
+            ui.ctx().data_mut(|d| {
+                for i in 0..=self.tabs.len() {
+                    d.remove::<egui::text_edit::TextEditState>(Id::unique(("sql", i)));
+                }
+            });
+        }
         self.advance(dt);
         if busy {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
@@ -95,6 +123,7 @@ impl App {
             ui.ctx().copy_text(text);
         }
         self.shortcuts(ui);
+        crate::grid::tab_key(self, ui);
         if self.custom_frame {
             window_frame(ui);
         }
@@ -703,7 +732,13 @@ impl App {
                     for row in &rows {
                         self.tree_row(ui, t, row, &mut actions);
                     }
-                    ui.add_space(8.0);
+                    // The free space below the tree has a menu of its own.
+                    let size = vec2(ui.available_width(), ui.available_height().max(TREE_ROW_H));
+                    let (_, free) = ui.allocate_exact_size(size, Sense::click());
+                    free.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::GenericContainer, true, tr("Connections"))
+                    });
+                    free.context_menu(|ui| menu_items(ui, &["conn.new"], "", &mut actions));
                 });
             for a in actions {
                 match a {
@@ -735,7 +770,7 @@ impl App {
                         }
                     }
                     TreeAction::Run(id, key) => {
-                        self.tree_sel = Some(key);
+                        self.tree_sel = (!key.is_empty()).then_some(key);
                         self.run(id);
                     }
                     TreeAction::QueryIn(conn, db) => self.open_query(conn, db, String::new()),
@@ -766,6 +801,7 @@ impl App {
         }
         let x0 = rect.left() + 8.0 + row.depth as f32 * 14.0;
         if matches!(row.kind, RowKind::Folder) {
+            resp.context_menu(|ui| menu_items(ui, &["conn.new"], &row.key, actions));
             ui.painter().text(
                 pos2(x0, rect.center().y),
                 Align2::LEFT_CENTER,
@@ -971,7 +1007,44 @@ impl App {
                     }
                 });
             }
-            _ => {}
+            RowKind::Object => {
+                let name = row.label.clone();
+                resp.context_menu(|ui| {
+                    ui.set_min_width(200.0);
+                    if let Some((conn, db)) = db_of_key(&key) {
+                        if ui.button(tr("New query")).clicked() {
+                            actions.push(TreeAction::QueryIn(conn, db.clone()));
+                            ui.close();
+                        }
+                        if ui.button(tr("Refresh")).clicked() {
+                            actions.push(TreeAction::Refresh(conn, db));
+                            ui.close();
+                        }
+                    }
+                    if ui.button(tr("Copy name")).clicked() {
+                        ui.ctx().copy_text(name.clone());
+                        ui.close();
+                    }
+                });
+            }
+            // Schemas and groups ("Tables", "Views", …) below a database.
+            RowKind::Container => {
+                if let Some((conn, db)) = db_of_key(&key) {
+                    // `c/<conn>/<db>/<schema>` is a schema, a fifth part names the group.
+                    let takes_tables = key.split('/').nth(4).is_none_or(|g| g == "tables");
+                    resp.context_menu(|ui| {
+                        ui.set_min_width(200.0);
+                        if takes_tables {
+                            menu_items(ui, &["table.new"], &key, actions);
+                        }
+                        if ui.button(tr("Refresh")).clicked() {
+                            actions.push(TreeAction::Refresh(conn, db.clone()));
+                            ui.close();
+                        }
+                    });
+                }
+            }
+            RowKind::Folder | RowKind::Status => {}
         }
     }
 
@@ -1020,6 +1093,9 @@ impl App {
         let mut x = bar.left() + 6.0;
         let mut activate = None;
         let mut close = None;
+        let can_move = self.dialog.is_none() && self.palette.is_none();
+        let mut rects = Vec::new();
+        let mut dragged = None;
         for (i, tab) in self.tabs.iter().enumerate() {
             let title = tab.title();
             let conn = self.conn(tab.conn());
@@ -1036,7 +1112,13 @@ impl App {
                 break;
             }
             let r = Rect::from_min_size(pos2(x, bar.top() + 4.0), vec2(w, TAB_H - 4.0));
-            let resp = ui.interact(r, Id::unique(("tab", i)), Sense::click());
+            let resp = ui.interact(r, Id::unique(("tab", i)), Sense::click_and_drag());
+            rects.push(r);
+            if can_move
+                && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped_by(egui::PointerButton::Primary))
+            {
+                dragged = Some((i, resp.drag_stopped()));
+            }
             let label = match conn {
                 Some(c) => format!("{title} ({})", c.name),
                 None => title.clone(),
@@ -1104,6 +1186,25 @@ impl App {
                 activate = Some(i);
             }
             x += w + 2.0;
+        }
+        // A dragged tab: show where it lands, move it on release.
+        if let Some((from, released)) = dragged
+            && let Some(p) = ui.input(|inp| inp.pointer.latest_pos())
+        {
+            let to = rects.iter().filter(|r| r.center().x < p.x).count();
+            if released {
+                self.move_tab(from, to);
+                return;
+            }
+            let at = rects
+                .get(to)
+                .map_or_else(|| rects.last().map_or(x, |r| r.right()), |r| r.left())
+                - 1.0;
+            ui.painter().line_segment(
+                [pos2(at, bar.top() + 6.0), pos2(at, bar.bottom())],
+                Stroke::new(2.0, t.accent),
+            );
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
         let pr = Rect::from_min_size(pos2(x + 2.0, bar.top() + 6.0), vec2(26.0, 24.0));
         if pr.right() <= bar.right() {

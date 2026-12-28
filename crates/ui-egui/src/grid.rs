@@ -10,7 +10,7 @@ use egui::{
 use dbcraft_core::{ObjectPath, ResultSet, TableInfo, Value};
 use dbcraft_sql::Dialect;
 
-use crate::app::{AfterUnsaved, App, DataTab, Tab};
+use crate::app::{AfterUnsaved, App, Completion, DataTab, Tab};
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
 use crate::view::group_digits;
@@ -396,15 +396,21 @@ pub fn grid(ui: &mut Ui, t: &Tokens, spec: &GridSpec<'_>, mut editing: Option<(u
                         && *ec == ci
                     {
                         // lock_focus: Tab moves to the next cell instead of leaving the grid.
+                        // The field stays inside the row: other controls are higher than that.
+                        let field = cr.shrink(1.0);
                         let te = ui
-                            .put(
-                                cr.shrink(1.0),
-                                TextEdit::singleline(&mut **buf)
-                                    .font(mono.clone())
-                                    .margin(Margin::symmetric(6, 3))
-                                    .desired_width(cr.width())
-                                    .lock_focus(true),
-                            )
+                            .scope(|ui| {
+                                ui.spacing_mut().interact_size.y = field.height();
+                                ui.put(
+                                    field,
+                                    TextEdit::singleline(&mut **buf)
+                                        .font(mono.clone())
+                                        .margin(Margin::symmetric(6, 2))
+                                        .desired_width(cr.width())
+                                        .lock_focus(true),
+                                )
+                            })
+                            .inner
                             .labelled_by(resp.id);
                         // Date and time columns get a calendar below the cell. A click in
                         // it keeps the edit going (the field gets its focus back).
@@ -732,6 +738,170 @@ fn date_picker(
 
 /// Apply the typed WHERE text: the server evaluates it (the demo database understands a
 /// subset and says so).
+/// Tab / Shift+Tab without editing: along the cells, wrapping into the next row. At the first
+/// and last cell, and while a control has the focus, Tab moves the focus as usual. Runs before
+/// the widgets are drawn, or one of them would take the focus first.
+pub fn tab_key(app: &mut App, ui: &mut Ui) {
+    if app.dialog.is_some() || app.palette.is_some() || ui.ctx().memory(|m| m.focused()).is_some() {
+        return;
+    }
+    let Some(Tab::Data(d)) = app.tabs.get_mut(app.active) else {
+        return;
+    };
+    let (Some((r, c)), Some(rs), None) = (d.cursor, d.rows.as_ref(), d.editing.as_ref()) else {
+        return;
+    };
+    let nrows = rs.rows.len() + d.new_rows.len();
+    let Some(last) = rs.columns.len().checked_sub(1) else {
+        return;
+    };
+    let step = ui.input_mut(|inp| {
+        // Shift first: a key asked for without modifiers also matches with Shift held.
+        let back = inp.modifiers.shift;
+        let next = match (back, c) {
+            (false, c) if c < last => Some((r, c + 1)),
+            (false, _) => (r + 1 < nrows).then_some((r + 1, 0)),
+            (true, 0) => r.checked_sub(1).map(|r| (r, last)),
+            (true, c) => Some((r, c - 1)),
+        };
+        let modifiers = if back {
+            egui::Modifiers::SHIFT
+        } else {
+            egui::Modifiers::NONE
+        };
+        next.filter(|_| inp.consume_key(modifiers, Key::Tab))
+    });
+    if let Some(next) = step {
+        d.cursor = Some(next);
+        // egui already read the Tab as "focus the next control": take that back.
+        ui.ctx().memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
+}
+
+/// The WHERE field: suggests the table's columns and a few operators while typing.
+fn filter_field(
+    ui: &mut Ui,
+    t: &Tokens,
+    i: usize,
+    d: &mut DataTab,
+    dialect: Dialect,
+    table: Option<&TableInfo>,
+    label: egui::Id,
+) -> egui::Response {
+    let id = egui::Id::unique(("filter", i));
+    let mut accept = None;
+    if ui.memory(|m| m.has_focus(id)) && crate::editor::completion_keys(ui, &mut d.completion) {
+        accept = d.completion.take();
+    }
+    if let Some(c) = accept {
+        crate::editor::insert_completion(ui, id, &mut d.filter, &c);
+    }
+    let width = ui.available_width() - 190.0;
+    let out = TextEdit::singleline(&mut d.filter)
+        .id(id)
+        .font(FontId::monospace(12.5))
+        .hint_text("status = 'paid'")
+        .desired_width(width)
+        .show(ui);
+    let r = (*out.response).clone().labelled_by(label);
+    if std::mem::take(&mut d.focus_filter) {
+        r.request_focus();
+    }
+    let cursor = out.cursor_range.map(|c| c.primary);
+    if r.changed()
+        && let Some(cur) = cursor
+    {
+        let byte = d
+            .filter
+            .char_indices()
+            .nth(cur.index.into())
+            .map_or(d.filter.len(), |(b, _)| b);
+        d.completion = filter_completion(&d.filter, byte, dialect, table);
+    }
+    let mut over_popup = false;
+    if let (Some(c), Some(cur)) = (d.completion.as_mut(), cursor) {
+        let pos = out.galley_pos + out.galley.pos_from_cursor(cur).left_bottom().to_vec2() + egui::vec2(0.0, 6.0);
+        let (chosen, layer) =
+            crate::editor::completion_popup(ui, t, egui::Id::unique(("filter_completion", i)), c, pos);
+        over_popup = ui
+            .input(|inp| inp.pointer.interact_pos())
+            .is_some_and(|p| ui.ctx().layer_id_at(p) == Some(layer));
+        if let Some(k) = chosen {
+            c.selected = k;
+            r.request_focus();
+            if let Some(c) = d.completion.take() {
+                crate::editor::insert_completion(ui, id, &mut d.filter, &c);
+            }
+        }
+    }
+    if d.completion.is_some() {
+        if ui.memory(|m| m.has_focus(id)) {
+            // Tab and Esc belong to the list, not to the focus handling.
+            let filter = egui::EventFilter {
+                tab: true,
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                escape: true,
+            };
+            ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
+        } else if !over_popup {
+            d.completion = None;
+        }
+    }
+    r
+}
+
+/// Suggestions for the WHERE text at byte `cursor`; none inside quotes or behind a number.
+fn filter_completion(text: &str, cursor: usize, dialect: Dialect, table: Option<&TableInfo>) -> Option<Completion> {
+    let before = text.get(..cursor)?;
+    let mut quote = None;
+    for c in before.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '\'' | '"' | '`' => quote = Some(c),
+                '[' => quote = Some(']'),
+                _ => {}
+            },
+        }
+    }
+    let word = before
+        .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or_default();
+    if quote.is_some() || word.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut names: Vec<(String, &'static str)> = table
+        .into_iter()
+        .flat_map(|t| &t.columns)
+        .map(|c| {
+            let plain = c.name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+                && !c.name.starts_with(|ch: char| ch.is_ascii_digit())
+                && !dbcraft_sql::keywords(dialect).any(|k| k.eq_ignore_ascii_case(&c.name));
+            let name = if plain {
+                c.name.clone()
+            } else {
+                dbcraft_sql::quote_ident(&c.name, dialect)
+            };
+            (name, "column")
+        })
+        .collect();
+    names.extend(
+        [
+            "AND", "OR", "NOT", "LIKE", "IN", "IS", "NULL", "BETWEEN", "TRUE", "FALSE",
+        ]
+        .map(|k| (k.to_string(), "keyword")),
+    );
+    // A word typed in full is left alone, so that Enter applies the filter.
+    let done = names.iter().any(|(n, _)| n.eq_ignore_ascii_case(word));
+    if done {
+        return None;
+    }
+    crate::editor::complete(text, cursor, &names, 1)
+}
+
 pub fn apply_filter(app: &mut App) {
     if matches!(app.active_tab(), Some(Tab::Data(_))) {
         app.guarded(AfterUnsaved::Filter { tab: app.active });
@@ -845,14 +1015,7 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                     let wl = ui
                         .label(RichText::new("WHERE").monospace().color(t.syntax.keyword).strong())
                         .id;
-                    let r = ui
-                        .add(
-                            TextEdit::singleline(&mut d.filter)
-                                .font(FontId::monospace(12.5))
-                                .hint_text("status = 'paid'")
-                                .desired_width(ui.available_width() - 190.0),
-                        )
-                        .labelled_by(wl);
+                    let r = filter_field(ui, t, i, d, dialect, table.as_ref(), wl);
                     if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                         apply = true;
                     }
@@ -861,6 +1024,7 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                     }
                     if widgets::secondary(ui, t, tr("Clear")).clicked() {
                         d.filter.clear();
+                        d.completion = None;
                         apply = true;
                     }
                 });

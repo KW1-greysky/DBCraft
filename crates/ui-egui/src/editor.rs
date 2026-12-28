@@ -74,23 +74,28 @@ fn byte_to_char(text: &str, b: usize) -> usize {
 
 /// Open or refresh the completion list for the word before the cursor.
 pub fn update_completion(q: &mut QueryTab, names: &[(String, &'static str)], forced: bool) {
-    let cur = q.cursor.min(q.text.len());
-    let before = q.text.get(..cur).unwrap_or("");
+    q.completion = complete(&q.text, q.cursor, names, if forced { 0 } else { 2 });
+}
+
+/// Suggestions for the word that ends at byte `cursor`, once it has `min` characters.
+pub fn complete(text: &str, cursor: usize, names: &[(String, &'static str)], min: usize) -> Option<Completion> {
+    let cur = cursor.min(text.len());
+    let before = text.get(..cur).unwrap_or("");
     let start = before
         .char_indices()
         .rev()
         .take_while(|(_, c)| c.is_alphanumeric() || *c == '_')
         .last()
         .map_or(cur, |(i, _)| i);
-    let prefix = q.text.get(start..cur).unwrap_or("").to_lowercase();
-    if prefix.chars().count() < 2 && !forced {
-        q.completion = None;
-        return;
+    let prefix = text.get(start..cur).unwrap_or("").to_lowercase();
+    if prefix.chars().count() < min {
+        return None;
     }
+    // A name may be inserted quoted; it is matched without the quote.
     let mut items: Vec<(String, &'static str)> = names
         .iter()
         .filter(|(n, _)| {
-            let l = n.to_lowercase();
+            let l = n.trim_start_matches(['`', '[']).to_lowercase();
             l.starts_with(&prefix) && l != prefix
         })
         .cloned()
@@ -98,16 +103,47 @@ pub fn update_completion(q: &mut QueryTab, names: &[(String, &'static str)], for
     // Schema names before keywords.
     items.sort_by_key(|(n, k)| (*k == "keyword", n.len()));
     items.truncate(8);
-    q.completion = if items.is_empty() {
-        None
-    } else {
-        Some(Completion {
-            items,
-            selected: 0,
-            start,
-            end: cur,
-        })
+    (!items.is_empty()).then_some(Completion {
+        items,
+        selected: 0,
+        start,
+        end: cur,
+    })
+}
+
+/// Arrows, Tab / Enter and Esc while suggestions are open; call before the text field.
+/// True: insert the selected one.
+pub fn completion_keys(ui: &mut Ui, completion: &mut Option<Completion>) -> bool {
+    let Some(c) = completion.as_mut() else {
+        return false;
     };
+    let accept = ui.input_mut(|inp| {
+        if inp.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
+            c.selected = (c.selected + 1).min(c.items.len().saturating_sub(1));
+        }
+        if inp.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
+            c.selected = c.selected.saturating_sub(1);
+        }
+        inp.consume_key(egui::Modifiers::NONE, Key::Tab) || inp.consume_key(egui::Modifiers::NONE, Key::Enter)
+    });
+    if ui.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+        *completion = None;
+    }
+    accept
+}
+
+/// Replace the typed word with the selected suggestion and put the caret behind it.
+pub fn insert_completion(ui: &Ui, id: Id, text: &mut String, c: &Completion) -> Option<usize> {
+    let (word, _) = c.items.get(c.selected)?;
+    text.get(c.start..c.end)?;
+    text.replace_range(c.start..c.end, word);
+    let cursor = c.start + word.len();
+    if let Some(mut state) = TextEdit::load_state(ui.ctx(), id) {
+        let cc = CCursor::new(byte_to_char(text, cursor));
+        state.cursor.set_char_range(Some(CCursorRange::one(cc)));
+        state.store(ui.ctx(), id);
+    }
+    Some(cursor)
 }
 
 pub fn query_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
@@ -214,35 +250,13 @@ pub fn query_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
     let editor_h = (total_h * q.split).clamp(80.0, (total_h - 120.0).max(80.0));
 
     // Completion keys go before the editor sees them.
-    let mut accept = false;
-    if let Some(c) = q.completion.as_mut() {
-        ui.input_mut(|inp| {
-            if inp.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
-                c.selected = (c.selected + 1).min(c.items.len().saturating_sub(1));
-            }
-            if inp.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
-                c.selected = c.selected.saturating_sub(1);
-            }
-            accept =
-                inp.consume_key(egui::Modifiers::NONE, Key::Tab) || inp.consume_key(egui::Modifiers::NONE, Key::Enter);
-        });
-        if ui.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, Key::Escape)) {
-            q.completion = None;
-        }
-    }
+    let accept = completion_keys(ui, &mut q.completion);
     let edit_id = Id::unique(("sql", i));
     if accept
         && let Some(c) = q.completion.take()
-        && let Some((word, _)) = c.items.get(c.selected)
-        && q.text.get(c.start..c.end).is_some()
+        && let Some(cursor) = insert_completion(ui, edit_id, &mut q.text, &c)
     {
-        q.text.replace_range(c.start..c.end, word);
-        q.cursor = c.start + word.len();
-        if let Some(mut state) = TextEdit::load_state(ui.ctx(), edit_id) {
-            let cc = CCursor::new(byte_to_char(&q.text, q.cursor));
-            state.cursor.set_char_range(Some(CCursorRange::one(cc)));
-            state.store(ui.ctx(), edit_id);
-        }
+        q.cursor = cursor;
     }
 
     // Editor with line numbers.
@@ -320,65 +334,10 @@ pub fn query_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
     });
 
     // Completion popup.
-    if let (Some(c), Some(pos)) = (q.completion.as_mut(), popup_at) {
-        let mut chosen = None;
-        egui::Area::new(Id::unique(("completion", i)))
-            .order(Order::Foreground)
-            .fixed_pos(pos)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style())
-                    .fill(t.surface)
-                    .inner_margin(Margin::same(4))
-                    .show(ui, |ui| {
-                        ui.set_width(280.0);
-                        for (k, (word, kind)) in c.items.iter().enumerate() {
-                            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-                            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, word));
-                            if k == c.selected {
-                                ui.painter().rect_filled(r, t.r_small(), t.accent_soft);
-                            }
-                            let icon = match *kind {
-                                "table" => Icon::Table,
-                                "view" => Icon::View,
-                                "column" => Icon::Index,
-                                _ => Icon::Query,
-                            };
-                            icons::paint(
-                                ui,
-                                egui::Rect::from_center_size(r.left_center() + vec2(12.0, 0.0), vec2(13.0, 13.0)),
-                                icon,
-                                t.text_muted,
-                            );
-                            ui.painter().text(
-                                r.left_center() + vec2(26.0, 0.0),
-                                Align2::LEFT_CENTER,
-                                word,
-                                FontId::monospace(12.5),
-                                t.text,
-                            );
-                            let kl = match *kind {
-                                "table" => tr("table"),
-                                "view" => tr("view"),
-                                "column" => tr("column"),
-                                _ => tr("keyword"),
-                            };
-                            ui.painter().text(
-                                r.right_center() - vec2(8.0, 0.0),
-                                Align2::RIGHT_CENTER,
-                                kl,
-                                FontId::proportional(11.0),
-                                t.text_muted,
-                            );
-                            if resp.clicked() {
-                                chosen = Some(k);
-                            }
-                        }
-                        ui.label(widgets::muted(t, tr("Tab or Enter inserts, Esc closes")).size(11.0));
-                    });
-            });
-        if let Some(k) = chosen {
-            c.selected = k;
-        }
+    if let (Some(c), Some(pos)) = (q.completion.as_mut(), popup_at)
+        && let Some(k) = completion_popup(ui, t, Id::unique(("completion", i)), c, pos).0
+    {
+        c.selected = k;
     }
 
     // Splitter.
@@ -500,4 +459,70 @@ fn command_tip(id: &str) -> String {
         Some((label, None)) => tr(label).to_string(),
         None => id.to_string(),
     }
+}
+
+/// The suggestion list at `pos`: the clicked entry, and the layer it is drawn on.
+pub fn completion_popup(
+    ui: &Ui,
+    t: &Tokens,
+    id: Id,
+    c: &Completion,
+    pos: egui::Pos2,
+) -> (Option<usize>, egui::LayerId) {
+    let mut chosen = None;
+    let area = egui::Area::new(id)
+        .order(Order::Foreground)
+        .fixed_pos(pos)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style())
+                .fill(t.surface)
+                .inner_margin(Margin::same(4))
+                .show(ui, |ui| {
+                    ui.set_width(280.0);
+                    for (k, (word, kind)) in c.items.iter().enumerate() {
+                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, word));
+                        if k == c.selected {
+                            ui.painter().rect_filled(r, t.r_small(), t.accent_soft);
+                        }
+                        let icon = match *kind {
+                            "table" => Icon::Table,
+                            "view" => Icon::View,
+                            "column" => Icon::Index,
+                            _ => Icon::Query,
+                        };
+                        icons::paint(
+                            ui,
+                            egui::Rect::from_center_size(r.left_center() + vec2(12.0, 0.0), vec2(13.0, 13.0)),
+                            icon,
+                            t.text_muted,
+                        );
+                        ui.painter().text(
+                            r.left_center() + vec2(26.0, 0.0),
+                            Align2::LEFT_CENTER,
+                            word,
+                            FontId::monospace(12.5),
+                            t.text,
+                        );
+                        let kl = match *kind {
+                            "table" => tr("table"),
+                            "view" => tr("view"),
+                            "column" => tr("column"),
+                            _ => tr("keyword"),
+                        };
+                        ui.painter().text(
+                            r.right_center() - vec2(8.0, 0.0),
+                            Align2::RIGHT_CENTER,
+                            kl,
+                            FontId::proportional(11.0),
+                            t.text_muted,
+                        );
+                        if resp.clicked() {
+                            chosen = Some(k);
+                        }
+                    }
+                    ui.label(widgets::muted(t, tr("Tab or Enter inserts, Esc closes")).size(11.0));
+                });
+        });
+    (chosen, area.response.layer_id)
 }

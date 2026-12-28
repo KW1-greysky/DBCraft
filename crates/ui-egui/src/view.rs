@@ -298,10 +298,13 @@ impl App {
             if mac_frame {
                 ui.add_space(MAC_BUTTONS_W);
             }
-            logo(ui, t);
-            ui.add_space(6.0);
-            ui.label(RichText::new("DBCraft").strong().size(14.0));
-            ui.add_space(12.0);
+            // The macOS menu bar names the app already.
+            if !self.native_menu {
+                logo(ui, t);
+                ui.add_space(6.0);
+                ui.label(RichText::new("DBCraft").strong().size(14.0));
+                ui.add_space(12.0);
+            }
             let menus: &[(&str, &[&str])] = if self.native_menu { &[] } else { MENUS };
             for (menu, ids) in menus {
                 ui.menu_button(RichText::new(tr(menu)).color(t.text_muted), |ui| {

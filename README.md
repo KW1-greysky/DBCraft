@@ -62,7 +62,7 @@ Each release is built by GitHub Actions and carries a build provenance, which yo
   `DELIMITER` (MySQL) and `GO` (SQL Server) are understood.
 - Several results per run, messages and timing. **Stop** a running query (MySQL `KILL QUERY`, SQL Server
   attention).
-- **Explain**, query **history** (searchable), **saved queries**, auto-commit or manual transactions with
+- **Explain**, query **history** (searchable; statements with passwords are left out), **saved queries**, auto-commit or manual transactions with
   a visible "transaction open" state.
 
 <img alt="SQL editor with two statements and their results in tabs below" src="docs/images/query-en-light.png">
@@ -79,7 +79,8 @@ All of these run as **jobs** in the background, each on a connection of its own.
 be cancelled and do not block the rest of the app.
 - **Export** a table (with its filter and order) or a query result to **CSV, JSON or SQL INSERT**. Rows
   are streamed, so large tables do not fill the memory. Files are written as `.part` first, so a failed
-  export leaves no half file.
+  export leaves no half file. Text that a spreadsheet would run as a formula gets a `'` in front in
+  CSV (switch it off, or `--raw-csv`, to keep it as it is).
 - **CSV import** into an existing table: columns are mapped by header name, with a preview of the first
   rows. It runs in one transaction, or in blocks of 1,000 rows with an error log.
 - **SQL dump** of a database or single tables, written in Rust (no `mysqldump` needed):

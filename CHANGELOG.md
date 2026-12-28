@@ -11,6 +11,8 @@ First release.
 - Export (CSV, JSON, SQL), CSV import, SQL dump and running SQL files as background jobs.
 - Extra care for production connections.
 - Command line client `dbcraft-cli`; read-only MCP server and control port for AI agents.
+- Statements that carry a password are not kept in the query history. CSV exports put a `'` before
+  text that a spreadsheet would run as a formula (can be switched off; `--raw-csv`).
 - English and German, dark and light theme. Packages for Linux, Windows and macOS.
 
 Known limits:

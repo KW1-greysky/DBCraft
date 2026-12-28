@@ -54,6 +54,46 @@ pub fn highlight(text: &str, d: Dialect, t: &Tokens, current: Option<Range<usize
     job
 }
 
+/// Above this size the text is shown without colours: every frame would lay it out in pieces.
+const HIGHLIGHT_LIMIT: usize = 200 * 1024;
+
+#[derive(Default)]
+struct Highlighter;
+
+type HighlightKey<'a> = (&'a str, Dialect, bool, Option<(usize, usize)>);
+
+impl egui::cache::ComputerMut<HighlightKey<'_>, Arc<LayoutJob>> for Highlighter {
+    fn compute(&mut self, (text, d, dark, current): HighlightKey<'_>) -> Arc<LayoutJob> {
+        let t = Tokens::for_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+        Arc::new(highlight(text, d, &t, current.map(|(a, b)| a..b), 13.0))
+    }
+}
+
+#[derive(Default)]
+struct StatementFinder;
+
+impl egui::cache::ComputerMut<(&str, Dialect, usize), Option<(usize, usize)>> for StatementFinder {
+    fn compute(&mut self, (text, d, cursor): (&str, Dialect, usize)) -> Option<(usize, usize)> {
+        dbcraft_sql::statement_at(text, d, cursor).map(|s| (s.range.start, s.range.end))
+    }
+}
+
+/// The editor's layout; splitting and colouring run only when the text or cursor changed.
+fn editor_job(ctx: &egui::Context, text: &str, d: Dialect, t: &Tokens, current: Option<(usize, usize)>) -> LayoutJob {
+    if text.len() > HIGHLIGHT_LIMIT {
+        let format = TextFormat {
+            font_id: FontId::monospace(13.0),
+            color: t.text,
+            ..Default::default()
+        };
+        return LayoutJob::single_section(text.to_string(), format);
+    }
+    ctx.memory_mut(|m| {
+        let cache = m.caches.cache::<egui::cache::FrameCache<Arc<LayoutJob>, Highlighter>>();
+        LayoutJob::clone(cache.get((text, d, t.dark, current)))
+    })
+}
+
 /// Show SQL read-only with highlighting (previews in dialogs and the designer).
 pub fn sql_view(ui: &mut Ui, t: &Tokens, sql: &str, d: Dialect) {
     let job = highlight(sql, d, t, None, 12.5);
@@ -239,7 +279,6 @@ pub fn query_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
         });
     });
 
-    let names = app.completion_names();
     let Some(Tab::Query(q)) = app.tabs.get_mut(i) else {
         return;
     };
@@ -257,8 +296,14 @@ pub fn query_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
     }
 
     // Editor with line numbers.
-    let current = dbcraft_sql::statement_at(&q.text, d, q.cursor).map(|s| s.range);
+    let current = ui.ctx().memory_mut(|m| {
+        let cache = m
+            .caches
+            .cache::<egui::cache::FrameCache<Option<(usize, usize)>, StatementFinder>>();
+        *cache.get((q.text.as_str(), d, q.cursor))
+    });
     let mut popup_at = None;
+    let (mut changed, mut caret) = (false, None);
     egui::Frame::new().fill(t.editor_bg).show(ui, |ui| {
         ui.set_height(editor_h);
         egui::ScrollArea::vertical()
@@ -285,10 +330,9 @@ pub fn query_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                                 .selectable(false),
                             );
                         });
-                    let cur = current.clone();
                     let tt = *t;
                     let mut layouter = move |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| -> Arc<egui::Galley> {
-                        let mut job = highlight(buf.as_str(), d, &tt, cur.clone(), 13.0);
+                        let mut job = editor_job(ui.ctx(), buf.as_str(), d, &tt, current);
                         job.wrap.max_width = wrap;
                         ui.painter().layout_job(job)
                     };
@@ -314,14 +358,9 @@ pub fn query_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                             popup_at = Some(out.galley_pos + pos.left_bottom().to_vec2() + vec2(0.0, 2.0));
                         }
                     }
-                    if out.response.changed() {
-                        update_completion(q, &names, false);
-                        if q.completion.is_some()
-                            && let Some(r) = out.cursor_range
-                        {
-                            let pos = out.galley.pos_from_cursor(r.primary);
-                            popup_at = Some(out.galley_pos + pos.left_bottom().to_vec2() + vec2(0.0, 2.0));
-                        }
+                    changed = out.response.changed();
+                    if let Some(r) = out.cursor_range {
+                        caret = Some(out.galley_pos + out.galley.pos_from_cursor(r.primary).left_bottom().to_vec2());
                     }
                     if popup_at.is_none() && q.completion.is_some() {
                         popup_at = Some(out.galley_pos + vec2(40.0, 20.0));
@@ -329,6 +368,18 @@ pub fn query_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                 });
             });
     });
+
+    // The list of names is long for large schemas: it is built only after typing.
+    if changed {
+        let names = app.completion_names();
+        if let Some(Tab::Query(q)) = app.tabs.get_mut(i) {
+            update_completion(q, &names, false);
+            popup_at = caret.map(|p| p + vec2(0.0, 2.0));
+        }
+    }
+    let Some(Tab::Query(q)) = app.tabs.get_mut(i) else {
+        return;
+    };
 
     // Completion popup.
     if let (Some(c), Some(pos)) = (q.completion.as_mut(), popup_at)

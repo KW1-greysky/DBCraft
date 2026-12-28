@@ -17,6 +17,8 @@ use crate::view::group_digits;
 use crate::widgets;
 
 pub const ROW_H: f32 = 24.0;
+/// Characters of a cell that are laid out.
+const CELL_CHARS: usize = 300;
 const HEADER_H: f32 = 40.0;
 /// Narrowest row-number column; it grows with the widest row number.
 const GUTTER_MIN: f32 = 26.0;
@@ -483,7 +485,8 @@ pub fn grid(ui: &mut Ui, t: &Tokens, spec: &GridSpec<'_>, mut editing: Option<(u
                         _ if m == RowMark::Deleted => t.text_muted,
                         _ => t.text,
                     };
-                    let text = text.lines().next().unwrap_or("").to_string();
+                    // A column shows a fraction of this; laying out whole long texts is slow.
+                    let text: String = text.lines().next().unwrap_or("").chars().take(CELL_CHARS).collect();
                     let clip = ui.painter().with_clip_rect(cr.shrink2(vec2(6.0, 0.0)));
                     let font = if style == CellStyle::Null {
                         FontId::proportional(11.5)

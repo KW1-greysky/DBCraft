@@ -125,7 +125,8 @@ pub struct DataTab {
     /// Cell cursor in display rows (page rows first, then new rows).
     pub cursor: Option<(usize, usize)>,
     pub editing: Option<(usize, usize, String)>,
-    pub rows: Option<ResultSet>,
+    /// Shared, so that drawing a frame does not copy the page.
+    pub rows: Option<std::sync::Arc<ResultSet>>,
     /// The statement that loaded the page (shown in the footer).
     pub sql: String,
     pub error: Option<String>,

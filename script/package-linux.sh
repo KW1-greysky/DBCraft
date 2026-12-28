@@ -12,6 +12,7 @@ rm -rf "$out" && mkdir -p "$out"
 cp target/release/dbcraft target/release/dbcraft-cli "$out/"
 target/release/dbcraft --write-icon "$out/dbcraft.png"
 cp packaging/linux/dbcraft.desktop LICENSE-MIT LICENSE-APACHE README.md docs/MCP.md docs/CONTROL.md "$out/"
+script/third-party-licenses.py "$out/THIRD-PARTY-LICENSES.txt"
 cat > "$out/install.sh" <<'INSTALL'
 #!/usr/bin/env bash
 # Install for the current user (no root needed).

@@ -8,7 +8,7 @@ on:
   push:
     tags: ["v*"]
     branches: ["feature/**", "fix/**"]
-    paths: ["packaging/**", "script/package-*", ".github/workflows/release.yml"]
+    paths: ["packaging/**", "script/package-*", "script/third-party-licenses.py", ".github/workflows/release.yml"]
   workflow_dispatch:
 
 permissions:

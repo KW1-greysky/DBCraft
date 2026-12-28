@@ -504,6 +504,13 @@ fn table_describe(s: &mut Session, p: &Json) -> Result<Json> {
         .map(request)
 }
 
+fn schema_diagram(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let db = req_str(p, "db")?.to_string();
+    let schema = opt_str(p, "schema").to_string();
+    s.submit(conn, ReqKind::Diagram, Job::Diagram(db, schema)).map(request)
+}
+
 fn table_ddl(s: &mut Session, p: &Json) -> Result<Json> {
     let conn = req_conn(s, p)?;
     let path = path(p)?;
@@ -1124,6 +1131,7 @@ pub fn reply_json(r: &Reply) -> Result<Json> {
         Reply::Schemas(v) => json!({ "schemas": v }),
         Reply::Objects(o) => to_json(o)?,
         Reply::Table(t) => to_json(t)?,
+        Reply::Diagram(d) => to_json(d.as_ref())?,
         Reply::Ddl(d) => json!({ "ddl": d }),
         Reply::Tested(info) => json!({ "server": to_json(info)? }),
         Reply::Statements(list) => {
@@ -1842,6 +1850,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         "List tables and other objects",
         "{conn, db, schema?}",
         schema_objects
+    ),
+    spec!(
+        "schema.diagram",
+        "Tables with their keys (for an ER diagram)",
+        "{conn, db, schema? (else all)}",
+        schema_diagram
     ),
     spec!(
         "table.describe",

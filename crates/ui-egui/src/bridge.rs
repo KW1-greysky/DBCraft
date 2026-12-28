@@ -23,6 +23,7 @@ impl App {
         self.process_events();
         self.load_tree();
         self.load_tabs();
+        self.load_diagram();
         self.load_completion();
         // Loads started just now count as busy too.
         busy || self.s.pending() > 0
@@ -54,6 +55,24 @@ impl App {
             }
             Err(e) => {
                 self.load_errors.insert(key, e.0);
+            }
+        }
+    }
+
+    /// The visible diagram reads its tables once the connection is open.
+    fn load_diagram(&mut self) {
+        let Some(Tab::Diagram(d)) = self.tabs.get(self.active) else {
+            return;
+        };
+        if d.req.is_some() || d.data.is_some() || d.error.is_some() || !self.s.is_open(d.conn) {
+            return;
+        }
+        let params = json!({"conn": d.conn, "db": d.db, "schema": d.schema});
+        let result = self.s.execute("schema.diagram", &params);
+        if let Some(Tab::Diagram(d)) = self.tabs.get_mut(self.active) {
+            match result {
+                Ok(r) => d.req = r.get("request").and_then(Json::as_u64),
+                Err(e) => d.error = Some(e.0),
             }
         }
     }
@@ -501,6 +520,7 @@ impl App {
             Tab::Data(d) => d.req == Some(req) || d.apply_req == Some(req),
             Tab::Query(q) => q.req == Some(req),
             Tab::Design(d) => d.ddl_req == Some(req) || d.apply_req == Some(req),
+            Tab::Diagram(d) => d.req == Some(req),
         }) else {
             return;
         };
@@ -602,6 +622,18 @@ impl App {
                     Err(e) => q.messages.push((MsgKind::Error, e)),
                 }
             }
+            Some(Tab::Diagram(d)) if d.req == Some(req) => {
+                d.req = None;
+                match state {
+                    ReqState::Done(Reply::Diagram(data)) => {
+                        d.view = Some(crate::diagram::View::new(&data));
+                        d.data = Some(data);
+                    }
+                    ReqState::Failed(e) => d.error = Some(e),
+                    _ => d.error = Some(tr("Unexpected answer").into()),
+                }
+            }
+            Some(Tab::Diagram(_)) => {}
             Some(Tab::Design(d)) if d.ddl_req == Some(req) => {
                 d.ddl_req = None;
                 d.ddl = Some(match state {
@@ -767,6 +799,10 @@ impl App {
             d.cursor = Some((3, 2));
         }
         match scene {
+            "erd" => {
+                self.open_diagram(2, "shop", "");
+                self.pump();
+            }
             "edits" => {
                 if let Some(Tab::Data(d)) = self.tabs.get_mut(self.active) {
                     d.edits.insert((1, 2), Some("shipped".into()));

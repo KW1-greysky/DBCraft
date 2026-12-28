@@ -6,6 +6,7 @@ pub mod app_icon;
 mod bridge;
 pub mod control;
 mod design;
+mod diagram;
 mod dialogs;
 mod editor;
 mod grid;

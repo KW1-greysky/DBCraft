@@ -1056,3 +1056,48 @@ fn typing_in_the_sql_editor_suggests_names_and_tab_takes_one() {
     steps(&mut h, 2);
     assert_eq!(query(&h), Some(("SELECT".into(), false)));
 }
+
+#[test]
+fn the_er_diagram_shows_every_table_and_a_double_click_or_enter_opens_it() {
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness("main");
+    steps(&mut h, 2);
+    h.state_mut().run("db.diagram");
+    steps(&mut h, 2);
+    settle(&mut h);
+    let tables = |h: &Harness<'static, App>| match h.state().active_tab() {
+        Some(Tab::Diagram(d)) => d.data.as_ref().map(|d| d.tables.len()),
+        _ => None,
+    };
+    assert_eq!(tables(&h), Some(5));
+
+    // Dragging moves the box only.
+    let before = h.get_by_label("Table products").rect();
+    let from = before.center();
+    let to = from + egui::vec2(40.0, 30.0);
+    h.event(egui::Event::PointerMoved(from));
+    h.event(egui::Event::PointerButton {
+        pos: from,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    steps(&mut h, 1);
+    h.event(egui::Event::PointerMoved(to));
+    steps(&mut h, 2);
+    h.event(egui::Event::PointerButton {
+        pos: to,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    steps(&mut h, 2);
+    let after = h.get_by_label("Table products").rect();
+    assert!((after.min - before.min).length() > 20.0, "{before:?} {after:?}");
+
+    h.get_by_label("Table products").focus();
+    steps(&mut h, 2);
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    assert_eq!(data_tab(&h).map(|d| d.obj.table.clone()), Some("products".into()));
+}

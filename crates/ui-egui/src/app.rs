@@ -63,6 +63,28 @@ pub enum Tab {
     Data(DataTab),
     Query(QueryTab),
     Design(DesignTab),
+    Diagram(DiagramTab),
+}
+
+/// The ER diagram of a database (`schema` empty = all its schemas).
+pub struct DiagramTab {
+    pub conn: ConnId,
+    pub db: String,
+    pub schema: String,
+    pub req: Option<u64>,
+    pub data: Option<std::sync::Arc<dbcraft_core::Diagram>>,
+    pub error: Option<String>,
+    pub view: Option<crate::diagram::View>,
+}
+
+impl DiagramTab {
+    /// Read the tables again.
+    pub fn reload(&mut self) {
+        self.data = None;
+        self.error = None;
+        self.view = None;
+        self.req = None;
+    }
 }
 
 impl Tab {
@@ -71,6 +93,7 @@ impl Tab {
             Self::Data(d) => d.obj.conn,
             Self::Query(q) => q.conn,
             Self::Design(d) => d.obj.conn,
+            Self::Diagram(d) => d.conn,
         }
     }
 
@@ -87,6 +110,7 @@ impl Tab {
                 }
             }
             Self::Design(d) => trf("{table} (design)", &[("table", &d.obj.table)]),
+            Self::Diagram(d) => trf("{db} (diagram)", &[("db", &d.db)]),
         }
     }
 
@@ -95,6 +119,7 @@ impl Tab {
             Self::Data(d) => d.pending() > 0,
             Self::Query(_) => false,
             Self::Design(d) => d.changed(),
+            Self::Diagram(_) => false,
         }
     }
 }
@@ -1201,6 +1226,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     u("db.new", "New database…", None),
     u("db.drop", "Drop database…", None),
     u("db.runFile", "Import SQL file…", None),
+    u("db.diagram", "ER diagram", None),
     u("design.save", "Save design…", None),
     u("design.discard", "Discard design changes", None),
     u("tab.close", "Close tab", Some("Ctrl+W")),
@@ -1280,6 +1306,8 @@ pub const MENUS: &[(&str, &[&str])] = &[
         &[
             "view.toggleSidebar",
             "view.toggleBottom",
+            "-",
+            "db.diagram",
             "-",
             "view.jobs",
             "view.history",
@@ -1379,7 +1407,7 @@ impl App {
         match self.active_tab()? {
             Tab::Data(d) => Some(d.obj.clone()),
             Tab::Design(d) if !d.is_new => Some(d.obj.clone()),
-            Tab::Design(_) | Tab::Query(_) => None,
+            Tab::Design(_) | Tab::Query(_) | Tab::Diagram(_) => None,
         }
     }
 
@@ -1402,6 +1430,7 @@ impl App {
         match self.active_tab()? {
             Tab::Data(d) => Some((d.obj.conn, d.obj.db.clone(), d.obj.schema.clone())),
             Tab::Design(d) => Some((d.obj.conn, d.obj.db.clone(), d.obj.schema.clone())),
+            Tab::Diagram(d) => Some((d.conn, d.db.clone(), d.schema.clone())),
             Tab::Query(q) => Some((q.conn, q.db.clone(), String::new())),
         }
     }
@@ -1464,7 +1493,7 @@ impl App {
             "data.apply" | "data.discard" => pending,
             "table.open" | "table.design" | "table.newQuery" | "table.export" | "table.import" | "table.dump"
             | "table.drop" | "table.truncate" | "table.rename" => self.current_table().is_some(),
-            "table.new" | "db.drop" => self.selected_db().is_some_and(|(c, _, _)| self.s.is_open(c)),
+            "table.new" | "db.drop" | "db.diagram" => self.selected_db().is_some_and(|(c, _, _)| self.s.is_open(c)),
             "db.new" | "db.runFile" => sel_conn.is_some_and(|c| self.s.is_open(c)),
             "db.dump" => self.dump_target().is_some(),
             "design.add" => {
@@ -1489,6 +1518,7 @@ impl App {
                     Tab::Data(_) => "data",
                     Tab::Query(_) => "query",
                     Tab::Design(_) => "design",
+                    Tab::Diagram(_) => "diagram",
                 };
                 json!({
                     "kind": kind,
@@ -1594,7 +1624,7 @@ impl App {
                     Some(Tab::Data(_)) => "data.apply",
                     Some(Tab::Query(_)) => "query.save",
                     Some(Tab::Design(_)) => "design.save",
-                    None => "",
+                    Some(Tab::Diagram(_)) | None => "",
                 };
                 if !id.is_empty() && self.enabled(id) {
                     self.run(id);
@@ -1783,6 +1813,11 @@ impl App {
                     self.structure(op);
                 }
             }
+            "db.diagram" => {
+                if let Some((conn, db, schema)) = self.selected_db() {
+                    self.open_diagram(conn, &db, &schema);
+                }
+            }
             "table.new" => {
                 if let Some((conn, db, schema)) = self.selected_db() {
                     self.new_table(conn, &db, &schema);
@@ -1911,6 +1946,24 @@ impl App {
             return;
         }
         self.tabs.push(Tab::Data(DataTab::new(obj)));
+        self.active = self.tabs.len() - 1;
+    }
+
+    pub fn open_diagram(&mut self, conn: ConnId, db: &str, schema: &str) {
+        let same = |t: &Tab| matches!(t, Tab::Diagram(d) if d.conn == conn && d.db == db && d.schema == schema);
+        if let Some(i) = self.tabs.iter().position(same) {
+            self.active = i;
+            return;
+        }
+        self.tabs.push(Tab::Diagram(DiagramTab {
+            conn,
+            db: db.to_string(),
+            schema: schema.to_string(),
+            req: None,
+            data: None,
+            error: None,
+            view: None,
+        }));
         self.active = self.tabs.len() - 1;
     }
 

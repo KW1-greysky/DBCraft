@@ -1035,3 +1035,24 @@ fn the_where_field_suggests_columns_and_tab_or_enter_takes_the_first() {
     steps(&mut h, 2);
     assert_eq!(data_tab(&h).map(|d| d.applied_filter.clone()), Some(text));
 }
+
+#[test]
+fn typing_in_the_sql_editor_suggests_names_and_tab_takes_one() {
+    let mut h = harness("main");
+    steps(&mut h, 2);
+    h.state_mut().run("query.new");
+    steps(&mut h, 2);
+    let query = |h: &Harness<'static, App>| match h.state().active_tab() {
+        Some(Tab::Query(q)) => Some((q.text.clone(), q.completion.is_some())),
+        _ => None,
+    };
+    use egui_kittest::kittest::Queryable;
+    h.get_by_label("SQL editor").focus();
+    steps(&mut h, 2);
+    h.event(egui::Event::Text("SELE".into()));
+    steps(&mut h, 2);
+    assert_eq!(query(&h), Some(("SELE".into(), true)));
+    h.key_press(Key::Tab);
+    steps(&mut h, 2);
+    assert_eq!(query(&h), Some(("SELECT".into(), false)));
+}

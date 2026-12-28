@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dbcraft_engine::agent::Agent;
 use serde_json::{Value as Json, json};
@@ -27,6 +27,7 @@ const MAX_LINE: u64 = 1 << 20;
 /// Most connections at the same time.
 const MAX_CONNECTIONS: usize = 8;
 /// Time to send the token.
+const MAX_AUTH_LINE: usize = 4096;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time the window has to answer (a minimized one may not draw at all).
 const UI_TIMEOUT: Duration = Duration::from_secs(30);
@@ -173,13 +174,33 @@ fn answer(method: &str, params: Json, agent: &Agent, tx: &Sender<Request>, wake:
     }
 }
 
+/// The first line, at most [`MAX_AUTH_LINE`] bytes and complete within [`AUTH_TIMEOUT`]:
+/// without a token nobody holds a connection by sending byte after byte.
+fn auth_line(conn: &TcpStream, reader: &mut BufReader<TcpStream>) -> std::io::Result<String> {
+    let deadline = Instant::now() + AUTH_TIMEOUT;
+    let mut line = Vec::new();
+    while !line.ends_with(b"\n") && line.len() < MAX_AUTH_LINE {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        conn.set_read_timeout(Some(left))?;
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        let n = buf.iter().position(|b| *b == b'\n').map_or(buf.len(), |p| p + 1);
+        line.extend(buf.iter().take(n));
+        reader.consume(n);
+    }
+    Ok(String::from_utf8_lossy(&line).into_owned())
+}
+
 fn serve(conn: TcpStream, token: &str, agent: &Agent, tx: &Sender<Request>, wake: &dyn Fn()) -> std::io::Result<()> {
     let mut out = conn.try_clone()?;
-    conn.set_read_timeout(Some(AUTH_TIMEOUT))?;
     let mut reader = BufReader::new(conn.try_clone()?);
-    let mut line = String::new();
-    // First line: the token, nothing else. Lines are length-limited.
-    (&mut reader).take(MAX_LINE).read_line(&mut line)?;
+    // First line: the token, nothing else.
+    let mut line = auth_line(&conn, &mut reader)?;
     let first: Json = serde_json::from_str(&line).unwrap_or(Json::Null);
     let ok = first["method"] == "auth" && first["params"]["token"].as_str().is_some_and(|t| same(t, token));
     if !ok {

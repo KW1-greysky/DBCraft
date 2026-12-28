@@ -30,7 +30,10 @@ use tiberius::{AuthMethod, Client, ColumnData, ColumnType, Config, EncryptionLev
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
-use crate::{CancelToken, Connection, DriverError, ErrorKind, Result, RowSink};
+use crate::{
+    CATALOG_BYTES, CATALOG_ROWS, CATALOG_TIME, CATALOG_TOO_MUCH, CancelToken, Connection, DriverError, ErrorKind,
+    Result, RowSink,
+};
 
 /// Binary values: how many leading bytes are kept for the hex preview.
 const BYTES_HEAD: usize = 64;
@@ -208,8 +211,8 @@ impl MsSqlConn {
     fn rows(&mut self, sql: &str, params: Vec<ColumnData<'static>>) -> Result<Vec<Row>> {
         let rt = &self.rt;
         let client = self.client.as_mut().ok_or_else(|| closed(&self.broken))?;
-        rt.block_on(async {
-            let stream = if params.is_empty() {
+        let read = async {
+            let mut stream = if params.is_empty() {
                 client.simple_query(sql).await?
             } else {
                 let mut q = Query::new(sql);
@@ -218,9 +221,33 @@ impl MsSqlConn {
                 }
                 q.query(client).await?
             };
-            stream.into_first_result().await
-        })
-        .map_err(map_err)
+            let (mut rows, mut bytes, mut results) = (Vec::new(), 0, 0);
+            while let Some(item) = stream.next().await {
+                match item? {
+                    QueryItem::Metadata(_) => results += 1,
+                    // Only the first result counts; the others are read to the end.
+                    QueryItem::Row(row) if results <= 1 => {
+                        bytes += row_bytes(&row);
+                        if rows.len() >= CATALOG_ROWS || bytes > CATALOG_BYTES {
+                            return Ok(None);
+                        }
+                        rows.push(row);
+                    }
+                    QueryItem::Row(_) => {}
+                }
+            }
+            Ok::<_, tiberius::error::Error>(Some(rows))
+        };
+        match rt.block_on(async { tokio::time::timeout(CATALOG_TIME, read).await }) {
+            Ok(Ok(Some(rows))) => Ok(rows),
+            Ok(Err(e)) => Err(map_err(e)),
+            // The rest of the answer is still on the wire: the connection cannot be used on.
+            Ok(Ok(None)) | Err(_) => {
+                self.client = None;
+                self.broken = Some(CATALOG_TOO_MUCH.into());
+                Err(closed(&self.broken))
+            }
+        }
     }
 
     fn server_info(&mut self, mode: TlsMode) -> Result<ServerInfo> {
@@ -811,6 +838,26 @@ fn wraps_all(s: &str) -> bool {
     depth == 0
 }
 
+/// A user-defined type name goes into DDL; anything but a plain word is quoted.
+fn user_type(name: String) -> String {
+    if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        name
+    } else {
+        dbcraft_sql::quote_ident(&name, dbcraft_sql::Dialect::MsSql)
+    }
+}
+
+/// Rough size of a catalog row: its texts are what can be large.
+fn row_bytes(row: &Row) -> usize {
+    row.cells()
+        .map(|(_, data)| match data {
+            ColumnData::String(Some(s)) => s.len(),
+            ColumnData::Binary(Some(b)) => b.len(),
+            _ => 8,
+        })
+        .sum()
+}
+
 /// Type as written in DDL: `nvarchar(50)`, `decimal(10,2)`, `varbinary(max)`, `datetime2(7)`.
 pub fn full_type(name: &str, max_length: i64, precision: i64, scale: i64) -> String {
     let len = |n: i64| if n < 0 { "max".to_string() } else { n.to_string() };
@@ -988,7 +1035,7 @@ impl Connection for MsSqlConn {
             let name = text(&r, 0);
             let type_name = text(&r, 1);
             let ty = if bool_at(&r, 12) {
-                type_name
+                user_type(type_name)
             } else {
                 full_type(&type_name, int(&r, 2), int(&r, 3), int(&r, 4))
             };

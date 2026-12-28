@@ -1332,6 +1332,7 @@ fn export_run(s: &mut Session, p: &Json) -> Result<Json> {
             delimiter: delimiter(p)?,
             header: opt_bool(p, "header", true),
             bom: opt_bool(p, "bom", false),
+            raw: opt_bool(p, "raw", false),
         },
         "json" => FileFormat::Json,
         "sql" => FileFormat::Sql {
@@ -1966,7 +1967,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec!(
         "export.run",
         "Export a table or query result to a file (job)",
-        "{conn, path, format: csv|json|sql, overwrite? (else answers {exists: true}), db, schema?, table, where?, orderBy?, desc? | db?, sql (read only); csv: delimiter? (, ; tab |), header? (default true), bom?; sql: rowsPerStatement? (100), insertTable? (query results)}",
+        "{conn, path, format: csv|json|sql, overwrite? (else answers {exists: true}), db, schema?, table, where?, orderBy?, desc? | db?, sql (read only); csv: delimiter? (, ; tab |), header? (default true), bom?, raw? (keep text that looks like a spreadsheet formula); sql: rowsPerStatement? (100), insertTable? (query results)}",
         export_run
     ),
     spec!(

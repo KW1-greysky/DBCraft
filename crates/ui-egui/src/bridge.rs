@@ -513,7 +513,7 @@ impl App {
                 match statements(&state) {
                     Ok(list) => match list.into_iter().next().map(|s| s.outcome) {
                         Some(Ok(Outcome::Rows(rs))) => {
-                            d.rows = Some(rs);
+                            d.rows = Some(std::sync::Arc::new(rs));
                             d.error = None;
                         }
                         Some(Err(e)) => d.error = Some(e.message),

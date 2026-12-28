@@ -17,6 +17,8 @@ use crate::view::group_digits;
 use crate::widgets;
 
 pub const ROW_H: f32 = 24.0;
+/// Characters of a cell that are laid out.
+const CELL_CHARS: usize = 300;
 const HEADER_H: f32 = 40.0;
 /// Narrowest row-number column; it grows with the widest row number.
 const GUTTER_MIN: f32 = 26.0;
@@ -88,6 +90,14 @@ fn csv_field(s: &str) -> String {
     export::csv_field(s, ',')
 }
 
+/// Like [`plain`] for copies that are pasted into spreadsheets.
+fn pasted(v: &Value) -> String {
+    match v {
+        Value::Text(t) => export::formula_safe(t).into_owned(),
+        v => plain(v),
+    }
+}
+
 /// Text for the clipboard.
 pub fn copy_text(
     kind: CopyKind,
@@ -114,7 +124,7 @@ pub fn copy_text(
             let (r, _) = cursor?;
             rows.get(r).map(|row| {
                 row.iter()
-                    .map(|v| plain(v).replace(['\t', '\n', '\r'], " "))
+                    .map(|v| pasted(v).replace(['\t', '\n', '\r'], " "))
                     .collect::<Vec<_>>()
                     .join("\t")
             })
@@ -123,7 +133,7 @@ pub fn copy_text(
             let mut out = columns.iter().map(|c| csv_field(c)).collect::<Vec<_>>().join(",");
             for row in rows {
                 out.push('\n');
-                out.push_str(&row.iter().map(|v| csv_field(&plain(v))).collect::<Vec<_>>().join(","));
+                out.push_str(&row.iter().map(|v| csv_field(&pasted(v))).collect::<Vec<_>>().join(","));
             }
             Some(out)
         }
@@ -475,7 +485,8 @@ pub fn grid(ui: &mut Ui, t: &Tokens, spec: &GridSpec<'_>, mut editing: Option<(u
                         _ if m == RowMark::Deleted => t.text_muted,
                         _ => t.text,
                     };
-                    let text = text.lines().next().unwrap_or("").to_string();
+                    // A column shows a fraction of this; laying out whole long texts is slow.
+                    let text: String = text.lines().next().unwrap_or("").chars().take(CELL_CHARS).collect();
                     let clip = ui.painter().with_clip_rect(cr.shrink2(vec2(6.0, 0.0)));
                     let font = if style == CellStyle::Null {
                         FontId::proportional(11.5)

@@ -1,5 +1,5 @@
 //! DBCraft user interface (egui). A client of the engine: database work goes through engine
-//! commands (`bridge.rs`), so the CLI and (from M8) MCP can do the same things.
+//! commands (`bridge.rs`), so the CLI can do the same things.
 
 pub mod app;
 pub mod app_icon;

@@ -36,7 +36,7 @@ const USAGE: &str = "dbcraft-cli [--demo] <command>
   tables CONN [--db DB] [--schema S]
   query CONN SQL [--db DB] [--format table|csv|json] [--max-rows N]
   export CONN (TABLE | --sql SQL) --out FILE [--db DB] [--schema S] [--format csv|json|sql]
-         [--where W] [--delimiter , ; tab |] [--bom] [--no-header] [--overwrite]
+         [--where W] [--delimiter , ; tab |] [--bom] [--no-header] [--raw-csv] [--overwrite]
   dump CONN [TABLE ...] --out FILE [--db DB] [--schema S] [--structure-only | --data-only]
          [--drop] [--overwrite]
                                     SQL dump of the database (tables, views, routines,
@@ -471,10 +471,11 @@ fn run(s: &mut Session, mut args: Vec<String>) -> Result<(), Fail> {
             let delimiter = take_opt(&mut args, "--delimiter")?;
             let bom = take_flag(&mut args, "--bom");
             let no_header = take_flag(&mut args, "--no-header");
+            let raw = take_flag(&mut args, "--raw-csv");
             let overwrite = take_flag(&mut args, "--overwrite");
             let conn = find_conn(s, args.first().ok_or_else(|| usage("export needs a connection"))?)?;
             let mut p = json!({"conn": conn, "path": out, "format": format, "overwrite": overwrite,
-                "header": !no_header, "bom": bom});
+                "header": !no_header, "bom": bom, "raw": raw});
             p["db"] = json!(
                 db.or_else(|| s.conn(conn).map(|c| c.database.clone()))
                     .unwrap_or_default()

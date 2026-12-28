@@ -125,7 +125,8 @@ pub struct DataTab {
     /// Cell cursor in display rows (page rows first, then new rows).
     pub cursor: Option<(usize, usize)>,
     pub editing: Option<(usize, usize, String)>,
-    pub rows: Option<ResultSet>,
+    /// Shared, so that drawing a frame does not copy the page.
+    pub rows: Option<std::sync::Arc<ResultSet>>,
     /// The statement that loaded the page (shown in the footer).
     pub sql: String,
     pub error: Option<String>,
@@ -565,6 +566,8 @@ pub struct ExportForm {
     pub header: bool,
     pub delimiter: char,
     pub bom: bool,
+    /// Defuse text that a spreadsheet would run as a formula.
+    pub guard: bool,
     /// The file exists: the next "Export" overwrites it (after the user saw the warning).
     pub overwrite: bool,
     pub error: Option<String>,
@@ -585,6 +588,7 @@ impl ExportForm {
             header: true,
             delimiter: ',',
             bom: false,
+            guard: true,
             overwrite: false,
             error: None,
         }
@@ -611,6 +615,7 @@ impl ExportForm {
             p["delimiter"] = json!(self.delimiter.to_string());
             p["header"] = json!(self.header);
             p["bom"] = json!(self.bom);
+            p["raw"] = json!(!self.guard);
         }
         p
     }

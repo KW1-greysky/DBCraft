@@ -273,6 +273,16 @@ impl Drop for Session {
     }
 }
 
+/// Does a statement carry a password or key as text (`IDENTIFIED BY 'x'`, `password = 'x'`)? Such
+/// statements are not written to the history. Deliberately generous.
+fn holds_password(sql: &str) -> bool {
+    let upper = sql.to_ascii_uppercase();
+    ["IDENTIFIED", "PASSWORD", "PASSWD", "SECRET"]
+        .iter()
+        .any(|w| upper.contains(w))
+        && (sql.contains(['\'', '"']) || upper.contains("0X"))
+}
+
 impl Session {
     /// An empty session. Saved connections are loaded from disk from M2 on.
     pub fn new() -> Self {
@@ -1022,7 +1032,7 @@ impl Session {
                     if let Err(e) = &s.outcome {
                         self.log(conn, LogKind::Error, e.message.clone());
                     }
-                    if *purpose == Purpose::Query {
+                    if *purpose == Purpose::Query && !holds_password(&s.sql) {
                         self.history.push(HistoryEntry {
                             at: Timestamp::now(),
                             conn,

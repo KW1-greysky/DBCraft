@@ -749,7 +749,14 @@ impl App {
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for row in &rows {
-                        self.tree_row(ui, t, row, &mut actions);
+                        // Rows far outside the view only take their space: large schemas stay
+                        // fluent. The margin lets Tab walk on beyond the edge.
+                        let place = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), TREE_ROW_H));
+                        if ui.clip_rect().expand2(vec2(0.0, 4.0 * TREE_ROW_H)).intersects(place) {
+                            self.tree_row(ui, t, row, &mut actions);
+                        } else {
+                            ui.allocate_space(place.size());
+                        }
                     }
                     // The free space below the tree has a menu of its own.
                     let size = vec2(ui.available_width(), ui.available_height().max(TREE_ROW_H));

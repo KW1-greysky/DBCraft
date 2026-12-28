@@ -42,6 +42,23 @@ pub fn human_bytes(n: u64) -> String {
     format!("{v:.1} {unit}")
 }
 
+/// A new file only the user can read. A left-over of the same name is removed first, so that a
+/// link planted there is never followed.
+fn new_private_file(path: &Path) -> std::io::Result<File> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 /// A file being written: `<path>.part` until [`Target::commit`].
 pub struct Target {
     path: PathBuf,
@@ -57,7 +74,7 @@ impl Target {
         let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
         name.push(".part");
         let part = path.with_file_name(name);
-        let file = File::create(&part).map_err(|e| {
+        let file = new_private_file(&part).map_err(|e| {
             trf(
                 "Cannot write {path}: {error}",
                 &[("path", &part.display().to_string()), ("error", &e.to_string())],
@@ -143,6 +160,8 @@ pub enum FileFormat {
         delimiter: char,
         header: bool,
         bom: bool,
+        /// Keep text that a spreadsheet would run as a formula unchanged.
+        raw: bool,
     },
     Json,
     /// INSERT statements; `table` = target table name (query results; tables use their own).
@@ -276,9 +295,12 @@ fn run(conn: &mut dyn Connection, ctx: &JobCtx, spec: &ExportSpec) -> Result<Fin
         }
     };
     let format = match &spec.format {
-        FileFormat::Csv { delimiter, header, .. } => Format::Csv {
+        FileFormat::Csv {
+            delimiter, header, raw, ..
+        } => Format::Csv {
             delimiter: *delimiter,
             header: *header,
+            guard: !*raw,
         },
         FileFormat::Json => Format::Json,
         FileFormat::Sql { rows_per_statement, .. } => Format::Insert {

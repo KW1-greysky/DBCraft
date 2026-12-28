@@ -289,6 +289,7 @@ fn csv_import_on_mysql_types_transactions_blocks_and_round_trip() -> T {
             delimiter: ';',
             header: true,
             bom: true,
+            raw: false,
         },
         path: out.clone(),
         overwrite: false,

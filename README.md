@@ -74,6 +74,14 @@ Each release is built by GitHub Actions and carries a build provenance, which yo
 
 <img alt="Table designer: columns of the orders table with the ALTER TABLE preview below" src="docs/images/design-en-light.png">
 
+### ER diagram
+Right-click a database or schema → **ER diagram**: every table with its columns and keys, foreign keys
+as lines. Referenced tables are placed to the left; drag boxes, scroll, and zoom with Ctrl/⌘ + wheel or
+a pinch (+, −, 0 on the keyboard). A double-click opens the table. It reads at most 200 tables and
+changes nothing; positions are not saved yet.
+
+<img alt="ER diagram of the shop database: customers, orders, order items and products linked by their foreign keys" src="docs/images/erd-en-light.png">
+
 ### Import, export, dump
 All of these run as **jobs** in the background, each on a connection of its own. They show progress, can
 be cancelled and do not block the rest of the app.
@@ -166,7 +174,7 @@ the Windows app has not been tried by hand yet.
 ## Roadmap
 
 - **Next:** polish, accessibility, signed packages.
-- **Then:** an entity relationship diagram, and writing for agents once there is a security concept for it.
+- **Then:** writing for agents, once there is a security concept for it.
 - **Later:** SQLite and PostgreSQL, a native file dialog, Windows-1252 CSV files.
 
 ## Design principles

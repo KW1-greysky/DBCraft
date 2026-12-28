@@ -416,6 +416,15 @@ pub struct TableInfo {
     pub comment: String,
 }
 
+/// The tables of a database (or schema) with their keys, for an entity relationship diagram.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagram {
+    pub tables: Vec<TableInfo>,
+    /// Tables left out because there are more than a diagram can show.
+    #[serde(default)]
+    pub omitted: usize,
+}
+
 /// A column in the table designer. `was` is its name on the server (None = new column), so
 /// renames and moves are told apart from drops and adds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

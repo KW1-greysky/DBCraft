@@ -352,6 +352,12 @@ fn run(s: &mut Session, mut args: Vec<String>) -> Result<(), Fail> {
                 Some(text) => serde_json::from_str(text).map_err(|e| usage(&format!("invalid JSON: {e}")))?,
                 None => json!({}),
             };
+            // Commands on a server need the connection first; this process has none yet.
+            if ["schema.", "table.", "data."].iter().any(|g| id.starts_with(g))
+                && let Some(conn) = p.get("conn").and_then(Json::as_u64).and_then(|c| u32::try_from(c).ok())
+            {
+                connect(s, conn)?;
+            }
             let (r, reply) = exec_wait(s, &id, &p)?;
             if let Some(job) = r.get("job").and_then(Json::as_u64) {
                 // Jobs run in this process: wait for the end, then show the job.

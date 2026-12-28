@@ -76,6 +76,7 @@ pub enum ReqKind {
     Schemas(String),
     Objects(String, String),
     Describe(ObjectPath),
+    Diagram,
     Ddl(ObjectPath),
     /// SQL from the user, a data page or applied changes.
     Execute {
@@ -102,6 +103,7 @@ pub enum Reply {
     Schemas(Vec<String>),
     Objects(ObjectList),
     Table(TableInfo),
+    Diagram(std::sync::Arc<dbcraft_core::Diagram>),
     Ddl(String),
     Statements(Vec<StmtResult>),
     Tested(ServerInfo),
@@ -983,6 +985,7 @@ impl Session {
             Answer::Schemas(v) => Reply::Schemas(v),
             Answer::Objects(v) => Reply::Objects(v),
             Answer::Table(v) => Reply::Table(v),
+            Answer::Diagram(v) => Reply::Diagram(std::sync::Arc::new(v)),
             Answer::Ddl(v) => Reply::Ddl(v),
             Answer::Statements(v) => Reply::Statements(v),
             Answer::Failed(e) => {

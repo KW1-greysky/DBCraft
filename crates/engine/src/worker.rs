@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
-use dbcraft_core::{ConnConfig, Limits, ObjectList, ObjectPath, Outcome, ServerInfo, TableInfo, Value};
+use dbcraft_core::{ConnConfig, Diagram, Limits, ObjectList, ObjectPath, Outcome, ServerInfo, TableInfo, Value};
 use dbcraft_driver::{CancelToken, Connection, DriverError, ErrorKind, SshAccess};
 
 pub(crate) enum Job {
@@ -15,6 +15,8 @@ pub(crate) enum Job {
     Schemas(String),
     Objects(String, String),
     Describe(ObjectPath),
+    /// Database, schema (empty = all).
+    Diagram(String, String),
     Ddl(ObjectPath),
     /// Statements run in order; the first error stops the rest and runs `on_error`
     /// (ROLLBACK for changes applied in one transaction).
@@ -46,6 +48,7 @@ pub(crate) enum Answer {
     Schemas(Vec<String>),
     Objects(ObjectList),
     Table(TableInfo),
+    Diagram(Diagram),
     Ddl(String),
     Statements(Vec<StmtResult>),
     Failed(DriverError),
@@ -235,12 +238,35 @@ fn mark_lost(a: &mut Answer) {
     }
 }
 
+/// Above this a diagram is unreadable, and each table costs several catalog queries.
+const DIAGRAM_TABLES: usize = 200;
+
+fn diagram(conn: &mut dyn Connection, db: &str, schema: &str) -> dbcraft_driver::Result<Diagram> {
+    let schemas = if schema.is_empty() {
+        conn.schemas(db)?
+    } else {
+        vec![schema.to_string()]
+    };
+    let mut out = Diagram::default();
+    for schema in schemas {
+        for (name, _) in conn.objects(db, &schema)?.tables {
+            if out.tables.len() < DIAGRAM_TABLES {
+                out.tables.push(conn.describe(&ObjectPath::new(db, &schema, &name))?);
+            } else {
+                out.omitted += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn handle(conn: &mut dyn Connection, job: Job) -> Answer {
     let r = match job {
         Job::Databases => conn.databases().map(Answer::Databases),
         Job::Schemas(db) => conn.schemas(&db).map(Answer::Schemas),
         Job::Objects(db, schema) => conn.objects(&db, &schema).map(Answer::Objects),
         Job::Describe(p) => conn.describe(&p).map(Answer::Table),
+        Job::Diagram(db, schema) => diagram(conn, &db, &schema).map(Answer::Diagram),
         Job::Ddl(p) => conn.ddl(&p).map(Answer::Ddl),
         Job::Execute {
             db,

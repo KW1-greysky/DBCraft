@@ -987,7 +987,17 @@ impl App {
                         ui.close();
                     }
                     ui.separator();
-                    for id in ["db.runFile", "db.dump", "-", "table.new", "db.new", "-", "db.drop"] {
+                    for id in [
+                        "db.diagram",
+                        "-",
+                        "db.runFile",
+                        "db.dump",
+                        "-",
+                        "table.new",
+                        "db.new",
+                        "-",
+                        "db.drop",
+                    ] {
                         if id == "-" {
                             ui.separator();
                         } else if let Some((label, _)) = command_meta(id)
@@ -1060,6 +1070,10 @@ impl App {
                     let takes_tables = key.split('/').nth(4).is_none_or(|g| g == "tables");
                     resp.context_menu(|ui| {
                         ui.set_min_width(200.0);
+                        // A schema row has no group part.
+                        if key.split('/').nth(4).is_none() {
+                            menu_items(ui, &["db.diagram"], &key, actions);
+                        }
                         if takes_tables {
                             menu_items(ui, &["table.new"], &key, actions);
                         }
@@ -1099,6 +1113,7 @@ impl App {
                 Some(Tab::Data(_)) => crate::grid::data_tab(self, ui, t),
                 Some(Tab::Query(_)) => crate::editor::query_tab(self, ui, t),
                 Some(Tab::Design(_)) => crate::design::design_tab(self, ui, t),
+                Some(Tab::Diagram(_)) => crate::diagram::diagram_tab(self, ui, t),
                 None => {}
             }
             if let Some(r) = frame {
@@ -1129,6 +1144,7 @@ impl App {
                 Tab::Data(_) => Icon::Table,
                 Tab::Query(_) => Icon::Query,
                 Tab::Design(_) => Icon::Design,
+                Tab::Diagram(_) => Icon::Link,
             };
             let g = ui
                 .painter()

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- ER diagram of a database or schema: tables with keys, foreign keys as lines, automatic layout,
+  drag, zoom; double-click opens the table.
+- `dbcraft-cli exec` connects before commands that need a server.
+
 ## 0.1.0 (2026-12-28)
 
 First release.

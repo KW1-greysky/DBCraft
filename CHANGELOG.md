@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 (2026-12-29)
+
+- **Updates:** DBCraft can look for new versions (asks first; "Check for updates…" in the Help menu,
+  switch in the settings). On macOS it downloads, verifies and installs them; the old version stays
+  until the new one has started. Update information is signed and checked against keys built into
+  the app. 0.2.0 and older cannot update themselves.
+
 ## 0.2.0 (2026-12-29)
 
 - **SQLite:** open a database file as a connection: tree, data grid with editing, SQL editor with

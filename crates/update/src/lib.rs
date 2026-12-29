@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
-use ssh_key::{PublicKey, SshSig};
+use ssh_key::{Algorithm, PublicKey, Signature, SshSig};
 
 /// Where the user downloads a release by hand.
 pub const DOWNLOAD_PAGE: &str = "https://github.com/KW1-greysky/DBCraft/releases/latest";
@@ -155,12 +155,27 @@ fn asset(f: &File) -> Option<Asset> {
     })
 }
 
+/// A security key (here: the Secure Enclave) records in each signature whether a person was there;
+/// the signature covers that flag, but checking it is up to us.
+fn touched(signature: &Signature) -> bool {
+    match signature.algorithm() {
+        // The data ends with one byte of flags (bit 0: user present) and a four byte counter.
+        Algorithm::SkEcdsaSha2NistP256 | Algorithm::SkEd25519 => signature
+            .as_bytes()
+            .iter()
+            .rev()
+            .nth(4)
+            .is_some_and(|flags| flags & 1 == 1),
+        _ => true,
+    }
+}
+
 /// Check `signature` over the raw bytes of `manifest`, and only then read them.
 pub fn verify(manifest: &[u8], signature: &str, keys: &[&str]) -> Result<Release, Error> {
     let signature = SshSig::from_pem(signature).map_err(|_| Error::Signature)?;
     let signed = keys.iter().any(|key| {
         PublicKey::from_openssh(key.trim()).is_ok_and(|k| k.verify(NAMESPACE, manifest, &signature).is_ok())
-    });
+    }) && touched(signature.signature());
     if !signed {
         return Err(Error::Signature);
     }

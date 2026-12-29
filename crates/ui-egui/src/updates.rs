@@ -45,7 +45,7 @@ impl App {
         }
         self.dialog = Some(Dialog::Updates);
         if self.s.store.is_some() && self.s.update.prefs.consent.is_some() {
-            self.exec("update.check", json!({}));
+            self.s.update_check_now();
         }
     }
 
@@ -221,7 +221,7 @@ impl App {
                 if self.s.update.prefs.consent.is_none() {
                     self.s.update_consent(false);
                 }
-                self.exec("update.check", json!({}));
+                self.s.update_check_now();
             }
             let status = match &self.s.update.status {
                 UpdateStatus::Idle => String::new(),

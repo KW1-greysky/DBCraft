@@ -1104,7 +1104,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "dbcraft"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dbcraft-ui-egui",
  "eframe",
@@ -1113,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "dbcraft-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dbcraft-core",
  "dbcraft-engine",
@@ -1124,7 +1124,7 @@ dependencies = [
 
 [[package]]
 name = "dbcraft-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1132,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "dbcraft-driver"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dbcraft-core",
  "dbcraft-sql",
@@ -1149,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "dbcraft-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -1169,14 +1169,14 @@ dependencies = [
 
 [[package]]
 name = "dbcraft-i18n"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "jiff",
 ]
 
 [[package]]
 name = "dbcraft-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dbcraft-driver",
  "dbcraft-engine",
@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "dbcraft-sql"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dbcraft-core",
  "serde_json",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "dbcraft-ui-egui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dbcraft-core",
  "dbcraft-engine",
@@ -1211,7 +1211,7 @@ dependencies = [
 
 [[package]]
 name = "dbcraft-update"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "rustix 1.1.6",

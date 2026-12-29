@@ -1989,12 +1989,15 @@ macro_rules! spec {
     };
 }
 
-/// Nothing is asked from GitHub before the user answered the question in the window.
+/// A command (also from the CLI or an agent) asks GitHub only if the user said yes to automatic
+/// checks. The window's "Check now" does not go through here.
 fn can_check_updates(s: &Session, _: &Json) -> std::result::Result<(), String> {
     if s.store.is_none() {
         Err(tr("Not available in the demo").into())
     } else if s.update.prefs.consent.is_none() {
         Err(tr("First answer the update question in the DBCraft window").into())
+    } else if s.update.prefs.consent != Some(true) {
+        Err(tr("Automatic checks are off; use Check now in the DBCraft window").into())
     } else if s.update_running() {
         Err(tr("Already checking").into())
     } else if s.update_installing() {
@@ -2021,6 +2024,7 @@ fn update_status(s: &mut Session, _: &Json) -> Result<Json> {
 }
 
 fn update_skip(s: &mut Session, _: &Json) -> Result<Json> {
+    s.update_reload_prefs();
     if let crate::UpdateStatus::Available { version, .. } = &s.update.status {
         s.update.prefs.skipped = Some(version.clone());
         s.save_update_prefs();

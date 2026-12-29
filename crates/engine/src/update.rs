@@ -132,6 +132,7 @@ impl Session {
 
     /// The user's answer, from the window only.
     pub fn update_consent(&mut self, automatic: bool) {
+        self.update_reload_prefs();
         self.update.prefs.consent = Some(automatic);
         self.save_update_prefs();
         self.update_autocheck();
@@ -139,8 +140,30 @@ impl Session {
 
     /// Look now if the user allowed it and it is time. Call when the app starts.
     pub fn update_autocheck(&mut self) {
+        self.update_reload_prefs();
         if self.store.is_some() && self.update.prefs.consent == Some(true) && due(self.update.prefs.last_check, now()) {
             self.update_start(false);
+        }
+    }
+
+    /// "Check now" in the window: the click is the permission for this one look.
+    pub fn update_check_now(&mut self) {
+        if self.store.is_some() {
+            self.update_start(true);
+        }
+    }
+
+    /// Take over what another window saved meanwhile, before changing or acting on it.
+    pub(crate) fn update_reload_prefs(&mut self) {
+        let Some(store) = &self.store else { return };
+        let saved = store.load_update_prefs();
+        let prefs = &mut self.update.prefs;
+        prefs.consent = saved.consent;
+        prefs.skipped = saved.skipped;
+        prefs.last_check = prefs.last_check.max(saved.last_check);
+        let parsed = |v: &Option<String>| v.as_deref().and_then(Version::parse);
+        if parsed(&saved.highest_seen) > parsed(&prefs.highest_seen) {
+            prefs.highest_seen = saved.highest_seen;
         }
     }
 
@@ -185,6 +208,7 @@ impl Session {
 
     /// Take over the answer of a check.
     pub(crate) fn update_finished(&mut self, answer: Answer, manual: bool, current: &str) {
+        self.update_reload_prefs();
         self.update.prefs.last_check = Some(now());
         let checked = answer.map_err(|e| describe(&e)).and_then(|release| {
             let seen = self.update.prefs.highest_seen.as_deref().and_then(Version::parse);
@@ -438,6 +462,24 @@ mod tests {
         s.update_consent(false);
         let again = Session::load_from(crate::store::Store::new(dir.clone()));
         assert_eq!(again.update.prefs.consent, Some(false));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_second_window_does_not_undo_an_answer() {
+        let dir = std::env::temp_dir().join(format!("dbcraft-upd-two-{}", std::process::id()));
+        let mut first = Session::load_from(crate::store::Store::new(dir.clone()));
+        // Recently looked, so that answering "yes" does not go to the network here.
+        first.update.prefs.last_check = Some(now());
+        first.update_consent(true);
+        let mut second = Session::load_from(crate::store::Store::new(dir.clone()));
+        second.update_consent(false);
+        first.update_finished(release("9.0.0"), true, "0.9.0");
+        let saved = crate::store::Store::new(dir.clone()).load_update_prefs();
+        assert_eq!(saved.consent, Some(false));
+        assert_eq!(saved.highest_seen.as_deref(), Some("9.0.0"));
+        // A command looks only with a yes.
+        assert!(first.execute("update.check", &serde_json::json!({})).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

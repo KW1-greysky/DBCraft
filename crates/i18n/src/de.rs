@@ -1564,6 +1564,10 @@ pub const TABLE: &[(&str, &str)] = &[
         "Beantworte zuerst die Update-Frage im DBCraft-Fenster",
     ),
     (
+        "Automatic checks are off; use Check now in the DBCraft window",
+        "Die automatische Suche ist aus; nutze „Jetzt suchen“ im DBCraft-Fenster",
+    ),
+    (
         "GitHub could not be reached: {detail}",
         "GitHub ist nicht erreichbar: {detail}",
     ),

@@ -11,7 +11,7 @@ can use it from the command line.
   <img alt="DBCraft: the connection tree on the left with tables, views and routines, a data tab with the orders table on the right" src="docs/images/main-en-light.png">
 </picture>
 
-> **Status: early releases (0.2.0).** The features listed here are built and tested against real MariaDB
+> **Status: early releases (0.3.0).** The features listed here are built and tested against real MariaDB
 > and SQL Server servers, and with real SQLite database files. Agents can only read: see the [MCP server](docs/MCP.md) and the
 > [control port](docs/CONTROL.md). What changed: [CHANGELOG](CHANGELOG.md).
 
@@ -28,6 +28,17 @@ The packages are **not signed** with a paid certificate, so the system warns on 
 
 Each release is built by GitHub Actions and carries a build provenance, which you can check with
 `gh attestation verify <file> --repo KW1-greysky/DBCraft`.
+
+### Updates
+From 0.3.0 on, DBCraft can look for new versions. It asks once whether it may do so automatically
+(once a day, from GitHub, which then sees your IP address; nothing else about you is sent). "Check
+for updates…" in the Help menu does it on request. On macOS the app can also install the update: it
+downloads it, checks it, and restarts when you say so; open transactions and unsaved changes are
+asked about first. On Windows and Linux it shows the new version and you download it yourself.
+
+The app only accepts update information signed with one of the two keys built into it. The private
+key of the first one never leaves the Secure Enclave of the maintainer's Mac and needs Touch ID for
+every signature. Versions before 0.3.0 have to be replaced by hand once.
 
 ## Features
 

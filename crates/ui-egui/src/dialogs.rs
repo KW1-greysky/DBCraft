@@ -63,6 +63,16 @@ fn form_row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui, Id)) {
     ui.end_row();
 }
 
+/// The one field of a small dialog keeps the focus; true when Enter was pressed in it.
+/// Enter has to be read first: asking for the focus again hides that the field lost it.
+fn entered_or_focus(ui: &Ui, r: &egui::Response) -> bool {
+    let entered = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    if !entered {
+        r.request_focus();
+    }
+    entered
+}
+
 impl App {
     pub fn dialogs(&mut self, ui: &mut Ui, t: &Tokens) {
         let Some(mut d) = self.dialog.take() else { return };
@@ -634,14 +644,14 @@ impl App {
         let r = ui
             .add(TextEdit::singleline(name).desired_width(f32::INFINITY))
             .labelled_by(l);
-        r.request_focus();
+        let entered = entered_or_focus(ui, &r);
         ui.label(widgets::muted(
             t,
             tr("Saved queries appear in the tree below their connection."),
         ));
         ui.add_space(14.0);
         let mut out = Outcome::Keep;
-        let mut go = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let mut go = entered;
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if widgets::primary(ui, t, tr("Save")).clicked() {
@@ -719,7 +729,7 @@ impl App {
                     .desired_width(f32::INFINITY),
             )
             .labelled_by(l);
-        r.request_focus();
+        let entered = entered_or_focus(ui, &r);
         let store = match self.s.settings.password_store {
             dbcraft_engine::store::PasswordStore::Keychain => tr("Save in the system keychain"),
             dbcraft_engine::store::PasswordStore::Vault => tr("Save in the DBCraft vault"),
@@ -729,7 +739,7 @@ impl App {
         }
         ui.add_space(14.0);
         let mut out = Outcome::Keep;
-        let mut go = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let mut go = entered;
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if widgets::primary(ui, t, tr("Connect")).clicked() {
@@ -921,13 +931,13 @@ impl App {
         let r = ui
             .add(TextEdit::singleline(master).password(true).desired_width(f32::INFINITY))
             .labelled_by(l);
-        r.request_focus();
+        let entered = entered_or_focus(ui, &r);
         if let Some(e) = error {
             ui.label(RichText::new(e.as_str()).color(t.danger));
         }
         ui.add_space(14.0);
         let mut out = Outcome::Keep;
-        let mut go = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let mut go = entered;
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if widgets::primary(ui, t, tr("Unlock")).clicked() {

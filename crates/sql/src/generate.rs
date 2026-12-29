@@ -18,7 +18,10 @@ pub struct Stmt {
 
 /// `schema.table` (T-SQL) or `table` (MySQL; the database is selected on the connection).
 pub fn table_name(path: &ObjectPath, d: Dialect) -> String {
-    if path.schema.is_empty() {
+    // SQLite: a temporary table of the same name would otherwise take the statement.
+    if d == Dialect::Sqlite && path.schema.is_empty() {
+        format!("{}.{}", quote_ident("main", d), quote_ident(&path.table, d))
+    } else if path.schema.is_empty() {
         quote_ident(&path.table, d)
     } else {
         format!("{}.{}", quote_ident(&path.schema, d), quote_ident(&path.table, d))
@@ -41,7 +44,7 @@ pub fn literal(v: &Value) -> String {
 
 fn placeholder(d: Dialect, n: usize) -> String {
     match d {
-        Dialect::MySql => "?".into(),
+        Dialect::MySql | Dialect::Sqlite => "?".into(),
         Dialect::MsSql => format!("@P{n}"),
     }
 }
@@ -128,7 +131,7 @@ pub fn insert(path: &ObjectPath, d: Dialect, values: &[(&str, &Value)]) -> Stmt 
     if values.is_empty() {
         let rest = match d {
             Dialect::MySql => "() VALUES ()",
-            Dialect::MsSql => "DEFAULT VALUES",
+            Dialect::MsSql | Dialect::Sqlite => "DEFAULT VALUES",
         };
         b.text(&format!("INSERT INTO {} {rest}", table_name(path, d)));
         return b.done();
@@ -215,7 +218,7 @@ pub fn select_page(
         None if !key.is_empty() => key.iter().map(|k| quote_ident(k, d)).collect::<Vec<_>>().join(", "),
         // T-SQL needs an ORDER BY for OFFSET/FETCH; `(SELECT NULL)` keeps the server's order.
         None => match d {
-            Dialect::MySql => String::new(),
+            Dialect::MySql | Dialect::Sqlite => String::new(),
             Dialect::MsSql => "(SELECT NULL)".into(),
         },
     };
@@ -223,7 +226,7 @@ pub fn select_page(
         s.push_str(&format!(" ORDER BY {order}"));
     }
     match d {
-        Dialect::MySql => s.push_str(&format!(" LIMIT {limit} OFFSET {offset}")),
+        Dialect::MySql | Dialect::Sqlite => s.push_str(&format!(" LIMIT {limit} OFFSET {offset}")),
         Dialect::MsSql => s.push_str(&format!(" OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY")),
     }
     s

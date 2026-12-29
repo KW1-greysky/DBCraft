@@ -175,7 +175,7 @@ pub fn check_agent_query(
         if is_name(tok.kind) {
             let name = unquoted(raw);
             let upper = name.trim().to_ascii_uppercase();
-            if BANNED.contains(&upper.as_str()) {
+            if d != Dialect::Sqlite && BANNED.contains(&upper.as_str()) {
                 return Err(format!("\"{name}\" is not allowed"));
             }
             // Built-in `fn_…` functions read files and the log without a schema; own ones need one.
@@ -186,7 +186,18 @@ pub fn check_agent_query(
                     "\"{name}\" is not allowed: name the schema of your own functions"
                 ));
             }
-            if is_system_name(&name) {
+            if d == Dialect::Sqlite {
+                let sqlite_own = upper.starts_with("SQLITE_") || upper.starts_with("PRAGMA_") || upper == "DBSTAT";
+                if sqlite_own || upper == "LOAD_EXTENSION" {
+                    return Err(format!("\"{name}\" is not allowed"));
+                }
+                // `USING (secret)` compares a column without reading it.
+                if redacting && upper == "USING" {
+                    return Err(format!(
+                        "\"{name}\" is not allowed on connections with redacted columns"
+                    ));
+                }
+            } else if is_system_name(&name) {
                 return Err(format!("system schema \"{name}\" is not allowed"));
             }
             if redacting {

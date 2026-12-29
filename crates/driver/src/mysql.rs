@@ -852,6 +852,7 @@ impl Connection for MySqlConn {
             foreign_keys,
             checks,
             comment,
+            rebuild_blocked: String::new(),
         })
     }
 

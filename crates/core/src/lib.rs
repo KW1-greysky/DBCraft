@@ -12,16 +12,19 @@ pub enum DbKind {
     MySql,
     MariaDb,
     MsSql,
+    /// A database file; no server, user or password.
+    Sqlite,
 }
 
 impl DbKind {
-    pub const ALL: [DbKind; 3] = [DbKind::MySql, DbKind::MariaDb, DbKind::MsSql];
+    pub const ALL: [DbKind; 4] = [DbKind::MySql, DbKind::MariaDb, DbKind::MsSql, DbKind::Sqlite];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::MySql => "MySQL",
             Self::MariaDb => "MariaDB",
             Self::MsSql => "SQL Server",
+            Self::Sqlite => "SQLite",
         }
     }
 
@@ -29,6 +32,7 @@ impl DbKind {
         match self {
             Self::MySql | Self::MariaDb => 3306,
             Self::MsSql => 1433,
+            Self::Sqlite => 0,
         }
     }
 
@@ -113,6 +117,9 @@ pub struct ConnConfig {
     /// Database to open first (optional).
     #[serde(default)]
     pub database: String,
+    /// SQLite: absolute path of the database file.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
     #[serde(default)]
     pub folder: String,
     #[serde(default)]
@@ -152,6 +159,7 @@ impl ConnConfig {
             port: kind.default_port(),
             user: user.into(),
             database: String::new(),
+            file: String::new(),
             folder: String::new(),
             production: false,
             mark: Mark::None,
@@ -414,6 +422,9 @@ pub struct TableInfo {
     pub checks: Vec<CheckInfo>,
     #[serde(default)]
     pub comment: String,
+    /// SQLite: why the designer cannot rebuild the table; empty = it can.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rebuild_blocked: String,
 }
 
 /// The tables of a database (or schema) with their keys, for an entity relationship diagram.
@@ -512,6 +523,7 @@ impl TableDesign {
             foreign_keys: self.foreign_keys.clone(),
             checks: self.checks.clone(),
             comment: self.comment.clone(),
+            rebuild_blocked: String::new(),
         }
     }
 }
@@ -677,6 +689,7 @@ mod tests {
             foreign_keys: vec![],
             checks: vec![],
             comment: String::new(),
+            rebuild_blocked: String::new(),
         };
         assert_eq!(t.key_columns(), vec![1]);
         t.indexes.clear();

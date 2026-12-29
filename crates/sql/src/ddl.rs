@@ -90,7 +90,7 @@ pub fn alter_problems(old: &TableInfo, new: &TableDesign, d: Dialect) -> Vec<Pro
 }
 
 /// What is wrong with a design; empty = fine to generate.
-pub fn problems(t: &TableDesign) -> Vec<Problem> {
+pub fn problems(t: &TableDesign, d: Dialect) -> Vec<Problem> {
     let mut out = Vec::new();
     if t.path.table.trim().is_empty() {
         out.push(Problem::NoTableName);
@@ -108,7 +108,8 @@ pub fn problems(t: &TableDesign) -> Vec<Problem> {
         if !seen.insert(name.to_lowercase()) {
             out.push(Problem::DuplicateColumn(name.into()));
         }
-        if c.ty.trim().is_empty() {
+        // SQLite takes columns without a type.
+        if c.ty.trim().is_empty() && d != Dialect::Sqlite {
             out.push(Problem::ColumnWithoutType(name.into()));
         }
     }
@@ -127,7 +128,17 @@ pub fn problems(t: &TableDesign) -> Vec<Problem> {
             .indexes
             .iter()
             .any(|i| i.columns.first().is_some_and(|c| *c == a.name));
-        if !(first_of_pk || first_of_index) {
+        let fine = match d {
+            Dialect::MySql => first_of_pk || first_of_index,
+            // AUTOINCREMENT: the one `INTEGER PRIMARY KEY`.
+            Dialect::Sqlite => {
+                first_of_pk
+                    && a.ty.trim().eq_ignore_ascii_case("INTEGER")
+                    && t.columns.iter().filter(|c| c.column.pk).count() == 1
+            }
+            Dialect::MsSql => first_of_pk || first_of_index,
+        };
+        if !fine {
             out.push(Problem::AutoNeedsKey(a.name.clone()));
         }
     }
@@ -149,7 +160,7 @@ pub fn problems(t: &TableDesign) -> Vec<Problem> {
         }
     }
     for fk in &t.foreign_keys {
-        if fk.name.trim().is_empty()
+        if (fk.name.trim().is_empty() && d != Dialect::Sqlite)
             || fk.columns.is_empty()
             || fk.ref_table.trim().is_empty()
             || fk.columns.len() != fk.ref_columns.len()
@@ -177,6 +188,7 @@ pub fn string_literal(s: &str, d: Dialect) -> String {
     match d {
         Dialect::MySql => format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''")),
         Dialect::MsSql => format!("N'{}'", s.replace('\'', "''")),
+        Dialect::Sqlite => format!("'{}'", s.replace('\'', "''")),
     }
 }
 
@@ -188,12 +200,16 @@ fn plain_name(s: &str) -> Option<&str> {
 
 /// `name type …` as used in CREATE TABLE and ALTER TABLE.
 pub fn column_def(c: &ColumnInfo, d: Dialect) -> String {
+    if d == Dialect::Sqlite {
+        return crate::sqlite::column_def(c, false);
+    }
     let q = |s: &str| quote_ident(s, d);
     let mut s = format!("{} {}", q(c.name.trim()), c.ty.trim());
     if let Some(coll) = plain_name(&c.collation) {
         s.push_str(&format!(" COLLATE {coll}"));
     }
     match d {
+        Dialect::Sqlite => {}
         Dialect::MySql => {
             if !c.generated.trim().is_empty() {
                 s.push_str(&format!(
@@ -299,8 +315,11 @@ fn fk_action(s: &str, d: Dialect) -> Option<&'static str> {
 /// `own_schema`: the schema of the table that holds the key (T-SQL: the referenced table is
 /// named with its schema, by default the same one).
 fn fk_def(fk: &ForeignKeyInfo, d: Dialect, own_schema: &str) -> String {
+    if d == Dialect::Sqlite {
+        return crate::sqlite::fk_def(fk);
+    }
     let target = match d {
-        Dialect::MySql => quote_ident(&fk.ref_table, d),
+        Dialect::MySql | Dialect::Sqlite => quote_ident(&fk.ref_table, d),
         Dialect::MsSql => {
             let schema = [fk.ref_schema.trim(), own_schema.trim()]
                 .into_iter()
@@ -402,12 +421,15 @@ fn pk_name(t: &TableInfo) -> String {
 
 /// CREATE TABLE plus (T-SQL) the statements for its indexes.
 pub fn create_statements(t: &TableInfo, d: Dialect) -> Vec<String> {
+    if d == Dialect::Sqlite {
+        return crate::sqlite::create_statements(t);
+    }
     let name = table_name(&t.path, d);
     let mut lines: Vec<String> = t.columns.iter().map(|c| format!("  {}", column_def(c, d))).collect();
     let pk = primary_key(t);
     if !pk.is_empty() {
         lines.push(match d {
-            Dialect::MySql => format!("  PRIMARY KEY ({})", cols(&pk, d)),
+            Dialect::MySql | Dialect::Sqlite => format!("  PRIMARY KEY ({})", cols(&pk, d)),
             Dialect::MsSql => format!(
                 "  CONSTRAINT {} PRIMARY KEY ({})",
                 quote_ident(&pk_name(t), d),
@@ -429,6 +451,7 @@ pub fn create_statements(t: &TableInfo, d: Dialect) -> Vec<String> {
     let mut create = format!("CREATE TABLE {name} (\n{}\n)", lines.join(",\n"));
     let mut out = Vec::new();
     match d {
+        Dialect::Sqlite => out.push(create),
         Dialect::MySql => {
             create.push_str(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
             if !t.comment.is_empty() {
@@ -482,10 +505,12 @@ pub fn dropped_columns(old: &TableInfo, new: &TableDesign) -> Vec<String> {
 
 /// Statement that limits how long DDL waits for a table another connection holds (a query tab
 /// with an open transaction keeps a lock). Without it ALTER can wait for hours.
-pub fn lock_limit(d: Dialect) -> &'static str {
+pub fn lock_limit(d: Dialect) -> Option<&'static str> {
     match d {
-        Dialect::MySql => LOCK_LIMIT_MYSQL,
-        Dialect::MsSql => LOCK_LIMIT_MSSQL,
+        Dialect::MySql => Some(LOCK_LIMIT_MYSQL),
+        Dialect::MsSql => Some(LOCK_LIMIT_MSSQL),
+        // The connection has a busy timeout.
+        Dialect::Sqlite => None,
     }
 }
 
@@ -497,7 +522,7 @@ pub const LOCK_LIMIT_MSSQL: &str = "SET LOCK_TIMEOUT 8000";
 /// is reset to "wait forever" (the server default).
 pub fn lock_reset(d: Dialect) -> Option<&'static str> {
     match d {
-        Dialect::MySql => None,
+        Dialect::MySql | Dialect::Sqlite => None,
         Dialect::MsSql => Some(LOCK_RESET_MSSQL),
     }
 }
@@ -517,6 +542,9 @@ fn same_def(a: &ColumnInfo, b: &ColumnInfo) -> bool {
 /// Statements that turn the table `old` (as described by the server) into `new`.
 /// Empty when nothing changed.
 pub fn alter(old: &TableInfo, new: &TableDesign, d: Dialect) -> Vec<String> {
+    if d == Dialect::Sqlite {
+        return crate::sqlite::plan(old, new).statements;
+    }
     // Old name -> new name for every column that stays.
     let renames: HashMap<&str, &str> = new
         .columns
@@ -598,6 +626,8 @@ pub fn alter(old: &TableInfo, new: &TableDesign, d: Dialect) -> Vec<String> {
     let mut out = Vec::new();
 
     match d {
+        // Handled above.
+        Dialect::Sqlite => {}
         Dialect::MySql => {
             if !fk_drop.is_empty() {
                 let clauses: Vec<String> = fk_drop
@@ -807,6 +837,11 @@ pub fn rename_table(old: &ObjectPath, new_name: &str, d: Dialect) -> String {
     let new_name = new_name.trim();
     match d {
         Dialect::MySql => format!("RENAME TABLE {} TO {}", table_name(old, d), quote_ident(new_name, d)),
+        Dialect::Sqlite => format!(
+            "ALTER TABLE {} RENAME TO {}",
+            table_name(old, d),
+            quote_ident(new_name, d)
+        ),
         Dialect::MsSql => {
             let obj = if old.schema.is_empty() {
                 old.table.clone()
@@ -823,7 +858,10 @@ pub fn rename_table(old: &ObjectPath, new_name: &str, d: Dialect) -> String {
 }
 
 pub fn truncate_table(p: &ObjectPath, d: Dialect) -> String {
-    format!("TRUNCATE TABLE {}", table_name(p, d))
+    match d {
+        Dialect::MySql | Dialect::MsSql => format!("TRUNCATE TABLE {}", table_name(p, d)),
+        Dialect::Sqlite => format!("DELETE FROM {}", table_name(p, d)),
+    }
 }
 
 pub fn drop_table(p: &ObjectPath, d: Dialect) -> String {

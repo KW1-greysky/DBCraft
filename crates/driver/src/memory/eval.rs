@@ -676,7 +676,7 @@ fn explain(w: &[Word], tables: &[&TableInfo], d: Dialect) -> Result<Outcome> {
     let rows_est = srcs.first().map_or(1, |s| s.table.rows_estimate);
     let text = |s: &str| Value::Text(s.into());
     Ok(Outcome::Rows(match d {
-        Dialect::MySql => ResultSet {
+        Dialect::MySql | Dialect::Sqlite => ResultSet {
             columns: [
                 "id",
                 "select_type",
@@ -773,7 +773,7 @@ pub fn execute(
     cancel: &CancelToken,
 ) -> Result<Outcome> {
     let d = match kind {
-        DbKind::MySql | DbKind::MariaDb => Dialect::MySql,
+        DbKind::MySql | DbKind::MariaDb | DbKind::Sqlite => Dialect::MySql,
         DbKind::MsSql => Dialect::MsSql,
     };
     let w = words(sql, d);

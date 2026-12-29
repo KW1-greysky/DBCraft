@@ -46,6 +46,10 @@ const WRITING_INSIDE: &[&str] = &[
 /// T-SQL only: `SELECT 1 SET …` (in MySQL `SET` also appears in `CHARACTER SET`).
 const WRITING_INSIDE_TSQL: &[&str] = &["SET"];
 
+/// SQLite only: statements that change the file or the session, also behind `EXPLAIN`
+/// (`EXPLAIN PRAGMA foreign_keys=OFF` does switch them off).
+const WRITING_INSIDE_SQLITE: &[&str] = &["ATTACH", "DETACH", "PRAGMA", "REINDEX", "VACUUM"];
+
 fn words(sql: &str, d: Dialect) -> Vec<String> {
     tokenize(sql, d)
         .into_iter()
@@ -65,7 +69,7 @@ pub fn is_read_only(sql: &str, d: Dialect) -> bool {
         return false;
     }
     // T-SQL splits `1eDELETE` into the number `1e` and `DELETE`: ask rather than guess.
-    if d == Dialect::MsSql && crate::agent::glued(sql, &tokenize(sql, d)) {
+    if d != Dialect::MySql && crate::agent::glued(sql, &tokenize(sql, d)) {
         return false;
     }
     let words = words(sql, d);
@@ -73,7 +77,12 @@ pub fn is_read_only(sql: &str, d: Dialect) -> bool {
         return true;
     };
     let writing = |w: &String| {
-        WRITING_INSIDE.contains(&w.as_str()) || (d == Dialect::MsSql && WRITING_INSIDE_TSQL.contains(&w.as_str()))
+        WRITING_INSIDE.contains(&w.as_str())
+            || match d {
+                Dialect::MySql => false,
+                Dialect::MsSql => WRITING_INSIDE_TSQL.contains(&w.as_str()),
+                Dialect::Sqlite => WRITING_INSIDE_SQLITE.contains(&w.as_str()),
+            }
     };
     READING.contains(&first.as_str()) && !words.iter().any(writing)
 }
@@ -85,6 +94,7 @@ pub fn explain_runs(sql: &str, d: Dialect) -> bool {
     match d {
         Dialect::MySql => words.iter().any(|w| w == "ANALYZE"),
         Dialect::MsSql => words.iter().any(|w| w.starts_with("SHOWPLAN")),
+        Dialect::Sqlite => words.iter().any(|w| w == "PRAGMA"),
     }
 }
 

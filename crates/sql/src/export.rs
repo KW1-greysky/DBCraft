@@ -114,13 +114,24 @@ fn is_decimal(s: &str) -> bool {
 pub fn sql_literal(v: &Value, d: Dialect) -> Option<String> {
     Some(match v {
         Value::Null => "NULL".into(),
+        // SQLite keeps infinities; a float without a point would come back as an integer.
+        Value::Float(f) if d == Dialect::Sqlite && f.is_infinite() => {
+            if *f > 0.0 {
+                "9e999".into()
+            } else {
+                "-9e999".into()
+            }
+        }
+        Value::Float(f) if d == Dialect::Sqlite && f.is_finite() => format!("{f:?}"),
         Value::Float(f) if !f.is_finite() => "NULL".into(),
         // A decimal is the server's text: written bare only when it really is a number.
         Value::Dec(s) if !is_decimal(s) => return sql_literal(&Value::Text(s.clone()), d),
         Value::Int(_) | Value::UInt(_) | Value::Float(_) | Value::Dec(_) | Value::Bool(_) => generate::literal(v),
         Value::Bytes { len, head } if complete(*len, head) => match d {
             Dialect::MySql if head.is_empty() => "X''".into(),
-            _ => hex(head),
+            // `0x…` is an integer to SQLite.
+            Dialect::Sqlite => format!("X'{}'", hex(head).trim_start_matches("0x")),
+            Dialect::MySql | Dialect::MsSql => hex(head),
         },
         Value::Bytes { .. } => return None,
         Value::Text(s) | Value::DateTime(s) => match d {
@@ -140,6 +151,11 @@ pub fn sql_literal(v: &Value, d: Dialect) -> Option<String> {
                 out
             }
             Dialect::MsSql => format!("N'{}'", s.replace('\'', "''")),
+            // A NUL byte would end the statement.
+            Dialect::Sqlite if s.contains('\0') => {
+                format!("CAST(X'{}' AS TEXT)", hex(s.as_bytes()).trim_start_matches("0x"))
+            }
+            Dialect::Sqlite => format!("'{}'", s.replace('\'', "''")),
         },
     })
 }

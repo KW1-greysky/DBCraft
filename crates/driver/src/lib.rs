@@ -14,6 +14,7 @@ pub mod keys;
 pub mod memory;
 pub mod mssql;
 pub mod mysql;
+pub mod sqlite;
 pub mod tunnel;
 
 #[cfg(test)]
@@ -191,6 +192,19 @@ pub fn cell_too_large(column: &str, size: usize) -> DriverError {
     )
 }
 
+/// A schema change that needs more than sending statements (SQLite).
+#[derive(Clone, Debug)]
+pub enum SchemaChange {
+    /// The table as the designer read it and what to do with it.
+    Alter {
+        expected: Box<TableInfo>,
+        plan: dbcraft_sql::sqlite::Plan,
+    },
+    /// Drop a table, or delete its rows (`keep_table`): refused while other tables reference
+    /// it, else SQLite would delete their rows along.
+    Remove { table: String, keep_table: bool },
+}
+
 /// An open connection. Every call blocks until the server has answered.
 pub trait Connection: Send {
     fn info(&self) -> &ServerInfo;
@@ -251,6 +265,19 @@ pub trait Connection: Send {
     fn ping(&mut self) -> Result<()> {
         Ok(())
     }
+
+    /// Whether a transaction is open, where the driver knows (SQLite ends one on its own when
+    /// a statement in it is cancelled).
+    fn in_transaction(&self) -> Option<bool> {
+        None
+    }
+
+    fn change_schema(&mut self, _change: &SchemaChange) -> Result<()> {
+        Err(DriverError::new(
+            ErrorKind::Unsupported,
+            "This connection changes tables with statements",
+        ))
+    }
 }
 
 /// Open a connection without SSH secrets. `secret` is the password (never logged, never
@@ -264,6 +291,9 @@ pub fn connect_with(cfg: &ConnConfig, secret: Option<&str>, ssh: &SshAccess) -> 
     if let Some(set) = &cfg.demo {
         return memory::MemoryDb::open(set, cfg.kind).map(|c| Box::new(c) as Box<dyn Connection>);
     }
+    if cfg.kind == dbcraft_core::DbKind::Sqlite {
+        return sqlite::SqliteConn::open(cfg).map(|c| Box::new(c) as Box<dyn Connection>);
+    }
     let Some(sc) = &cfg.ssh else {
         return direct(cfg, secret, None);
     };
@@ -272,6 +302,15 @@ pub fn connect_with(cfg: &ConnConfig, secret: Option<&str>, ssh: &SshAccess) -> 
         Ok(inner) => Ok(Box::new(Tunneled { inner, _tunnel: tunnel })),
         Err(e) => Err(tunnel.explain(e)),
     }
+}
+
+/// The connection an agent's statements run on. SQLite has no database login to limit them, so
+/// its driver opens the file read only and guards redacted columns itself.
+pub fn connect_agent(cfg: &ConnConfig, secret: Option<&str>, ssh: &SshAccess) -> Result<Box<dyn Connection>> {
+    if cfg.demo.is_none() && cfg.kind == dbcraft_core::DbKind::Sqlite {
+        return sqlite::SqliteConn::open_agent(cfg).map(|c| Box::new(c) as Box<dyn Connection>);
+    }
+    connect_with(cfg, secret, ssh)
 }
 
 /// Connect to the server, or to `via` (the tunnel's local end) in its place.
@@ -342,6 +381,12 @@ impl Connection for Tunneled {
         sink: &mut dyn RowSink,
     ) -> Result<u64> {
         self.inner.stream(db, sql, params, cancel, sink)
+    }
+    fn in_transaction(&self) -> Option<bool> {
+        self.inner.in_transaction()
+    }
+    fn change_schema(&mut self, change: &SchemaChange) -> Result<()> {
+        self.inner.change_schema(change)
     }
     fn ping(&mut self) -> Result<()> {
         if !self._tunnel.is_alive() {

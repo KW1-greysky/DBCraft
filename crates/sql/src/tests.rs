@@ -125,6 +125,7 @@ mod ddl {
                 expr: "`name` <> ''".into(),
             }],
             comment: String::new(),
+            rebuild_blocked: String::new(),
         }
     }
 
@@ -140,7 +141,7 @@ mod ddl {
         let t = customers("");
         assert!(alter(&t, &TableDesign::from_table(&t), Dialect::MySql).is_empty());
         assert!(alter(&t, &TableDesign::from_table(&t), Dialect::MsSql).is_empty());
-        assert!(problems(&TableDesign::from_table(&t)).is_empty());
+        assert!(problems(&TableDesign::from_table(&t), Dialect::MySql).is_empty());
     }
 
     /// The old generator matched columns by position: removing a column in the middle
@@ -391,7 +392,7 @@ mod ddl {
     #[test]
     fn new_tables_and_other_ddl() {
         let mut d = TableDesign::new_table(ObjectPath::new("shop", "", "tags"));
-        assert!(problems(&d).contains(&Problem::NoColumns));
+        assert!(problems(&d, Dialect::MySql).contains(&Problem::NoColumns));
         d.columns.push(DesignColumn {
             was: None,
             column: ColumnInfo {
@@ -410,7 +411,11 @@ mod ddl {
             unique: true,
             ..IndexInfo::default()
         });
-        assert!(problems(&d).is_empty(), "{:?}", problems(&d));
+        assert!(
+            problems(&d, Dialect::MySql).is_empty(),
+            "{:?}",
+            problems(&d, Dialect::MySql)
+        );
         assert_eq!(
             create_design(&d, Dialect::MySql),
             vec![
@@ -452,7 +457,7 @@ mod ddl {
             columns: vec!["nope".into()],
             ..IndexInfo::default()
         });
-        let p = problems(&d);
+        let p = problems(&d, Dialect::MySql);
         assert!(p.contains(&Problem::DuplicateColumn("ID".into())), "{p:?}");
         assert!(p.contains(&Problem::ColumnWithoutType("name".into())));
         assert!(p.contains(&Problem::AutoNeedsKey("id".into())));

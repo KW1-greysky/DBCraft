@@ -49,7 +49,8 @@ impl MemoryDb {
     fn dialect(&self) -> Dialect {
         match self.kind {
             DbKind::MsSql => Dialect::MsSql,
-            DbKind::MySql | DbKind::MariaDb => Dialect::MySql,
+            // There is no SQLite demo.
+            DbKind::MySql | DbKind::MariaDb | DbKind::Sqlite => Dialect::MySql,
         }
     }
 

@@ -234,6 +234,56 @@ const MSSQL: &[&str] = &[
     "STATISTICS",
 ];
 
+const SQLITE: &[&str] = &[
+    "ABORT",
+    "ATTACH",
+    "AUTOINCREMENT",
+    "COLLATE",
+    "CONFLICT",
+    "CURRENT_TIME",
+    "DEFERRED",
+    "DETACH",
+    "EXCLUSIVE",
+    "FAIL",
+    "FILTER",
+    "GENERATED",
+    "GLOB",
+    "IGNORE",
+    "IMMEDIATE",
+    "INDEXED",
+    "INSTEAD",
+    "LIMIT",
+    "NATURAL",
+    "OFFSET",
+    "PLAN",
+    "PRAGMA",
+    "QUERY",
+    "RAISE",
+    "RECURSIVE",
+    "REGEXP",
+    "REINDEX",
+    "RELEASE",
+    "RENAME",
+    "REPLACE",
+    "RESTRICT",
+    "RETURNING",
+    "ROWID",
+    "STORED",
+    "STRICT",
+    "TEMP",
+    "TEMPORARY",
+    "VACUUM",
+    "VIRTUAL",
+    "WINDOW",
+    "WITHOUT",
+    "TEXT",
+    "BLOB",
+    "IFNULL",
+    "DATETIME",
+    "STRFTIME",
+    "GROUP_CONCAT",
+];
+
 /// Case-insensitive keyword check.
 pub fn is_keyword(word: &str, d: Dialect) -> bool {
     if word.is_empty() || word.len() > 32 {
@@ -243,6 +293,7 @@ pub fn is_keyword(word: &str, d: Dialect) -> bool {
     let extra = match d {
         Dialect::MySql => MYSQL,
         Dialect::MsSql => MSSQL,
+        Dialect::Sqlite => SQLITE,
     };
     COMMON.contains(&up.as_str()) || extra.contains(&up.as_str())
 }
@@ -252,6 +303,7 @@ pub fn keywords(d: Dialect) -> impl Iterator<Item = &'static str> {
     let extra = match d {
         Dialect::MySql => MYSQL,
         Dialect::MsSql => MSSQL,
+        Dialect::Sqlite => SQLITE,
     };
     COMMON.iter().chain(extra.iter()).copied()
 }

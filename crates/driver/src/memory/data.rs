@@ -134,6 +134,7 @@ fn shop_tables(kind: DbKind, db: &str, schema: &str) -> Vec<TableInfo> {
             foreign_keys: vec![],
             checks: vec![],
             comment: "Registered shop customers".into(),
+            rebuild_blocked: String::new(),
         },
         TableInfo {
             path: p("orders"),
@@ -168,6 +169,7 @@ fn shop_tables(kind: DbKind, db: &str, schema: &str) -> Vec<TableInfo> {
                 expr: "`total` >= 0".into(),
             }],
             comment: "One row per checkout".into(),
+            rebuild_blocked: String::new(),
         },
         TableInfo {
             path: p("order_items"),
@@ -186,6 +188,7 @@ fn shop_tables(kind: DbKind, db: &str, schema: &str) -> Vec<TableInfo> {
             ],
             checks: vec![],
             comment: String::new(),
+            rebuild_blocked: String::new(),
         },
         TableInfo {
             path: p("products"),
@@ -203,6 +206,7 @@ fn shop_tables(kind: DbKind, db: &str, schema: &str) -> Vec<TableInfo> {
             foreign_keys: vec![],
             checks: vec![],
             comment: String::new(),
+            rebuild_blocked: String::new(),
         },
         TableInfo {
             path: p("audit_log"),
@@ -217,6 +221,7 @@ fn shop_tables(kind: DbKind, db: &str, schema: &str) -> Vec<TableInfo> {
             foreign_keys: vec![],
             checks: vec![],
             comment: "No primary key: read-only in the grid".into(),
+            rebuild_blocked: String::new(),
         },
     ]
 }

@@ -1,4 +1,4 @@
-//! SQL text tools for the dialects DBCraft speaks (MySQL/MariaDB and T-SQL).
+//! SQL text tools for the dialects DBCraft speaks (MySQL/MariaDB, T-SQL and SQLite).
 //!
 //! Everything here works on plain text and never panics on odd input: SQL comes from users,
 //! files and agents. Byte ranges always lie on `char` boundaries of the source.
@@ -14,6 +14,7 @@ pub mod export;
 pub mod generate;
 mod keywords;
 pub mod script;
+pub mod sqlite;
 
 pub use classify::{explain_runs, is_read_only, writing_statements};
 
@@ -25,6 +26,18 @@ pub enum Dialect {
     MySql,
     /// Microsoft SQL Server (T-SQL).
     MsSql,
+    Sqlite,
+}
+
+impl From<dbcraft_core::DbKind> for Dialect {
+    fn from(kind: dbcraft_core::DbKind) -> Self {
+        use dbcraft_core::DbKind;
+        match kind {
+            DbKind::MySql | DbKind::MariaDb => Self::MySql,
+            DbKind::MsSql => Self::MsSql,
+            DbKind::Sqlite => Self::Sqlite,
+        }
+    }
 }
 
 impl Dialect {
@@ -32,6 +45,7 @@ impl Dialect {
         match self {
             Self::MySql => "MySQL",
             Self::MsSql => "T-SQL",
+            Self::Sqlite => "SQLite",
         }
     }
 }
@@ -43,11 +57,11 @@ pub enum TokenKind {
     Keyword,
     /// Unquoted name that is not a keyword.
     Ident,
-    /// `` `name` `` (MySQL), `[name]` or `"name"` (T-SQL).
+    /// `` `name` `` (MySQL), `[name]` or `"name"` (T-SQL), any of the three (SQLite).
     QuotedIdent,
     String,
     Number,
-    /// `@var`, `@@version`.
+    /// `@var`, `@@version`; SQLite parameters `?1`, `:a`, `@a`, `$a`.
     Variable,
     Operator,
     /// `(`, `)`, `,`, `;`, `.`
@@ -108,9 +122,9 @@ pub fn tokenize(src: &str, d: Dialect) -> Vec<Token> {
             } else {
                 TokenKind::Unterminated
             }
-        } else if c == '\'' || (c == '"' && d == Dialect::MySql) || is_national_string(d, c, at(i + 1)) {
+        } else if c == '\'' || (c == '"' && d == Dialect::MySql) || is_prefixed_string(d, c, at(i + 1)) {
             if c != '\'' && c != '"' {
-                i += 1; // N prefix
+                i += 1; // N or X prefix
             }
             let quote = at(i).unwrap_or('\'');
             if scan_quoted(&mut i, &at, quote, d == Dialect::MySql) {
@@ -118,19 +132,20 @@ pub fn tokenize(src: &str, d: Dialect) -> Vec<Token> {
             } else {
                 TokenKind::Unterminated
             }
-        } else if (c == '`' && d == Dialect::MySql) || (c == '"' && d == Dialect::MsSql) {
+        } else if (c == '`' && d != Dialect::MsSql) || (c == '"' && d != Dialect::MySql) {
             if scan_quoted(&mut i, &at, c, false) {
                 TokenKind::QuotedIdent
             } else {
                 TokenKind::Unterminated
             }
-        } else if c == '[' && d == Dialect::MsSql {
+        } else if c == '[' && d != Dialect::MySql {
             i += 1;
             let mut closed = false;
             while let Some(c) = at(i) {
                 i += 1;
                 if c == ']' {
-                    if at(i) == Some(']') {
+                    // `]]` stands for `]` in T-SQL only.
+                    if d == Dialect::MsSql && at(i) == Some(']') {
                         i += 1;
                     } else {
                         closed = true;
@@ -164,6 +179,13 @@ pub fn tokenize(src: &str, d: Dialect) -> Vec<Token> {
                 }
             }
             TokenKind::Number
+        } else if d == Dialect::Sqlite && (c == '?' || (matches!(c, ':' | '$') && at(i + 1).is_some_and(is_word_char)))
+        {
+            i += 1;
+            while at(i).is_some_and(is_word_char) {
+                i += 1;
+            }
+            TokenKind::Variable
         } else if c == '@' {
             i += 1;
             if at(i) == Some('@') {
@@ -213,12 +235,18 @@ fn is_line_comment(d: Dialect, c: char, next: Option<char>, after: Option<char>)
                     && next == Some('-')
                     && after.is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control()))
         }
-        Dialect::MsSql => c == '-' && next == Some('-'),
+        Dialect::MsSql | Dialect::Sqlite => c == '-' && next == Some('-'),
     }
 }
 
-fn is_national_string(d: Dialect, c: char, next: Option<char>) -> bool {
-    d == Dialect::MsSql && matches!(c, 'N' | 'n') && next == Some('\'')
+/// `N'text'` (T-SQL), `X'0A'` (SQLite blob).
+fn is_prefixed_string(d: Dialect, c: char, next: Option<char>) -> bool {
+    next == Some('\'')
+        && match d {
+            Dialect::MsSql => matches!(c, 'N' | 'n'),
+            Dialect::Sqlite => matches!(c, 'X' | 'x'),
+            Dialect::MySql => false,
+        }
 }
 
 fn is_word_start(c: char) -> bool {
@@ -282,11 +310,12 @@ pub fn statement_at(src: &str, d: Dialect, cursor: usize) -> Option<Statement> {
         .cloned()
 }
 
-/// Quote a name for the dialect: `` `a``b` `` or `[a]]b]`.
+/// Quote a name for the dialect: `` `a``b` ``, `[a]]b]` or `"a""b"`.
 pub fn quote_ident(name: &str, d: Dialect) -> String {
     match d {
         Dialect::MySql => format!("`{}`", name.replace('`', "``")),
         Dialect::MsSql => format!("[{}]", name.replace(']', "]]")),
+        Dialect::Sqlite => format!("\"{}\"", name.replace('"', "\"\"")),
     }
 }
 

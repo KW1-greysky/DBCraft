@@ -5,7 +5,8 @@
 //! T-SQL: `;` ends a statement except inside BEGIN…END / CASE…END, after a DECLARE (variables
 //! live to the end of the batch) and in a batch that creates a procedure, function, trigger or
 //! view (the body runs to the end of the batch). A line with only `GO` (and a count) ends the
-//! batch. MySQL: `;` or the delimiter set by a `DELIMITER x` line.
+//! batch. MySQL: `;` or the delimiter set by a `DELIMITER x` line. SQLite: `;`, except inside
+//! the BEGIN…END of a `CREATE TRIGGER`.
 
 use std::ops::Range;
 
@@ -16,7 +17,7 @@ use crate::{Dialect, Statement, TokenKind, tokenize};
 pub struct SplitState {
     /// MySQL: the statement delimiter (`DELIMITER x`).
     delim: String,
-    /// T-SQL: the first words of the batch (upper case, at most 4), to spot CREATE PROCEDURE ….
+    /// T-SQL, SQLite: the first words of the batch (SQLite: statement) (upper case, at most 4), to spot CREATE PROCEDURE ….
     batch_words: Vec<String>,
     /// T-SQL: the batch declared variables; `;` no longer splits until its end.
     declared: bool,
@@ -83,6 +84,13 @@ fn is_module(words: &[String]) -> bool {
             .any(|w| matches!(w.as_str(), "PROC" | "PROCEDURE" | "FUNCTION" | "TRIGGER" | "VIEW"))
 }
 
+/// SQLite: `CREATE [TEMP] TRIGGER`, whose body has statements of its own.
+fn is_sqlite_trigger(words: &[String]) -> bool {
+    let word = |i: usize| words.get(i).map(String::as_str);
+    word(0) == Some("CREATE")
+        && (word(1) == Some("TRIGGER") || (matches!(word(1), Some("TEMP" | "TEMPORARY")) && word(2) == Some("TRIGGER")))
+}
+
 /// Split `src`, starting in `start`. With `eof` everything is returned (the last statement
 /// needs no delimiter); without, only the statements whose end is certain.
 pub fn split_script(src: &str, d: Dialect, start: &SplitState, eof: bool) -> ScriptSplit {
@@ -121,6 +129,7 @@ pub fn split_script(src: &str, d: Dialect, start: &SplitState, eof: bool) -> Scr
             && match d {
                 Dialect::MySql => text.eq_ignore_ascii_case("DELIMITER"),
                 Dialect::MsSql => text.eq_ignore_ascii_case("GO"),
+                Dialect::Sqlite => false,
             };
         if line_word {
             let (line_start, line_end) = line_bounds(src, tok.range.start);
@@ -153,6 +162,7 @@ pub fn split_script(src: &str, d: Dialect, start: &SplitState, eof: bool) -> Scr
                         }
                         None => false,
                     },
+                    Dialect::Sqlite => false,
                 };
                 if end_here {
                     first = None;
@@ -200,7 +210,21 @@ pub fn split_script(src: &str, d: Dialect, start: &SplitState, eof: bool) -> Scr
                         state.batch_words.push(up);
                     }
                 }
+                if d == Dialect::Sqlite && word {
+                    let up = text.to_ascii_uppercase();
+                    if state.batch_words.len() < 4 {
+                        state.batch_words.push(up.clone());
+                    }
+                    if is_sqlite_trigger(&state.batch_words) {
+                        match up.as_str() {
+                            "BEGIN" | "CASE" => depth += 1,
+                            "END" => depth = depth.saturating_sub(1),
+                            _ => {}
+                        }
+                    }
+                }
                 let may_split = match d {
+                    Dialect::Sqlite => depth == 0,
                     Dialect::MySql => true,
                     Dialect::MsSql => depth == 0 && !state.declared && !is_module(&state.batch_words),
                 };
@@ -213,6 +237,9 @@ pub fn split_script(src: &str, d: Dialect, start: &SplitState, eof: bool) -> Scr
                     push(&mut out, first, last_end, span_start..end);
                     first = None;
                     span_start = end;
+                    if d == Dialect::Sqlite {
+                        state.batch_words.clear();
+                    }
                     skip_until = end;
                     consumed = end;
                     settled = state.clone();

@@ -1120,6 +1120,7 @@ impl Connection for MsSqlConn {
             foreign_keys,
             checks,
             comment,
+            rebuild_blocked: String::new(),
         })
     }
 

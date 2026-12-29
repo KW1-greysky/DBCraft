@@ -218,6 +218,17 @@ impl Store {
             .unwrap_or_default()
     }
 
+    pub fn load_update_prefs(&self) -> crate::UpdatePrefs {
+        read(&self.dir.join("updates.json"))
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_update_prefs(&self, p: &crate::UpdatePrefs) -> std::io::Result<()> {
+        let text = serde_json::to_string_pretty(p).map_err(std::io::Error::other)?;
+        write_private(&self.dir.join("updates.json"), text.as_bytes())
+    }
+
     pub fn save_settings(&self, s: &Settings) -> std::io::Result<()> {
         let text = serde_json::to_string_pretty(s).map_err(std::io::Error::other)?;
         write_private(&self.dir.join("settings.json"), text.as_bytes())

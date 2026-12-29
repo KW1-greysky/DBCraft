@@ -13,6 +13,7 @@ dbcraft-core.workspace = true
 dbcraft-i18n.workspace = true
 dbcraft-sql.workspace = true
 dbcraft-driver.workspace = true
+dbcraft-update.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 jiff.workspace = true

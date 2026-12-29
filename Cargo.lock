@@ -1157,6 +1157,7 @@ dependencies = [
  "dbcraft-driver",
  "dbcraft-i18n",
  "dbcraft-sql",
+ "dbcraft-update",
  "getrandom 0.3.4",
  "jiff",
  "keyring",

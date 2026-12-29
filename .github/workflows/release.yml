@@ -54,6 +54,17 @@ jobs:
         run: |
           rustup target add x86_64-apple-darwin aarch64-apple-darwin
           script/package-macos.sh
+      # A test build looks for updates on the local computer and must never be released.
+      - name: Not a test build
+        shell: bash
+        run: |
+          found=0
+          for f in target/release/dbcraft target/release/dbcraft.exe target/*-apple-darwin/release/dbcraft; do
+            [ -f "$f" ] || continue
+            grep -aqF 'github.com/KW1-greysky/DBCraft/releases/latest/download/update.json' "$f"
+            found=1
+          done
+          [ "$found" = 1 ]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.name }}

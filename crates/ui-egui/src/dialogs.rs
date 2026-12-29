@@ -63,14 +63,25 @@ fn form_row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui, Id)) {
     ui.end_row();
 }
 
-/// The one field of a small dialog keeps the focus; true when Enter was pressed in it.
-/// Enter has to be read first: asking for the focus again hides that the field lost it.
+/// The one field of a small dialog gets the focus when the dialog opens; true when Enter was
+/// pressed in it. Only then: taking it every frame would keep Tab from reaching the buttons and
+/// would hide from `lost_focus` that Enter was pressed.
 fn entered_or_focus(ui: &Ui, r: &egui::Response) -> bool {
-    let entered = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-    if !entered {
+    let pass = ui.ctx().cumulative_pass_nr();
+    let before = ui.data_mut(|d| {
+        let before = d.get_temp::<u64>(dialog_focus_id());
+        d.insert_temp(dialog_focus_id(), pass);
+        before
+    });
+    // Not drawn in the pass before: the dialog has just opened.
+    if before.is_none_or(|b| b + 1 < pass) {
         r.request_focus();
     }
-    entered
+    r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+}
+
+fn dialog_focus_id() -> egui::Id {
+    egui::Id::unique("dialog_focus")
 }
 
 impl App {
@@ -129,6 +140,8 @@ impl App {
             outcome = Outcome::Close;
         }
         if matches!(outcome, Outcome::Close) {
+            // A dialog that follows at once takes the focus again.
+            ui.ctx().data_mut(|d| d.remove::<u64>(dialog_focus_id()));
             ui.ctx().memory_mut(|m| {
                 if let Some(id) = m.focused() {
                     m.surrender_focus(id);

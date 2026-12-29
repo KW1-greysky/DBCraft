@@ -1130,3 +1130,39 @@ fn enter_confirms_the_password_dialogs() {
         assert!(h.state().dialog.is_none(), "{scene}: Enter should confirm");
     }
 }
+
+#[test]
+fn tab_leaves_the_field_of_a_password_dialog() {
+    // Field, Unlock, Cancel: Enter on Cancel closes; Unlock would keep the dialog with an error.
+    let mut h = harness("main");
+    h.state_mut().dialog = Some(Dialog::VaultUnlock {
+        conn: None,
+        master: String::new(),
+        error: None,
+    });
+    steps(&mut h, 3);
+    for _ in 0..2 {
+        h.key_press(Key::Tab);
+        steps(&mut h, 2);
+    }
+    h.event(egui::Event::Text("zz".into()));
+    steps(&mut h, 2);
+    assert!(
+        matches!(&h.state().dialog, Some(Dialog::VaultUnlock { master, .. }) if master.is_empty()),
+        "the field should have lost the focus"
+    );
+    h.key_press(Key::Enter);
+    steps(&mut h, 2);
+    assert!(h.state().dialog.is_none(), "Cancel by keyboard");
+
+    // Opened again, the field has the focus again.
+    h.state_mut().dialog = Some(Dialog::VaultUnlock {
+        conn: None,
+        master: String::new(),
+        error: None,
+    });
+    steps(&mut h, 3);
+    h.event(egui::Event::Text("zz".into()));
+    steps(&mut h, 2);
+    assert!(matches!(&h.state().dialog, Some(Dialog::VaultUnlock { master, .. }) if master == "zz"));
+}

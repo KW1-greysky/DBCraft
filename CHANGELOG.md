@@ -6,7 +6,8 @@
   drag, zoom; double-click opens the table.
 - `dbcraft-cli exec` connects before commands that need a server.
 - Enter in the dialogs for the vault master password, a connection password and saving a query
-  confirms them; before, only the button did.
+  confirms them; before, only the button did. Tab now leaves their text field, so the checkbox and
+  buttons are reachable by keyboard.
 
 ## 0.1.0 (2026-12-28)
 

@@ -314,6 +314,8 @@ fn a_change_that_cannot_keep_everything_changes_nothing() -> T {
     Ok(())
 }
 
+// Windows does not let an open database be deleted or replaced, so there is nothing to notice.
+#[cfg(unix)]
 #[test]
 fn a_replaced_file_is_noticed() -> T {
     let f = file("CREATE TABLE t (a)")?;

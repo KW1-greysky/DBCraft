@@ -1166,3 +1166,13 @@ fn tab_leaves_the_field_of_a_password_dialog() {
     steps(&mut h, 2);
     assert!(matches!(&h.state().dialog, Some(Dialog::VaultUnlock { master, .. }) if master == "zz"));
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_fonts_have_the_mac_key_symbols() {
+    let mut h = harness("main");
+    crate::theme::install(&h.ctx, ThemeMode::Dark);
+    steps(&mut h, 3);
+    let font = egui::FontId::proportional(13.0);
+    assert!(h.ctx.fonts_mut(|f| f.has_glyphs(&font, "⌘⇧⌃")));
+}

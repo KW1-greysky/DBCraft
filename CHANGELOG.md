@@ -8,6 +8,8 @@
 - Enter in the dialogs for the vault master password, a connection password and saving a query
   confirms them; before, only the button did. Tab now leaves their text field, so the checkbox and
   buttons are reachable by keyboard.
+- macOS: shortcut hints show ⌘, ⌃ and ⇧; completing a name is ⌃Space (⌘Space belongs to
+  Spotlight and never arrived).
 
 ## 0.1.0 (2026-12-28)
 

@@ -256,6 +256,8 @@ pub fn install(ctx: &egui::Context, mode: ThemeMode) {
         }
     });
     ctx.set_theme(mode.preference());
+    #[cfg(target_os = "macos")]
+    crate::keys::install_symbols(ctx);
 }
 
 #[cfg(test)]

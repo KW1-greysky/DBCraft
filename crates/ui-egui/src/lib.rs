@@ -11,6 +11,7 @@ mod dialogs;
 mod editor;
 mod grid;
 pub mod icons;
+mod keys;
 #[cfg(target_os = "macos")]
 mod mac_menu;
 pub mod theme;

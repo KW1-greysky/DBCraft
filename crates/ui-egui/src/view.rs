@@ -238,7 +238,8 @@ impl App {
             (cmd | shift, Key::Enter, "query.runAll"),
             (cmd, Key::Enter, "query.run"),
             (cmd, Key::E, "query.explain"),
-            (cmd, Key::Space, "query.complete"),
+            // Control also on macOS: ⌘Space opens Spotlight.
+            (Modifiers::CTRL, Key::Space, "query.complete"),
             (cmd, Key::K, "app.palette"),
             (cmd, Key::N, "conn.new"),
             (cmd, Key::T, "query.new"),
@@ -319,7 +320,7 @@ impl App {
                         };
                         let mut b = egui::Button::new(tr(label));
                         if let Some(s) = shortcut {
-                            b = b.shortcut_text(s);
+                            b = b.shortcut_text(crate::keys::hint(s));
                         }
                         if ui.add_enabled(self.enabled(id), b).clicked() {
                             self.run(id);
@@ -368,7 +369,7 @@ impl App {
                 ui.painter().text(
                     rect.right_center() - vec2(10.0, 0.0),
                     Align2::RIGHT_CENTER,
-                    "Ctrl+K",
+                    crate::keys::hint("Ctrl+K"),
                     FontId::proportional(11.0),
                     t.text_muted,
                 );
@@ -411,7 +412,7 @@ impl App {
                     ui,
                     t,
                     Icon::Panel,
-                    tr("Show jobs and log (Ctrl+J)"),
+                    &crate::keys::hint(tr("Show jobs and log (Ctrl+J)")),
                     self.bottom_open,
                     true,
                 )
@@ -423,7 +424,7 @@ impl App {
                     ui,
                     t,
                     Icon::Sidebar,
-                    tr("Show connections (Ctrl+B)"),
+                    &crate::keys::hint(tr("Show connections (Ctrl+B)")),
                     self.sidebar_open,
                     true,
                 )
@@ -729,7 +730,9 @@ impl App {
                     ui.horizontal(|ui| {
                         widgets::section_label(ui, t, tr("Connections"));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if icons::button(ui, t, Icon::Plus, tr("New connection (Ctrl+N)")).clicked() {
+                            if icons::button(ui, t, Icon::Plus, &crate::keys::hint(tr("New connection (Ctrl+N)")))
+                                .clicked()
+                            {
                                 self.run("conn.new");
                             }
                         });
@@ -1256,7 +1259,11 @@ impl App {
                 ui.painter().rect_filled(pr, t.r_small(), t.surface_alt);
             }
             icons::paint(ui, pr.shrink(6.0), Icon::Plus, t.text_muted);
-            if presp.on_hover_text(tr("New query (Ctrl+T)")).clicked() && self.enabled("query.new") {
+            if presp
+                .on_hover_text(crate::keys::hint(tr("New query (Ctrl+T)")))
+                .clicked()
+                && self.enabled("query.new")
+            {
                 self.run("query.new");
             }
         }
@@ -1279,13 +1286,13 @@ impl App {
                 ui.label(RichText::new(tr("No connections yet")).size(18.0).strong());
                 ui.label(widgets::muted(
                     t,
-                    tr("Add a MySQL or MariaDB connection with Ctrl+N, or start with --demo to try the demo connections."),
+                    crate::keys::hint(tr("Add a MySQL or MariaDB connection with Ctrl+N, or start with --demo to try the demo connections.")),
                 ));
             } else {
                 ui.label(RichText::new(tr("No table open")).size(18.0).strong());
                 ui.label(widgets::muted(
                     t,
-                    tr("Double-click a table in the tree, or open a query with Ctrl+T."),
+                    crate::keys::hint(tr("Double-click a table in the tree, or open a query with Ctrl+T.")),
                 ));
             }
             ui.add_space(14.0);
@@ -1657,7 +1664,7 @@ impl App {
                 items.push((
                     Icon::ChevronRight,
                     tr(c.label).to_string(),
-                    c.shortcut.unwrap_or_default().to_string(),
+                    crate::keys::hint(c.shortcut.unwrap_or_default()).into_owned(),
                     Target::Command(c.id),
                 ));
             }

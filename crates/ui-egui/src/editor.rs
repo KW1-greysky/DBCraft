@@ -344,7 +344,9 @@ pub fn query_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                         .desired_width(f32::INFINITY)
                         .desired_rows(((editor_h / 17.0) as usize).max(4))
                         .lock_focus(true)
-                        .hint_text(tr("Write SQL here. Ctrl+Enter runs the statement at the cursor."))
+                        .hint_text(crate::keys::hint(tr(
+                            "Write SQL here. Ctrl+Enter runs the statement at the cursor.",
+                        )))
                         .layouter(&mut layouter)
                         .show(ui);
                     let _ = (*out.response).clone().accessible_name(tr("SQL editor"));

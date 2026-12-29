@@ -15,6 +15,7 @@ dbcraft-core = { path = "crates/core" }     # L0
 dbcraft-i18n = { path = "crates/i18n" }     # L0
 dbcraft-sql = { path = "crates/sql" }       # L1 (text tools, uses core)
 dbcraft-driver = { path = "crates/driver" } # L1 (uses sql for the demo database)
+dbcraft-update = { path = "crates/update" } # L1 (release check and self-update)
 dbcraft-engine = { path = "crates/engine" } # L2
 dbcraft-ui-egui = { path = "crates/ui-egui" } # L3
 dbcraft-mcp = { path = "crates/mcp" }       # L3
@@ -46,6 +47,15 @@ getrandom = "0.3"
 tempfile = "3"
 # Windows: the app icon inside dbcraft.exe (build script).
 embed-resource = "3"
+# Update check (crates/update): HTTPS with the same crypto library as above, signatures of
+# `ssh-keygen -Y sign`, and the archive the macOS app installs itself from.
+ureq = { version = "~3.3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+ssh-key = { version = "0.7", default-features = false, features = ["alloc", "std", "p256", "ed25519"] }
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
+rustix = { version = "1", features = ["fs"] }
 # PNG for screenshots.
 image = { version = "0.25", default-features = false, features = ["png"] }
 

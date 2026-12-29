@@ -382,14 +382,16 @@ fn run(s: &mut Session, mut args: Vec<String>) -> Result<(), Fail> {
                 if c.demo.is_some() {
                     flags.push("demo");
                 }
+                let target = if c.kind == dbcraft_core::DbKind::Sqlite {
+                    c.file.clone()
+                } else {
+                    format!("{}@{}:{}", c.user, c.host, c.port)
+                };
                 println!(
-                    "{:>3}  {:<16} {:<10} {}@{}:{}  {}",
+                    "{:>3}  {:<16} {:<10} {target}  {}",
                     c.id,
                     c.name,
                     c.kind.label(),
-                    c.user,
-                    c.host,
-                    c.port,
                     flags.join(", ")
                 );
             }

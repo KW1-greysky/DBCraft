@@ -119,6 +119,8 @@ impl fmt::Display for DriverError {
     }
 }
 
+impl std::error::Error for DriverError {}
+
 pub type Result<T> = std::result::Result<T, DriverError>;
 
 /// Shared flag to cancel the running statement from another thread.

@@ -1468,4 +1468,66 @@ pub const TABLE: &[(&str, &str)] = &[
     ),
     ("{size} loaded into {column}", "{size} in {column} geladen"),
     ("{size} saved", "{size} gespeichert"),
+    ("\"{value}\" is not a number", "„{value}“ ist keine Zahl"),
+    (
+        "A SQLite connection is one file: it has no databases to create or drop",
+        "Eine SQLite-Verbindung ist eine Datei: Darin lassen sich keine Datenbanken anlegen oder löschen",
+    ),
+    (
+        "A row with NULL in its key cannot be changed here",
+        "Eine Zeile mit NULL im Schlüssel kann hier nicht geändert werden",
+    ),
+    (
+        "Always: at most 500 rows per answer, 30 s per query. Agents get the file opened read only; redacted columns cannot be queried.",
+        "Immer: höchstens 500 Zeilen je Antwort, 30 s je Abfrage. Agenten bekommen die Datei nur lesend geöffnet; geschwärzte Spalten sind nicht abfragbar.",
+    ),
+    (
+        "Choose the database file (full path)",
+        "Datenbankdatei angeben (vollständiger Pfad)",
+    ),
+    (
+        "Column {name} takes numbers, not \"{value}\"",
+        "Spalte {name} nimmt Zahlen, nicht „{value}“",
+    ),
+    ("Database file", "Datenbankdatei"),
+    (
+        "SQLite rebuilds the table for this: the rows are copied into a new one, all in one transaction.",
+        "SQLite baut die Tabelle dafür neu auf: Die Zeilen werden in eine neue kopiert, alles in einer Transaktion.",
+    ),
+    (
+        "The change runs in one transaction: all of it or nothing.",
+        "Die Änderung läuft in einer Transaktion: ganz oder gar nicht.",
+    ),
+    (
+        "The transaction has already ended (a cancelled statement, or COMMIT/ROLLBACK). Nothing was run.",
+        "Die Transaktion ist bereits beendet (abgebrochene Anweisung oder COMMIT/ROLLBACK). Nichts wurde ausgeführt.",
+    ),
+    (
+        "This change needs the table rebuilt, which is not safe here: {why}",
+        "Diese Änderung erfordert einen Neuaufbau der Tabelle, der hier nicht sicher ist: {why}",
+    ),
+    (
+        "This file is the database of {name}",
+        "Diese Datei ist die Datenbank von {name}",
+    ),
+    (
+        "full path of an existing file",
+        "vollständiger Pfad einer vorhandenen Datei",
+    ),
+    (
+        "its definition uses something DBCraft cannot keep (near \"{near}\")",
+        "ihre Definition nutzt etwas, das DBCraft nicht erhalten kann (bei „{near}“)",
+    ),
+    (
+        "the expression of column {column} is not understood",
+        "der Ausdruck der Spalte {column} wird nicht verstanden",
+    ),
+    (
+        "its definition is not understood",
+        "ihre Definition wird nicht verstanden",
+    ),
+    (
+        "its definition has comments, which would be lost",
+        "ihre Definition enthält Kommentare, die verloren gingen",
+    ),
 ];

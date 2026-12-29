@@ -21,6 +21,7 @@ const SCENES: &[&str] = &[
     "design",
     "ddl",
     "connect",
+    "sqlite",
     "ssh",
     "agents",
     "drop",
@@ -1175,4 +1176,42 @@ fn the_fonts_have_the_mac_key_symbols() {
     steps(&mut h, 3);
     let font = egui::FontId::proportional(13.0);
     assert!(h.ctx.fonts_mut(|f| f.has_glyphs(&font, "⌘⇧⌃")));
+}
+
+/// A SQLite connection needs a name and a file, nothing else; it opens the real file.
+#[test]
+fn a_sqlite_file_is_added_through_the_dialog_and_opened() {
+    use egui_kittest::kittest::Queryable;
+    let file = std::env::temp_dir().join(format!("dbcraft-ui-{}.sqlite", std::process::id()));
+    // An empty file is an empty database.
+    assert!(std::fs::write(&file, b"").is_ok());
+    let mut h = harness("sqlite");
+    steps(&mut h, 3);
+    assert!(h.query_by_label("Database file").is_some());
+    assert!(h.query_by_label("Host").is_none(), "a file has no server");
+    assert!(h.query_by_label("TLS").is_none());
+    if let Some(Dialog::Connection(f)) = &mut h.state_mut().dialog {
+        f.file = file.to_string_lossy().into_owned();
+    }
+    steps(&mut h, 2);
+    h.get_by_label("Save").click();
+    steps(&mut h, 3);
+    let app = h.state_mut();
+    let id = app.s.conns.iter().find(|c| c.name == "Notes").map(|c| c.id);
+    assert!(id.is_some(), "the connection was saved");
+    let id = id.unwrap_or_default();
+    app.connect(id);
+    for _ in 0..200 {
+        app.pump();
+        if app.s.is_open(id) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(app.s.is_open(id), "the file opens");
+    app.tree_sel = Some(format!("c/{id}"));
+    assert!(!app.enabled("db.new"), "one file: no databases to create");
+    steps(&mut h, 3);
+    drop(h);
+    let _ = std::fs::remove_file(&file);
 }

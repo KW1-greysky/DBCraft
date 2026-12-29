@@ -1057,6 +1057,12 @@ impl App {
                 f.mark = Mark::Green;
                 self.dialog = Some(Dialog::Connection(Box::new(f)));
             }
+            "sqlite" => {
+                let mut f = ConnForm::new(dbcraft_core::DbKind::Sqlite);
+                f.name = "Notes".into();
+                f.file = "~/data/notes.sqlite".into();
+                self.dialog = Some(Dialog::Connection(Box::new(f)));
+            }
             "ssh" | "agents" => {
                 if let Some(c) = self.conn(1) {
                     let mut f = ConnForm::from_conn(c);

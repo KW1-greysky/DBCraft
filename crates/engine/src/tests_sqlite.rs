@@ -34,9 +34,7 @@ fn request(s: &mut Session, id: &str, p: Json) -> Result<ReqState, String> {
         .get("request")
         .and_then(Json::as_u64)
         .ok_or(format!("{id}: no request in {r}"))?;
-    s.wait(req, Duration::from_secs(20))
-        .map(Clone::clone)
-        .map_err(|e| e.to_string())
+    s.wait(req, Duration::from_secs(20)).cloned().map_err(|e| e.to_string())
 }
 
 fn sql(s: &mut Session, text: &str) -> Result<String, String> {

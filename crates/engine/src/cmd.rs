@@ -195,6 +195,32 @@ fn conn_get(s: &mut Session, p: &Json) -> Result<Json> {
     }
 }
 
+/// A SQLite connection is a file and nothing else: no server, login, TLS or tunnel.
+fn file_only(c: &mut ConnConfig) -> Result<()> {
+    c.file = c.file.trim().to_string();
+    if c.demo.is_none() {
+        // `~` is the home directory, as for the other paths the app takes.
+        if c.file.starts_with('~') {
+            c.file = dbcraft_driver::keys::expand_home(&c.file)
+                .to_string_lossy()
+                .into_owned();
+        }
+        if !std::path::Path::new(&c.file).is_absolute() {
+            return err(tr("Choose the database file (full path)"));
+        }
+    }
+    if c.file.len() > 4096 {
+        return err(tr("Name, host or user is too long"));
+    }
+    c.host.clear();
+    c.user.clear();
+    c.database.clear();
+    c.agent_login.clear();
+    c.port = 0;
+    c.ssh = None;
+    Ok(())
+}
+
 fn conn_save(s: &mut Session, p: &Json) -> Result<Json> {
     let cfg = p.get("config").ok_or_else(|| missing("config"))?;
     let mut c: ConnConfig = serde_json::from_value(cfg.clone()).map_err(|e| EngineError(e.to_string()))?;
@@ -202,20 +228,7 @@ fn conn_save(s: &mut Session, p: &Json) -> Result<Json> {
         return err(tr("The connection needs a name"));
     }
     if c.kind == DbKind::Sqlite {
-        // A file and nothing else: no server, login, TLS or tunnel.
-        c.file = c.file.trim().to_string();
-        if c.demo.is_none() && !std::path::Path::new(&c.file).is_absolute() {
-            return err(tr("Choose the database file (full path)"));
-        }
-        if c.file.len() > 4096 {
-            return err(tr("Name, host or user is too long"));
-        }
-        c.host.clear();
-        c.user.clear();
-        c.database.clear();
-        c.agent_login.clear();
-        c.port = 0;
-        c.ssh = None;
+        file_only(&mut c)?;
     } else if c.host.trim().is_empty() && c.demo.is_none() {
         return err(tr("The connection needs a host"));
     } else {
@@ -373,20 +386,7 @@ fn conn_test(s: &mut Session, p: &Json) -> Result<Json> {
     let cfg = p.get("config").ok_or_else(|| missing("config"))?;
     let mut c: ConnConfig = serde_json::from_value(cfg.clone()).map_err(|e| EngineError(e.to_string()))?;
     if c.kind == DbKind::Sqlite {
-        // A file and nothing else: no server, login, TLS or tunnel.
-        c.file = c.file.trim().to_string();
-        if c.demo.is_none() && !std::path::Path::new(&c.file).is_absolute() {
-            return err(tr("Choose the database file (full path)"));
-        }
-        if c.file.len() > 4096 {
-            return err(tr("Name, host or user is too long"));
-        }
-        c.host.clear();
-        c.user.clear();
-        c.database.clear();
-        c.agent_login.clear();
-        c.port = 0;
-        c.ssh = None;
+        file_only(&mut c)?;
     } else if c.host.trim().is_empty() && c.demo.is_none() {
         return err(tr("The connection needs a host"));
     } else {
@@ -964,6 +964,36 @@ fn problems_or_err(design: &TableDesign, d: Dialect) -> Result<()> {
     }
 }
 
+/// Why a SQLite table cannot be rebuilt, in the user's language (the parser and the catalog
+/// write it in English).
+pub fn blocked_text(why: &str) -> String {
+    if let Some(near) = why
+        .strip_prefix("its definition uses something DBCraft cannot keep (near \"")
+        .and_then(|s| s.strip_suffix("\")"))
+    {
+        return trf(
+            "its definition uses something DBCraft cannot keep (near \"{near}\")",
+            &[("near", near)],
+        );
+    }
+    if let Some(column) = why
+        .strip_prefix("the expression of column ")
+        .and_then(|s| s.strip_suffix(" is not understood"))
+    {
+        return trf(
+            "the expression of column {column} is not understood",
+            &[("column", column)],
+        );
+    }
+    match why {
+        "its definition is not understood" => tr("its definition is not understood").into(),
+        "its definition has comments, which would be lost" => {
+            tr("its definition has comments, which would be lost").into()
+        }
+        other => other.into(),
+    }
+}
+
 fn table_alter(s: &mut Session, p: &Json) -> Result<Json> {
     let conn = req_conn(s, p)?;
     let old = described(s, conn, &path(p)?)?;
@@ -976,7 +1006,7 @@ fn table_alter(s: &mut Session, p: &Json) -> Result<Json> {
     if plan.as_ref().is_some_and(|p| p.rebuild.is_some()) && !old.rebuild_blocked.is_empty() {
         problems.push(trf(
             "This change needs the table rebuilt, which is not safe here: {why}",
-            &[("why", &old.rebuild_blocked)],
+            &[("why", &blocked_text(&old.rebuild_blocked))],
         ));
     }
     let statements = match &plan {

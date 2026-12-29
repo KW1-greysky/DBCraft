@@ -420,6 +420,8 @@ pub struct ConnForm {
     pub password: String,
     pub save_password: bool,
     pub database: String,
+    /// SQLite: the database file.
+    pub file: String,
     pub folder: String,
     pub production: bool,
     pub mark: Mark,
@@ -458,6 +460,7 @@ impl ConnForm {
             password: String::new(),
             save_password: true,
             database: String::new(),
+            file: String::new(),
             folder: String::new(),
             production: false,
             mark: Mark::None,
@@ -490,6 +493,7 @@ impl ConnForm {
             port: c.port.to_string(),
             user: c.user.clone(),
             database: c.database.clone(),
+            file: c.file.clone(),
             folder: c.folder.clone(),
             production: c.production,
             mark: c.mark,
@@ -529,6 +533,9 @@ impl ConnForm {
         );
         c.port = self.port.trim().parse().unwrap_or(self.kind.default_port());
         c.database = self.database.trim().into();
+        if self.kind == DbKind::Sqlite {
+            c.file = self.file.trim().into();
+        }
         c.folder = self.folder.trim().into();
         c.production = self.production;
         c.mark = self.mark;
@@ -1387,10 +1394,7 @@ impl App {
     }
 
     pub fn dialect(&self, conn: ConnId) -> Dialect {
-        match self.conn(conn).map(|c| c.kind) {
-            Some(DbKind::MsSql) => Dialect::MsSql,
-            _ => Dialect::MySql,
-        }
+        self.conn(conn).map_or(Dialect::MySql, |c| c.kind.into())
     }
 
     pub fn table(&self, obj: &ObjRef) -> Option<&TableInfo> {
@@ -1493,8 +1497,13 @@ impl App {
             "data.apply" | "data.discard" => pending,
             "table.open" | "table.design" | "table.newQuery" | "table.export" | "table.import" | "table.dump"
             | "table.drop" | "table.truncate" | "table.rename" => self.current_table().is_some(),
-            "table.new" | "db.drop" | "db.diagram" => self.selected_db().is_some_and(|(c, _, _)| self.s.is_open(c)),
-            "db.new" | "db.runFile" => sel_conn.is_some_and(|c| self.s.is_open(c)),
+            "table.new" | "db.diagram" => self.selected_db().is_some_and(|(c, _, _)| self.s.is_open(c)),
+            // A SQLite connection is one file: nothing to create or drop beside it.
+            "db.drop" => self
+                .selected_db()
+                .is_some_and(|(c, _, _)| self.s.is_open(c) && self.dialect(c) != Dialect::Sqlite),
+            "db.new" => sel_conn.is_some_and(|c| self.s.is_open(c) && self.dialect(c) != Dialect::Sqlite),
+            "db.runFile" => sel_conn.is_some_and(|c| self.s.is_open(c)),
             "db.dump" => self.dump_target().is_some(),
             "design.add" => {
                 matches!(tab, Some(Tab::Design(d)) if !matches!(d.section, DesignSection::Options | DesignSection::Ddl))
@@ -1751,7 +1760,7 @@ impl App {
                 if let Some(obj) = self.current_table() {
                     let d = self.dialect(obj.conn);
                     let text = match d {
-                        Dialect::MySql => {
+                        Dialect::MySql | Dialect::Sqlite => {
                             format!("SELECT *\nFROM {}\nLIMIT 100;", dbcraft_sql::quote_ident(&obj.table, d))
                         }
                         Dialect::MsSql => format!(
@@ -2493,11 +2502,7 @@ impl App {
         if let Some(c) = self.conn(conn)
             && c.production
         {
-            let d = if c.kind == DbKind::MsSql {
-                dbcraft_sql::Dialect::MsSql
-            } else {
-                dbcraft_sql::Dialect::MySql
-            };
+            let d: dbcraft_sql::Dialect = c.kind.into();
             let writing: Vec<String> = dbcraft_engine::cmd::query_statements(&sql, d, all, cursor)
                 .into_iter()
                 .filter(|st| dbcraft_engine::cmd::writes(st, d, explain))

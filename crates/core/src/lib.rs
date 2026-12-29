@@ -543,7 +543,8 @@ impl TableInfo {
         }
         self.indexes
             .iter()
-            .find(|i| i.unique)
+            // A SQLite index over an expression or with a condition identifies no row.
+            .find(|i| i.unique && i.kind != "SPECIAL")
             .map(|i| {
                 i.columns
                     .iter()

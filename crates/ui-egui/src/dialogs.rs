@@ -167,18 +167,16 @@ impl App {
             tr("New connection")
         };
         header(ui, t, Icon::Plug, t.accent, title);
+        // A SQLite database is a file: no server, so no TLS and no tunnel.
+        let file = f.kind == dbcraft_core::DbKind::Sqlite;
         let mut section = f.section;
-        if widgets::segmented(
-            ui,
-            t,
-            &mut section,
-            &[
-                (ConnSection::General, tr("General")),
-                (ConnSection::Tls, "TLS"),
-                (ConnSection::Ssh, tr("SSH tunnel")),
-                (ConnSection::Agents, tr("Agents")),
-            ],
-        ) {
+        let mut sections = vec![(ConnSection::General, tr("General"))];
+        if !file {
+            sections.push((ConnSection::Tls, "TLS"));
+            sections.push((ConnSection::Ssh, tr("SSH tunnel")));
+        }
+        sections.push((ConnSection::Agents, tr("Agents")));
+        if widgets::segmented(ui, t, &mut section, &sections) {
             f.section = section;
         }
         ui.add_space(12.0);
@@ -206,45 +204,56 @@ impl App {
                                 f.kind = k;
                             }
                         });
-                        form_row(ui, tr("Host"), |ui, l| {
-                            ui.add(
-                                TextEdit::singleline(&mut f.host)
-                                    .hint_text("db.example.com")
-                                    .desired_width(270.0),
-                            )
-                            .labelled_by(l);
-                            let p = ui.label(tr("Port")).id;
-                            ui.add(TextEdit::singleline(&mut f.port).desired_width(60.0))
-                                .labelled_by(p);
-                        });
-                        form_row(ui, tr("User"), |ui, l| {
-                            ui.add(TextEdit::singleline(&mut f.user).desired_width(380.0))
+                        if file {
+                            form_row(ui, tr("Database file"), |ui, l| {
+                                ui.add(
+                                    TextEdit::singleline(&mut f.file)
+                                        .hint_text(tr("full path of an existing file"))
+                                        .desired_width(380.0),
+                                )
                                 .labelled_by(l);
-                        });
-                        let editing = f.editing.is_some();
-                        form_row(ui, tr("Password"), |ui, l| {
-                            ui.add(
-                                TextEdit::singleline(&mut f.password)
-                                    .password(true)
-                                    .hint_text(if editing { tr("unchanged") } else { "" })
-                                    .desired_width(240.0),
-                            )
-                            .labelled_by(l);
-                            ui.checkbox(&mut f.save_password, tr("Save password"));
-                        });
-                        form_row(ui, tr("Database"), |ui, l| {
-                            ui.add(
-                                TextEdit::singleline(&mut f.database)
-                                    .hint_text(tr("optional"))
-                                    .desired_width(230.0),
-                            )
-                            .labelled_by(l);
-                            let w = ui.label(tr("Wait")).id;
-                            ui.add(TextEdit::singleline(&mut f.timeout).desired_width(36.0))
-                                .labelled_by(w)
-                                .on_hover_text(tr("Seconds to wait when connecting (SSH and database)"));
-                            ui.label(tr("s"));
-                        });
+                            });
+                        } else {
+                            form_row(ui, tr("Host"), |ui, l| {
+                                ui.add(
+                                    TextEdit::singleline(&mut f.host)
+                                        .hint_text("db.example.com")
+                                        .desired_width(270.0),
+                                )
+                                .labelled_by(l);
+                                let p = ui.label(tr("Port")).id;
+                                ui.add(TextEdit::singleline(&mut f.port).desired_width(60.0))
+                                    .labelled_by(p);
+                            });
+                            form_row(ui, tr("User"), |ui, l| {
+                                ui.add(TextEdit::singleline(&mut f.user).desired_width(380.0))
+                                    .labelled_by(l);
+                            });
+                            let editing = f.editing.is_some();
+                            form_row(ui, tr("Password"), |ui, l| {
+                                ui.add(
+                                    TextEdit::singleline(&mut f.password)
+                                        .password(true)
+                                        .hint_text(if editing { tr("unchanged") } else { "" })
+                                        .desired_width(240.0),
+                                )
+                                .labelled_by(l);
+                                ui.checkbox(&mut f.save_password, tr("Save password"));
+                            });
+                            form_row(ui, tr("Database"), |ui, l| {
+                                ui.add(
+                                    TextEdit::singleline(&mut f.database)
+                                        .hint_text(tr("optional"))
+                                        .desired_width(230.0),
+                                )
+                                .labelled_by(l);
+                                let w = ui.label(tr("Wait")).id;
+                                ui.add(TextEdit::singleline(&mut f.timeout).desired_width(36.0))
+                                    .labelled_by(w)
+                                    .on_hover_text(tr("Seconds to wait when connecting (SSH and database)"));
+                                ui.label(tr("s"));
+                            });
+                        }
                         form_row(ui, tr("Folder"), |ui, l| {
                             ui.add(
                                 TextEdit::singleline(&mut f.folder)
@@ -436,23 +445,27 @@ impl App {
                 ui.add_space(10.0);
                 ui.add_enabled_ui(f.agent != AgentAccess::None, |ui| {
                     egui::Grid::new("conn_agent").num_columns(2).spacing(vec2(14.0, 10.0)).show(ui, |ui| {
-                        form_row(ui, tr("Agent login"), |ui, l| {
-                            ui.add(
-                                TextEdit::singleline(&mut f.agent_login)
-                                    .hint_text(tr("own database user with read rights (recommended)"))
-                                    .desired_width(380.0),
-                            )
-                            .labelled_by(l);
-                        });
+                        if !file {
+                            form_row(ui, tr("Agent login"), |ui, l| {
+                                ui.add(
+                                    TextEdit::singleline(&mut f.agent_login)
+                                        .hint_text(tr("own database user with read rights (recommended)"))
+                                        .desired_width(380.0),
+                                )
+                                .labelled_by(l);
+                            });
+                        }
                         form_row(ui, tr("Redact columns"), |ui, l| {
                             ui.add(TextEdit::singleline(&mut f.redact).desired_width(380.0)).labelled_by(l);
                         });
                     });
                     ui.add_space(8.0);
-                    ui.label(widgets::muted(
-                        t,
-                        tr("Always: at most 500 rows per answer, 30 s per query, no passwords of connections. Redacted columns cannot be queried. Only a database login without write rights is a hard limit."),
-                    ));
+                    let limits = if file {
+                        tr("Always: at most 500 rows per answer, 30 s per query. Agents get the file opened read only; redacted columns cannot be queried.")
+                    } else {
+                        tr("Always: at most 500 rows per answer, 30 s per query, no passwords of connections. Redacted columns cannot be queried. Only a database login without write rights is a hard limit.")
+                    };
+                    ui.label(widgets::muted(t, limits));
                 });
             }
         }
@@ -469,7 +482,11 @@ impl App {
                         (Some(v), false) => trf("{tls}, certificate not checked", &[("tls", v)]),
                         (None, _) => tr("unencrypted").to_string(),
                     };
-                    f.test_result = Some(Ok(format!("{} · {tls}", info.version)));
+                    f.test_result = Some(Ok(if f.kind == dbcraft_core::DbKind::Sqlite {
+                        info.version.clone()
+                    } else {
+                        format!("{} · {tls}", info.version)
+                    }));
                     f.test_req = None;
                 }
                 dbcraft_engine::ReqState::Failed(e) => {
@@ -506,10 +523,10 @@ impl App {
                 .clicked()
             {
                 let mut p = json!({ "config": f.to_config() });
-                if !f.password.is_empty() {
+                if !file && !f.password.is_empty() {
                     p["password"] = json!(f.password);
                 }
-                if f.ssh && !f.ssh_secret.is_empty() {
+                if !file && f.ssh && !f.ssh_secret.is_empty() {
                     p["sshSecret"] = json!(f.ssh_secret);
                 }
                 f.test_result = None;
@@ -519,7 +536,8 @@ impl App {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let can_save = !f.name.trim().is_empty() && (!f.host.trim().is_empty() || f.demo.is_some());
+                let target = if file { &f.file } else { &f.host };
+                let can_save = !f.name.trim().is_empty() && (!target.trim().is_empty() || f.demo.is_some());
                 if ui
                     .add_enabled_ui(can_save, |ui| widgets::primary(ui, t, tr("Save")))
                     .inner
@@ -541,11 +559,12 @@ impl App {
         let cfg = f.to_config();
         let mut p = json!({ "config": cfg });
         // An empty password field when editing keeps the saved password.
-        if !f.password.is_empty() || f.editing.is_none() {
+        let server = f.kind != dbcraft_core::DbKind::Sqlite;
+        if server && (!f.password.is_empty() || f.editing.is_none()) {
             p["password"] = json!(f.password);
             p["savePassword"] = json!(f.save_password);
         }
-        if f.ssh && f.ssh_auth != SshAuth::Agent && !f.ssh_secret.is_empty() {
+        if server && f.ssh && f.ssh_auth != SshAuth::Agent && !f.ssh_secret.is_empty() {
             p["sshSecret"] = json!(f.ssh_secret);
             p["saveSshSecret"] = json!(f.save_ssh_secret);
         }
@@ -796,11 +815,7 @@ impl App {
         let Some(c) = self.conn(conn).cloned() else {
             return Outcome::Close;
         };
-        let dialect = if c.kind == dbcraft_core::DbKind::MsSql {
-            Dialect::MsSql
-        } else {
-            Dialect::MySql
-        };
+        let dialect: Dialect = c.kind.into();
         ui.set_width(W_WIDE);
         header(ui, t, Icon::Warning, t.danger, tr("Run on the production database?"));
         ui.horizontal_wrapped(|ui| {
@@ -1132,6 +1147,8 @@ impl App {
         ui.add_space(6.0);
         let note = if design && dialect == Dialect::MySql {
             tr("Structure changes take effect one by one; MySQL cannot roll them back.")
+        } else if design && dialect == Dialect::Sqlite {
+            tr("The change runs in one transaction: all of it or nothing.")
         } else if design {
             tr("The statements run one after the other and stop at the first error.")
         } else {

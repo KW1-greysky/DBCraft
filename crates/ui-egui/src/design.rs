@@ -73,10 +73,16 @@ const MSSQL_TYPES: &[&str] = &[
     "xml",
 ];
 
+/// SQLite takes any type name; these are the usual ones.
+const SQLITE_TYPES: &[&str] = &[
+    "INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC", "BOOLEAN", "DATE", "DATETIME", "DECIMAL", "VARCHAR",
+];
+
 fn types(d: Dialect) -> &'static [&'static str] {
     match d {
         Dialect::MySql => MYSQL_TYPES,
         Dialect::MsSql => MSSQL_TYPES,
+        Dialect::Sqlite => SQLITE_TYPES,
     }
 }
 
@@ -115,10 +121,12 @@ pub fn id_column(d: Dialect) -> ColumnInfo {
         ty: match d {
             Dialect::MySql => "int unsigned".into(),
             Dialect::MsSql => "int".into(),
+            Dialect::Sqlite => "INTEGER".into(),
         },
         nullable: false,
         pk: true,
-        auto: true,
+        // SQLite numbers an INTEGER primary key without AUTOINCREMENT.
+        auto: d != Dialect::Sqlite,
         ..ColumnInfo::default()
     }
 }
@@ -153,6 +161,7 @@ pub fn add_row(d: &mut DesignTab, dialect: Dialect) {
                         ty: match dialect {
                             Dialect::MySql => "varchar(100)".into(),
                             Dialect::MsSql => "nvarchar(100)".into(),
+                            Dialect::Sqlite => "TEXT".into(),
                         },
                         nullable: true,
                         ..ColumnInfo::default()
@@ -174,7 +183,7 @@ pub fn add_row(d: &mut DesignTab, dialect: Dialect) {
             let taken: Vec<String> = d.design.foreign_keys.iter().map(|f| f.name.clone()).collect();
             let action = match dialect {
                 Dialect::MySql => "RESTRICT",
-                Dialect::MsSql => "NO ACTION",
+                Dialect::MsSql | Dialect::Sqlite => "NO ACTION",
             };
             d.design.foreign_keys.insert(
                 at,
@@ -317,11 +326,21 @@ pub fn design_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
         (Some(o), false) => dbcraft_sql::ddl::alter(o, &d.design, dialect),
         (None, false) => Vec::new(),
     };
-    let mut found = dbcraft_sql::ddl::problems(&d.design);
+    let mut found = dbcraft_sql::ddl::problems(&d.design, dialect);
     if let (Some(o), false) = (&d.original, d.is_new) {
         found.extend(dbcraft_sql::ddl::alter_problems(o, &d.design, dialect));
     }
-    let problems: Vec<String> = found.iter().map(dbcraft_engine::cmd::problem_text).collect();
+    let mut problems: Vec<String> = found.iter().map(dbcraft_engine::cmd::problem_text).collect();
+    // SQLite changes some things only by copying the table; a table with parts that would get
+    // lost on the way is refused (the engine says the same when saving).
+    let original = d.original.as_ref().filter(|_| dialect == Dialect::Sqlite && !d.is_new);
+    let rebuild = original.is_some_and(|o| dbcraft_sql::sqlite::plan(o, &d.design).rebuild.is_some());
+    if let Some(o) = original.filter(|o| rebuild && !o.rebuild_blocked.is_empty()) {
+        problems.push(trf(
+            "This change needs the table rebuilt, which is not safe here: {why}",
+            &[("why", &dbcraft_engine::cmd::blocked_text(&o.rebuild_blocked))],
+        ));
+    }
     let show_preview = section != DesignSection::Ddl;
     let preview_h = if show_preview { 170.0 } else { 0.0 };
     let body_h = (ui.available_height() - preview_h).max(80.0);
@@ -367,6 +386,15 @@ pub fn design_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                         } else {
                             let text: String = preview.iter().map(|s| format!("{s};\n")).collect();
                             sql_view(ui, t, text.trim_end(), dialect);
+                            if rebuild {
+                                ui.label(
+                                    widgets::muted(
+                                        t,
+                                        tr("SQLite rebuilds the table for this: the rows are copied into a new one, all in one transaction."),
+                                    )
+                                    .size(11.5),
+                                );
+                            }
                             if dialect == Dialect::MySql && !d.is_new {
                                 ui.label(
                                     widgets::muted(
@@ -487,6 +515,8 @@ fn columns_grid(ui: &mut Ui, t: &Tokens, d: &mut DesignTab, dialect: Dialect) {
     let orig: Vec<ColumnInfo> = d.original.as_ref().map(|o| o.columns.clone()).unwrap_or_default();
     let mono = egui::FontId::monospace(12.5);
     let mut renamed: Option<(String, String)> = None;
+    // SQLite has no comments on tables or columns.
+    let comments = dialect != Dialect::Sqlite;
     let DesignTab { design, selected, .. } = d;
     egui::Grid::new("design-columns")
         .num_columns(10)
@@ -504,7 +534,7 @@ fn columns_grid(ui: &mut Ui, t: &Tokens, d: &mut DesignTab, dialect: Dialect) {
                     tr("Default"),
                     tr("Key"),
                     tr("Auto"),
-                    tr("Comment"),
+                    if comments { tr("Comment") } else { "" },
                 ],
             );
             for (k, dc) in design.columns.iter_mut().enumerate() {
@@ -577,8 +607,10 @@ fn columns_grid(ui: &mut Ui, t: &Tokens, d: &mut DesignTab, dialect: Dialect) {
                 ui.checkbox(&mut c.auto, "")
                     .accessible_name(trf("Column {n} auto increment", &[("n", &n)]))
                     .on_hover_text(tr("Auto increment"));
-                ui.add_sized([240.0, 24.0], TextEdit::singleline(&mut c.comment))
-                    .accessible_name(trf("Comment of column {n}", &[("n", &n)]));
+                if comments {
+                    ui.add_sized([240.0, 24.0], TextEdit::singleline(&mut c.comment))
+                        .accessible_name(trf("Comment of column {n}", &[("n", &n)]));
+                }
                 ui.end_row();
             }
         });
@@ -711,6 +743,7 @@ fn actions(d: Dialect) -> &'static [&'static str] {
     match d {
         Dialect::MySql => &["RESTRICT", "CASCADE", "SET NULL", "NO ACTION"],
         Dialect::MsSql => &["NO ACTION", "CASCADE", "SET NULL", "SET DEFAULT"],
+        Dialect::Sqlite => &["NO ACTION", "RESTRICT", "CASCADE", "SET NULL", "SET DEFAULT"],
     }
 }
 
@@ -877,10 +910,12 @@ fn options(ui: &mut Ui, t: &Tokens, d: &mut DesignTab, dialect: Dialect) {
             )
             .labelled_by(l);
             ui.end_row();
-            let l = ui.label(tr("Comment")).id;
-            ui.add_sized([520.0, 60.0], TextEdit::multiline(&mut d.design.comment))
-                .labelled_by(l);
-            ui.end_row();
+            if dialect != Dialect::Sqlite {
+                let l = ui.label(tr("Comment")).id;
+                ui.add_sized([520.0, 60.0], TextEdit::multiline(&mut d.design.comment))
+                    .labelled_by(l);
+                ui.end_row();
+            }
         });
     ui.add_space(10.0);
     let where_ = if d.obj.schema.is_empty() {

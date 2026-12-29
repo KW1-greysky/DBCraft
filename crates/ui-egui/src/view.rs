@@ -1003,7 +1003,9 @@ impl App {
                     ] {
                         if id == "-" {
                             ui.separator();
-                        } else if let Some((label, _)) = command_meta(id)
+                        } else if !(self.dialect(conn) == dbcraft_sql::Dialect::Sqlite
+                            && matches!(id, "db.new" | "db.drop"))
+                            && let Some((label, _)) = command_meta(id)
                             && ui.button(tr(label)).clicked()
                         {
                             actions.push(TreeAction::Run(id, key.clone()));
@@ -1558,7 +1560,8 @@ impl App {
                         None => state.to_string(),
                     };
                     ui.label(widgets::muted(t, detail).size(12.0));
-                    if let Some(info) = server {
+                    // A file has no connection that could be encrypted.
+                    if let Some(info) = server.filter(|_| c.kind != DbKind::Sqlite) {
                         ui.add_space(4.0);
                         // Colour and text: checked, encrypted but unchecked, or plain.
                         let (icon, text, col) = match (&info.tls, info.tls_verified) {
@@ -1654,7 +1657,11 @@ impl App {
                 items.push((
                     Icon::Plug,
                     trf("Connect: {name}", &[("name", &c.name)]),
-                    c.host.clone(),
+                    if c.kind == DbKind::Sqlite {
+                        c.file.clone()
+                    } else {
+                        c.host.clone()
+                    },
                     Target::Connect(c.id),
                 ));
             }
@@ -1842,11 +1849,12 @@ pub fn group_digits(n: u64) -> String {
 }
 
 /// Kind label for the connection dialog.
-pub fn kind_options() -> [(DbKind, &'static str); 3] {
+pub fn kind_options() -> [(DbKind, &'static str); 4] {
     [
         (DbKind::MySql, DbKind::MySql.label()),
         (DbKind::MariaDb, DbKind::MariaDb.label()),
         (DbKind::MsSql, DbKind::MsSql.label()),
+        (DbKind::Sqlite, DbKind::Sqlite.label()),
     ]
 }
 

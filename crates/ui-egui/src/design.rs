@@ -385,7 +385,7 @@ pub fn design_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                             ));
                         } else {
                             let text: String = preview.iter().map(|s| format!("{s};\n")).collect();
-                            sql_view(ui, t, text.trim_end(), dialect);
+                            // Above the statements: they are long and would push it out of sight.
                             if rebuild {
                                 ui.label(
                                     widgets::muted(
@@ -395,6 +395,7 @@ pub fn design_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                                     .size(11.5),
                                 );
                             }
+                            sql_view(ui, t, text.trim_end(), dialect);
                             if dialect == Dialect::MySql && !d.is_new {
                                 ui.label(
                                     widgets::muted(

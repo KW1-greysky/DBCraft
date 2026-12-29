@@ -658,7 +658,14 @@ impl App {
                                 "tables",
                                 tr("Tables"),
                                 Icon::Table,
-                                objs.tables.iter().map(|(n, r)| (n.clone(), group_digits(*r))).collect(),
+                                objs.tables
+                                    .iter()
+                                    .map(|(n, r)| {
+                                        // SQLite counts rows only after ANALYZE: no "0" for unknown.
+                                        let unknown = *r == 0 && c.kind == DbKind::Sqlite;
+                                        (n.clone(), if unknown { String::new() } else { group_digits(*r) })
+                                    })
+                                    .collect(),
                             ),
                             ("views", tr("Views"), Icon::View, named(&objs.views)),
                             ("procedures", tr("Procedures"), Icon::Procedure, named(&objs.procedures)),

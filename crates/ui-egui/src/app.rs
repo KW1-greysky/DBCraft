@@ -1930,16 +1930,18 @@ impl App {
         self.expanded.insert(format!("c/{id}"));
     }
 
-    /// Row estimate of a table from the schema cache.
+    /// Row estimate of a table from the schema cache. 0 means "unknown" (SQLite without
+    /// statistics, a fresh table): paging must not stop at it.
     pub fn estimated_rows(&self, obj: &ObjRef) -> Option<u64> {
         if let Some(t) = self.table(obj) {
-            return Some(t.rows_estimate);
+            return Some(t.rows_estimate).filter(|n| *n > 0);
         }
         self.s
             .cache
             .objects
             .get(&(obj.conn, obj.db.clone(), obj.schema.clone()))
             .and_then(|o| o.tables.iter().find(|(n, _)| *n == obj.table).map(|(_, r)| *r))
+            .filter(|n| *n > 0)
     }
 
     fn active_table_columns(&self) -> Vec<ColumnInfo> {

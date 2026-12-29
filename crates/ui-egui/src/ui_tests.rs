@@ -1212,6 +1212,43 @@ fn a_sqlite_file_is_added_through_the_dialog_and_opened() {
     app.tree_sel = Some(format!("c/{id}"));
     assert!(!app.enabled("db.new"), "one file: no databases to create");
     steps(&mut h, 3);
+    // Without statistics the number of rows is unknown: paging must still work.
+    let app = h.state_mut();
+    let setup = [
+        "CREATE TABLE many (id INTEGER PRIMARY KEY)",
+        "INSERT INTO many WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500) SELECT i FROM n",
+    ];
+    for sql in setup {
+        let r = app
+            .s
+            .execute("query.run", &serde_json::json!({"conn": id, "db": "main", "sql": sql}));
+        let req = r
+            .ok()
+            .and_then(|r| r.get("request").and_then(serde_json::Value::as_u64));
+        assert!(
+            req.is_some_and(|r| app.s.wait(r, std::time::Duration::from_secs(10)).is_ok()),
+            "{sql}"
+        );
+    }
+    app.open_data(crate::app::ObjRef::new(id, "main", "", "many"));
+    let rows = |app: &App| match app.active_tab() {
+        Some(Tab::Data(d)) => d.page_rows(),
+        _ => 0,
+    };
+    for want in [1000, 500] {
+        for _ in 0..500 {
+            h.state_mut().pump();
+            h.step();
+            if rows(h.state()) == want {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(rows(h.state()), want);
+        if want == 1000 {
+            h.get_by_label("Next page").click();
+        }
+    }
     drop(h);
     let _ = std::fs::remove_file(&file);
 }

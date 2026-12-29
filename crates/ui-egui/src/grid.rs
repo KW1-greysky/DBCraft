@@ -991,7 +991,9 @@ pub fn data_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                     _ => 0,
                 };
                 let pages = total.map(|n| n.div_ceil(1000).max(1));
-                let has_next = pages.is_none_or(|p| page + 1 < p);
+                // Without an estimate a full page means there may be more.
+                let full = matches!(app.tabs.get(i), Some(Tab::Data(d)) if d.page_rows() as u64 >= d.page_size);
+                let has_next = pages.map_or(full, |p| page + 1 < p);
                 if icons::button_ex(ui, t, Icon::ChevronRight, tr("Next page"), false, has_next).clicked() {
                     app.run("data.nextPage");
                 }

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **SQLite:** open a database file as a connection: tree, data grid with editing, SQL editor with
+  explain, table designer, ER diagram, import, export, dump, run SQL files and read-only agent access.
+  Changes SQLite cannot make directly rebuild the table in one transaction; tables whose definition
+  would not survive that (`WITHOUT ROWID`, `STRICT`, comments, …) are refused. Only existing,
+  unencrypted files are opened.
 - ER diagram of a database or schema: tables with keys, foreign keys as lines, automatic layout,
   drag, zoom; double-click opens the table.
 - `dbcraft-cli exec` connects before commands that need a server.

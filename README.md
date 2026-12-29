@@ -1,6 +1,6 @@
 # DBCraft
 
-A native, open-source database client for **MySQL, MariaDB and SQL Server**, written in pure Rust, for Linux,
+A native, open-source database client for **MySQL, MariaDB, SQL Server and SQLite**, written in pure Rust, for Linux,
 Windows and macOS. It works the way you expect: connections and tables on the left, tabs on the right, F5 and
 Ctrl+Enter. It changes nothing on a server before it has shown you the SQL, and it treats production
 databases with extra care. Everything the interface can do is also a command, so scripts and AI agents
@@ -33,6 +33,7 @@ Each release is built by GitHub Actions and carries a build provenance, which yo
 
 ### Connections
 - **MySQL ≥ 5.7, MariaDB ≥ 10.4, SQL Server ≥ 2017** (SQL Server login).
+- **SQLite** database files (not yet in a release). An existing, unencrypted file; DBCraft creates none.
 - **TLS** with clear modes: verified (public CA or your own CA file), required (encrypted, marked as not
   safe against interception), preferred, off. The status bar always shows the state as a lock icon and text.
 - **SSH tunnel** with password, key file (OpenSSH or PuTTY `.ppk`, with or without passphrase) or SSH agent.
@@ -71,6 +72,9 @@ Each release is built by GitHub Actions and carries a build provenance, which yo
 - Columns, indexes, foreign keys and checks, for new and existing tables.
 - **Always an ALTER preview** before anything runs. It can be copied, and it warns where a change cannot
   be rolled back.
+- **SQLite** cannot change most parts of a table. DBCraft then rebuilds it: new table, copy of the rows,
+  swap, all in one transaction, with foreign keys checked. It refuses when the definition holds something
+  it could not keep (`WITHOUT ROWID`, `STRICT`, `ON CONFLICT`, comments, …). SQLite has no column comments.
 
 <img alt="Table designer: columns of the orders table with the ALTER TABLE preview below" src="docs/images/design-en-light.png">
 
@@ -175,7 +179,7 @@ the Windows app has not been tried by hand yet.
 
 - **Next:** polish, accessibility, signed packages.
 - **Then:** writing for agents, once there is a security concept for it.
-- **Later:** SQLite and PostgreSQL, a native file dialog, Windows-1252 CSV files.
+- **Later:** PostgreSQL, a native file dialog, Windows-1252 CSV files.
 
 ## Design principles
 

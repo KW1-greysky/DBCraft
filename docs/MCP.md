@@ -36,6 +36,8 @@ stdin/stdout.
 - At most 500 rows and about 1 MB per answer, 4 KB per cell, 30 s per statement.
 - MySQL/MariaDB: the query runs as a prepared statement in a read-only transaction.
   SQL Server has no read-only transaction; the query is rolled back afterwards.
+- SQLite: the file is opened read-only, and the database itself allows only reading; redacted columns are
+  refused by name wherever a query reaches them.
 - Redacted columns: on a connection with redaction patterns, a query may not name a matching column or
   table and may not use `*` (except `COUNT(*)`); names must be ASCII. `preview_table` leaves the
   columns out.

@@ -154,12 +154,10 @@ impl Session {
             return;
         }
         let (tx, rx) = channel();
-        let spawned = std::thread::Builder::new()
-            .name("update-check".into())
-            .spawn(move || {
-                // Nobody listens if the app quit meanwhile.
-                let _ = tx.send(dbcraft_update::latest());
-            });
+        let spawned = std::thread::Builder::new().name("update-check".into()).spawn(move || {
+            // Nobody listens if the app quit meanwhile.
+            let _ = tx.send(dbcraft_update::latest());
+        });
         match spawned {
             Ok(_) => {
                 self.update.status = UpdateStatus::Checking;
@@ -376,7 +374,9 @@ mod tests {
     }
 
     fn found(s: &mut Session) -> bool {
-        std::mem::take(&mut s.events).iter().any(|e| matches!(e, Event::UpdateAvailable))
+        std::mem::take(&mut s.events)
+            .iter()
+            .any(|e| matches!(e, Event::UpdateAvailable))
     }
 
     #[test]

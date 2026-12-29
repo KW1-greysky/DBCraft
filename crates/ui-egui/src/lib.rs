@@ -15,6 +15,7 @@ mod keys;
 #[cfg(target_os = "macos")]
 mod mac_menu;
 pub mod theme;
+mod updates;
 mod view;
 pub mod widgets;
 
@@ -28,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use dbcraft_engine::agent::{Agent, AgentSource};
 
 pub use app::App;
+pub use dbcraft_engine::selfupdate;
 pub use dbcraft_i18n::Lang;
 pub use theme::ThemeMode;
 
@@ -46,7 +48,15 @@ pub struct Options {
     pub screenshot: Option<PathBuf>,
     /// Use the operating system's window frame instead of DBCraft's own title bar.
     pub native_frame: bool,
+    /// File to write once the window is up: the previous version waits for it.
+    pub update_confirm: Option<PathBuf>,
+    /// The previous version was started again because an update did not work.
+    pub update_failed: bool,
+    pub handover: Handover,
 }
+
+/// Where a downloaded update waits for the window to close; see [`selfupdate::apply`].
+pub type Handover = Arc<std::sync::Mutex<Option<selfupdate::Staged>>>;
 
 pub struct DbCraftApp {
     app: App,
@@ -55,6 +65,9 @@ pub struct DbCraftApp {
     #[cfg(target_os = "macos")]
     menu: Option<mac_menu::MacMenu>,
     frame: u64,
+    update_confirm: Option<PathBuf>,
+    /// The app bundle whose left-over previous versions can go once this window works.
+    cleanup_due: Option<PathBuf>,
 }
 
 struct Shot {
@@ -75,6 +88,23 @@ impl DbCraftApp {
         let load_error = session.load_error.clone();
         let mut app = App::new(session, mode, opts.lang.unwrap_or_else(Lang::from_env));
         app.custom_frame = !opts.native_frame;
+        app.handover = Some(opts.handover);
+        // Only a real window asks or looks on its own: not the demo, not screenshots.
+        if !opts.demo && opts.scene.is_none() && opts.screenshot.is_none() {
+            app.s.update.app = std::env::current_exe().ok().and_then(|exe| selfupdate::target(&exe));
+            if opts.update_failed {
+                app.dialog = Some(app::Dialog::UpdateFailed);
+            } else if app.s.update_needs_consent() {
+                app.dialog = Some(app::Dialog::UpdateConsent);
+            }
+            app.s.update_autocheck();
+        }
+        // Never right after an update: the previous version is still needed then.
+        let cleanup_due = opts
+            .update_confirm
+            .is_none()
+            .then(|| app.s.update.app.clone())
+            .flatten();
         if let Some(scene) = &opts.scene {
             app.apply_scene(scene);
         }
@@ -119,6 +149,8 @@ impl DbCraftApp {
             shot,
             control,
             frame: 0,
+            update_confirm: opts.update_confirm,
+            cleanup_due,
         }
     }
 }
@@ -202,6 +234,18 @@ impl DbCraftApp {
 impl eframe::App for DbCraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame += 1;
+        // "It works" needs one whole frame drawn before: this is at least the second.
+        if ui.ctx().cumulative_frame_nr() >= 2 {
+            if self.update_confirm.as_deref().is_some_and(selfupdate::confirm) {
+                self.update_confirm = None;
+            }
+            if let Some(bundle) = self.cleanup_due.take() {
+                selfupdate::cleanup(&bundle);
+            }
+        }
+        if self.update_confirm.is_some() || self.cleanup_due.is_some() {
+            ui.ctx().request_repaint();
+        }
         self.handle_control(ui.ctx());
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.menu

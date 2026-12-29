@@ -45,10 +45,10 @@ use dbcraft_driver::{CancelToken, DriverError, SshAccess, SshProblem};
 use jiff::Timestamp;
 use zeroize::Zeroizing;
 
+pub use cmd::{COMMANDS, CommandInfo, CommandSpec, find};
 pub use dbcraft_update::DOWNLOAD_PAGE;
 pub use dbcraft_update::install as selfupdate;
 pub use update::{InstallStatus, UpdatePrefs, UpdateStatus, Updater};
-pub use cmd::{COMMANDS, CommandInfo, CommandSpec, find};
 pub use worker::StmtResult;
 use worker::{Answer, Job, Worker};
 

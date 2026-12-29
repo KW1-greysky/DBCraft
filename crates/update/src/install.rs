@@ -67,7 +67,9 @@ fn io(e: std::io::Error) -> InstallError {
 
 /// The app that can be replaced: a packaged build in its bundle, in a folder we may write to.
 pub fn target(exe: &Path) -> Option<PathBuf> {
-    (cfg!(target_os = "macos") && PACKAGED).then(|| bundle_of(exe)).flatten()
+    (cfg!(target_os = "macos") && PACKAGED)
+        .then(|| bundle_of(exe))
+        .flatten()
 }
 
 fn bundle_of(exe: &Path) -> Option<PathBuf> {
@@ -207,7 +209,9 @@ pub fn receive(
         if cancel.load(Ordering::Relaxed) {
             return Err(InstallError::Cancelled);
         }
-        let n = source.read(&mut buf).map_err(|e| InstallError::Network(e.to_string()))?;
+        let n = source
+            .read(&mut buf)
+            .map_err(|e| InstallError::Network(e.to_string()))?;
         if n == 0 {
             return Ok(bytes);
         }
@@ -311,7 +315,8 @@ fn unpack(archive: File, dir: &Path) -> Result<(), InstallError> {
                 use std::os::unix::fs::PermissionsExt;
                 let executable = entry.header().mode().is_ok_and(|m| m & 0o111 != 0);
                 let mode = if executable { 0o755 } else { 0o644 };
-                file.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(io)?;
+                file.set_permissions(std::fs::Permissions::from_mode(mode))
+                    .map_err(io)?;
             }
         } else {
             // Links and devices have no business in the app.
@@ -534,10 +539,7 @@ fn rescue(app: &Path, old: &Path) -> PathBuf {
     }
 }
 
-fn apply_with(
-    mut staged: Staged,
-    start: impl FnOnce(&Path, &Path) -> std::io::Result<Box<dyn Started>>,
-) -> Outcome {
+fn apply_with(mut staged: Staged, start: impl FnOnce(&Path, &Path) -> std::io::Result<Box<dyn Started>>) -> Outcome {
     let backup = staged.dir.join("config");
     let new = staged.dir.join(APP_NAME);
     let previous = staged.dir.join("previous");
@@ -603,11 +605,9 @@ pub fn announce(confirm: &Path) {
 /// Tell the waiting old version that the window works. Writes only into an update folder.
 /// `false`: not written, try again.
 pub fn confirm(path: &Path) -> bool {
-    confirm_dir(path).is_none_or(|_| {
-        match OpenOptions::new().write(true).create_new(true).open(path) {
-            Ok(_) => true,
-            Err(e) => e.kind() == std::io::ErrorKind::AlreadyExists,
-        }
+    confirm_dir(path).is_none_or(|_| match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(_) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::AlreadyExists,
     })
 }
 

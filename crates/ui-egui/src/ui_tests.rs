@@ -53,6 +53,11 @@ const SCENES: &[&str] = &[
     "rename",
     "value",
     "blob",
+    "updateconsent",
+    "update",
+    "updateready",
+    "updates",
+    "updatefailed",
 ];
 
 fn harness(scene: &str) -> Harness<'static, App> {
@@ -1251,4 +1256,31 @@ fn a_sqlite_file_is_added_through_the_dialog_and_opened() {
     }
     drop(h);
     let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn a_restart_for_an_update_asks_about_unsaved_changes_and_can_be_cancelled() {
+    let mut h = harness("edits");
+    steps(&mut h, 3);
+    let app = h.state_mut();
+    app.s.update.install = dbcraft_engine::InstallStatus::Ready;
+    app.restart_for_update();
+    assert!(matches!(app.dialog, Some(Dialog::Unsaved { .. })), "it asks first");
+    assert!(!app.quit_requested);
+    steps(&mut h, 2);
+    h.key_press(Key::Escape);
+    steps(&mut h, 3);
+    let app = h.state();
+    assert!(app.dialog.is_none() && !app.quit_requested);
+    assert!(!app.restart_pending, "no restart later by surprise");
+}
+
+#[test]
+fn the_update_question_has_no_default_answer() {
+    let mut h = harness("updateconsent");
+    steps(&mut h, 3);
+    h.key_press(Key::Enter);
+    steps(&mut h, 3);
+    assert!(matches!(h.state().dialog, Some(Dialog::UpdateConsent)));
+    assert_eq!(h.state().s.update.prefs.consent, None);
 }

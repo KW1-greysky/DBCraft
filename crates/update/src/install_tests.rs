@@ -134,9 +134,7 @@ fn wrong_size_hash_or_a_failed_check_leave_nothing() -> TestResult {
 fn receiving_stops_at_the_announced_size_and_on_cancel() {
     let bytes = new_app();
     let mut wanted = asset(&bytes);
-    let get = |a: &Asset, cancel: bool| {
-        receive(a, &mut &bytes[..], &AtomicU64::new(0), &AtomicBool::new(cancel))
-    };
+    let get = |a: &Asset, cancel: bool| receive(a, &mut &bytes[..], &AtomicU64::new(0), &AtomicBool::new(cancel));
     assert_eq!(get(&wanted, false), Ok(bytes.clone()));
     assert_eq!(get(&wanted, true), Err(InstallError::Cancelled));
     wanted.size -= 1;

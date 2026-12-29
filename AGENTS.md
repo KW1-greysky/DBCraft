@@ -30,6 +30,9 @@ Zuerst lesen: `docs/HANDOFF.md` (letzter Arbeitsschritt, nach jedem Zwischenschr
 - Werte nie in SQL-Text einsetzen: Bearbeiten, Import und Agenten-Aufrufe nutzen parametrisierte Anweisungen. Bezeichner nur über die Quote-Funktionen von `dbcraft-sql`.
 - Texte für Nutzer: Englisch im Code (`tr("…")`, `trf("… {name}", …)`), Deutsch in `crates/i18n/src/de.rs`.
 - Schichten: core/i18n (L0) → sql/driver (L1) → engine (L2) → ui-egui/mcp (L3) → apps. Unterhalb von ui-egui keine egui-Abhängigkeit.
+- Updater (Inhaber, 29.12.2026): Die Update-Suche erlauben und ein Update installieren geht nur im Fenster; es
+  gibt dafür weder Engine- noch UI-Befehl. Agenten signieren nie, starten `script/release.sh` und
+  `docs/updater-trial*.sh` nicht und ändern die eingebauten Schlüssel nicht ohne Durchsicht des Inhabers.
 - Farben, Radien und Größen kommen nur aus den Theme-Tokens (`crates/ui-egui/src/theme.rs`).
 - Bedienbar per Tastatur; Kontrast für Text mindestens 4.5:1. Farbe nie als einziges Signal verwenden.
 - Zeit und Datum über `jiff`, nicht `chrono`.

@@ -212,6 +212,18 @@ impl App {
                 }
             }
         }
+        // A dialog of the quit was cancelled: no restart later by surprise.
+        if self.restart_pending && self.dialog.is_none() && !self.quit_requested {
+            self.restart_pending = false;
+        }
+        if self.quit_requested && std::mem::take(&mut self.restart_pending) {
+            // The new version takes this one's place once the window is gone.
+            if let (Some(slot), Some(staged)) = (&self.handover, self.s.update_take_staged())
+                && let Ok(mut slot) = slot.lock()
+            {
+                *slot = Some(staged);
+            }
+        }
         if self.quit_requested {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }

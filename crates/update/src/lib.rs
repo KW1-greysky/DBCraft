@@ -11,8 +11,8 @@ use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ssh_key::{PublicKey, SshSig};
 use serde::Deserialize;
+use ssh_key::{PublicKey, SshSig};
 
 /// Where the user downloads a release by hand.
 pub const DOWNLOAD_PAGE: &str = "https://github.com/KW1-greysky/DBCraft/releases/latest";
@@ -209,7 +209,12 @@ fn fetch(url: &str, limit: u64) -> Result<Vec<u8>, Error> {
         other => Error::Network(other.to_string()),
     };
     let mut response = agent(Duration::from_secs(30)).get(url).call().map_err(failed)?;
-    response.body_mut().with_config().limit(limit).read_to_vec().map_err(failed)
+    response
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .map_err(failed)
 }
 
 /// Ask GitHub for the latest published release. Blocks; call from a worker thread.

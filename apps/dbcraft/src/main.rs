@@ -25,6 +25,23 @@ fn window_icon() -> eframe::egui::IconData {
     }
 }
 
+/// The start options that should survive an update.
+fn keep_args() -> Vec<std::ffi::OsString> {
+    let mut kept = Vec::new();
+    let mut args = std::env::args_os().skip(1);
+    while let Some(a) = args.next() {
+        match a.to_str() {
+            Some("--native-frame") => kept.push(a),
+            Some("--lang" | "--theme" | "--control") => {
+                kept.push(a);
+                kept.extend(args.next());
+            }
+            _ => {}
+        }
+    }
+    kept
+}
+
 fn main() -> eframe::Result {
     let mut opts = Options::default();
     let mut size = [1440.0_f32, 900.0];
@@ -48,6 +65,23 @@ fn main() -> eframe::Result {
                 opts.control = port;
             }
             "--demo" => opts.demo = true,
+            "--version" => {
+                // The updater checks this line before it installs a new version.
+                println!("dbcraft {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            dbcraft_ui_egui::selfupdate::CONFIRM_ARG => {
+                opts.update_confirm = args.next().map(Into::into);
+                if let Some(path) = &opts.update_confirm {
+                    dbcraft_ui_egui::selfupdate::announce(path);
+                    // A test build that fails right after an update, to see the way back.
+                    #[cfg(feature = "update-test")]
+                    if option_env!("DBCRAFT_TEST_CRASH").is_some() {
+                        std::process::exit(1);
+                    }
+                }
+            }
+            dbcraft_ui_egui::selfupdate::FAILED_ARG => opts.update_failed = true,
             "--native-frame" => opts.native_frame = true,
             "--lang" => {
                 opts.lang = match args.next().as_deref() {
@@ -101,9 +135,16 @@ fn main() -> eframe::Result {
         viewport,
         ..Default::default()
     };
-    eframe::run_native(
+    let handover = opts.handover.clone();
+    let result = eframe::run_native(
         "DBCraft",
         native,
         Box::new(move |cc| Ok(Box::new(DbCraftApp::new(cc, opts)))),
-    )
+    );
+    // The window is gone and everything is closed: now the apps can be exchanged.
+    let staged = handover.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(staged) = staged {
+        dbcraft_ui_egui::selfupdate::apply(staged, &keep_args());
+    }
+    result
 }

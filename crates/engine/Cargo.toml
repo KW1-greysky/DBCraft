@@ -8,6 +8,9 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+update-test = ["dbcraft-update/update-test"]
+
 [dependencies]
 dbcraft-core.workspace = true
 dbcraft-i18n.workspace = true

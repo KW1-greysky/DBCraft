@@ -12,7 +12,7 @@ can use it from the command line.
 </picture>
 
 > **Status: first release (0.1.0).** The features listed here are built and tested against real MariaDB
-> and SQL Server servers. Agents can only read: see the [MCP server](docs/MCP.md) and the
+> and SQL Server servers (SQLite: against real database files, not yet part of a release). Agents can only read: see the [MCP server](docs/MCP.md) and the
 > [control port](docs/CONTROL.md). What changed: [CHANGELOG](CHANGELOG.md).
 
 ## Download
@@ -57,10 +57,10 @@ Each release is built by GitHub Actions and carries a build provenance, which yo
 - Copy rows as TSV, CSV, JSON or INSERT statements.
 
 ### SQL editor
-- One server connection per tab, with your choice of database. Syntax highlighting for the MySQL and
-  T-SQL dialects, plus completion for keywords, databases, tables and columns.
+- One server connection per tab, with your choice of database. Syntax highlighting for the MySQL,
+  T-SQL and SQLite dialects, plus completion for keywords, databases, tables and columns.
 - Run the statement at the cursor or a selection (Ctrl+Enter), or the whole script (Ctrl+Shift+Enter).
-  `DELIMITER` (MySQL) and `GO` (SQL Server) are understood.
+  `DELIMITER` (MySQL), `GO` (SQL Server) and trigger bodies (SQLite) are understood.
 - Several results per run, messages and timing. **Stop** a running query (MySQL `KILL QUERY`, SQL Server
   attention).
 - **Explain**, query **history** (searchable; statements with passwords are left out), **saved queries**, auto-commit or manual transactions with
@@ -98,6 +98,7 @@ be cancelled and do not block the rest of the app.
 - **SQL dump** of a database or single tables, written in Rust (no `mysqldump` needed):
   - Structure, data, views, routines and triggers.
   - A consistent snapshot where the server allows one.
+  - SQLite: the definitions as stored, triggers and indexes after the data.
   - Triggers and (SQL Server) foreign keys come after the data.
   - Anything that could not be read is named in the file, never silently left out.
 - **Run SQL files** (UTF-8 or UTF-16) with progress. Stop at the first error, or go on and log errors.
@@ -120,7 +121,8 @@ be cancelled and do not block the rest of the app.
 
 ## Keyboard
 
-On macOS use ⌘ where the table says Ctrl (in the app, hints still read "Ctrl").
+On macOS use ⌘ where the table says Ctrl (the app shows ⌘ there). Two differences: completing a name is
+⌃Space (⌘Space belongs to Spotlight), and deleting a row needs the forward-delete key (fn+⌫ on laptops).
 
 | Key | Action |
 |---|---|
@@ -162,7 +164,7 @@ arguments.
 ## Build from source
 
 You need a current stable Rust toolchain (edition 2024) and a C compiler (for `aws-lc-rs`, the TLS crypto
-library).
+library; SQLite is compiled in).
 
 ```bash
 git clone https://github.com/KW1-greysky/DBCraft.git

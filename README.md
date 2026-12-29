@@ -11,8 +11,8 @@ can use it from the command line.
   <img alt="DBCraft: the connection tree on the left with tables, views and routines, a data tab with the orders table on the right" src="docs/images/main-en-light.png">
 </picture>
 
-> **Status: first release (0.1.0).** The features listed here are built and tested against real MariaDB
-> and SQL Server servers (SQLite: against real database files, not yet part of a release). Agents can only read: see the [MCP server](docs/MCP.md) and the
+> **Status: early releases (0.2.0).** The features listed here are built and tested against real MariaDB
+> and SQL Server servers, and with real SQLite database files. Agents can only read: see the [MCP server](docs/MCP.md) and the
 > [control port](docs/CONTROL.md). What changed: [CHANGELOG](CHANGELOG.md).
 
 ## Download
@@ -33,7 +33,7 @@ Each release is built by GitHub Actions and carries a build provenance, which yo
 
 ### Connections
 - **MySQL ≥ 5.7, MariaDB ≥ 10.4, SQL Server ≥ 2017** (SQL Server login).
-- **SQLite** database files (not yet in a release). An existing, unencrypted file; DBCraft creates none.
+- **SQLite** database files. An existing, unencrypted file; DBCraft creates none.
 - **TLS** with clear modes: verified (public CA or your own CA file), required (encrypted, marked as not
   safe against interception), preferred, off. The status bar always shows the state as a lock icon and text.
 - **SSH tunnel** with password, key file (OpenSSH or PuTTY `.ppk`, with or without passphrase) or SSH agent.

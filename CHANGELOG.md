@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-29)
 
 - **SQLite:** open a database file as a connection: tree, data grid with editing, SQL editor with
   explain, table designer, ER diagram, import, export, dump, run SQL files and read-only agent access.

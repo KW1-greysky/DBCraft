@@ -349,6 +349,15 @@ impl App {
                 }
                 Event::Connected(_) | Event::Disconnected(_) => {}
                 Event::Notice(msg) => self.notify(msg),
+                // Never over another dialog; the settings and the Help menu still offer it.
+                Event::UpdateAvailable | Event::UpdateReady => {
+                    if matches!(
+                        self.dialog,
+                        None | Some(Dialog::Update | Dialog::Updates | Dialog::Settings(_))
+                    ) {
+                        self.dialog = Some(Dialog::Update);
+                    }
+                }
                 // Ask for the password, unless another dialog is open (then the next try asks).
                 Event::NeedPassword(id) if self.dialog.is_none() => {
                     self.dialog = Some(Dialog::Password {
@@ -1056,6 +1065,21 @@ impl App {
                 f.folder = "Firma".into();
                 f.mark = Mark::Green;
                 self.dialog = Some(Dialog::Connection(Box::new(f)));
+            }
+            "updateconsent" => self.dialog = Some(Dialog::UpdateConsent),
+            "updates" => self.dialog = Some(Dialog::Updates),
+            "updatefailed" => self.dialog = Some(Dialog::UpdateFailed),
+            "update" | "updateready" => {
+                use dbcraft_engine::{InstallStatus, UpdateStatus};
+                self.s.update.status = UpdateStatus::Available {
+                    version: "9.0.0".into(),
+                    date: "2027-01-31".into(),
+                    notes: "Release notes of the new version.\n\n- Something new\n- Something fixed".into(),
+                };
+                if scene == "updateready" {
+                    self.s.update.install = InstallStatus::Ready;
+                }
+                self.dialog = Some(Dialog::Update);
             }
             "sqlite" => {
                 let mut f = ConnForm::new(dbcraft_core::DbKind::Sqlite);

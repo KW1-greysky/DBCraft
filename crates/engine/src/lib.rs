@@ -17,6 +17,7 @@ mod passwords;
 pub mod sqlfile;
 pub mod store;
 pub mod textfile;
+mod update;
 pub mod vault;
 mod worker;
 
@@ -45,6 +46,9 @@ use jiff::Timestamp;
 use zeroize::Zeroizing;
 
 pub use cmd::{COMMANDS, CommandInfo, CommandSpec, find};
+pub use dbcraft_update::DOWNLOAD_PAGE;
+pub use dbcraft_update::install as selfupdate;
+pub use update::{InstallStatus, UpdatePrefs, UpdateStatus, Updater};
 pub use worker::StmtResult;
 use worker::{Answer, Job, Worker};
 
@@ -163,6 +167,10 @@ pub enum Event {
         passphrase: bool,
         wrong: bool,
     },
+    /// A newer release was found: see `Session::update`.
+    UpdateAvailable,
+    /// The new version is downloaded and checked; restarting installs it.
+    UpdateReady,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,6 +267,8 @@ pub struct Session {
     pub saved: Vec<store::SavedQuery>,
     /// Export, import, dump and SQL file jobs (job panel).
     pub jobs: jobs::Jobs,
+    /// Looking for and installing new releases.
+    pub update: Updater,
     /// History changed since it was last written; written at most once a second.
     history_dirty: bool,
     history_saved: Instant,
@@ -313,6 +323,7 @@ impl Session {
             testers: HashMap::new(),
             saved: Vec::new(),
             jobs: jobs::Jobs::default(),
+            update: Updater::default(),
             history_dirty: false,
             history_saved: Instant::now(),
             next_req: 1,
@@ -337,6 +348,7 @@ impl Session {
             Err(e) => s.load_error = Some(e),
         }
         s.settings = st.load_settings();
+        s.update.prefs = st.load_update_prefs();
         s.vault = vault::Vault::load(&st.vault_path()).ok();
         s.saved = st.load_queries();
         s.known_hosts = known_hosts::KnownHosts::load(&st.dir().join("known_hosts"));
@@ -880,6 +892,8 @@ impl Session {
     pub fn tick(&mut self) -> bool {
         self.flush_history(false);
         self.tick_jobs();
+        self.poll_update();
+        self.poll_download();
         let tests: Vec<u64> = self.testers.keys().copied().collect();
         for req in tests {
             let Some(w) = self.testers.get(&req) else { continue };
@@ -965,6 +979,8 @@ impl Session {
             || self.state.values().any(|s| *s == ConnState::Connecting)
             || !self.testers.is_empty()
             || self.jobs.busy()
+            || self.update_running()
+            || self.update_downloading()
     }
 
     fn answer(&mut self, conn: ConnId, req: u64, a: Answer) {

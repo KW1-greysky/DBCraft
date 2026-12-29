@@ -1530,4 +1530,131 @@ pub const TABLE: &[(&str, &str)] = &[
         "its definition has comments, which would be lost",
         "ihre Definition enthält Kommentare, die verloren gingen",
     ),
+    (
+        "A transaction is still open: you will be asked before the restart.",
+        "Eine Transaktion ist noch offen: Du wirst vor dem Neustart gefragt.",
+    ),
+    ("Already checking", "Die Suche läuft bereits"),
+    ("An update is being installed", "Ein Update wird gerade installiert"),
+    (
+        "Another DBCraft window is installing an update",
+        "Ein anderes DBCraft-Fenster installiert gerade ein Update",
+    ),
+    ("Check automatically", "Automatisch suchen"),
+    ("Check for updates…", "Nach Updates suchen …"),
+    ("Check now", "Jetzt suchen"),
+    ("Checking …", "Suche …"),
+    (
+        "Close other DBCraft windows first. macOS may ask again for access to saved passwords.",
+        "Schließe vorher andere DBCraft-Fenster. macOS fragt danach eventuell erneut nach dem Zugriff auf gespeicherte Passwörter.",
+    ),
+    (
+        "Could not save the settings: {detail}",
+        "Die Einstellungen konnten nicht gespeichert werden: {detail}",
+    ),
+    (
+        "DBCraft can ask GitHub once a day whether there is a new version. GitHub then sees your IP address; nothing else about you is sent.",
+        "DBCraft kann einmal am Tag bei GitHub nachsehen, ob es eine neue Version gibt. GitHub sieht dabei deine IP-Adresse; sonst wird nichts über dich übertragen.",
+    ),
+    ("DBCraft is up to date", "DBCraft ist aktuell"),
+    ("DBCraft {version} is available", "DBCraft {version} ist verfügbar"),
+    ("Downloading …", "Wird heruntergeladen …"),
+    (
+        "First answer the update question in the DBCraft window",
+        "Beantworte zuerst die Update-Frage im DBCraft-Fenster",
+    ),
+    (
+        "Automatic checks are off; use Check now in the DBCraft window",
+        "Die automatische Suche ist aus; nutze „Jetzt suchen“ im DBCraft-Fenster",
+    ),
+    (
+        "GitHub could not be reached: {detail}",
+        "GitHub ist nicht erreichbar: {detail}",
+    ),
+    (
+        "GitHub offers an older release than seen before",
+        "GitHub bietet eine ältere Version an als zuvor gesehen",
+    ),
+    ("Install and restart", "Installieren und neu starten"),
+    ("Later", "Später"),
+    ("Look for updates automatically?", "Automatisch nach Updates suchen?"),
+    (
+        "Looking for updates failed: {detail}",
+        "Die Update-Suche ist fehlgeschlagen: {detail}",
+    ),
+    ("No", "Nein"),
+    ("No update was found", "Kein Update gefunden"),
+    ("Not available in the demo", "In der Demo nicht verfügbar"),
+    ("Open download page", "Download-Seite öffnen"),
+    ("Restart now", "Jetzt neu starten"),
+    ("Show", "Anzeigen"),
+    ("Skip this version", "Diese Version überspringen"),
+    (
+        "Some tabs have unsaved changes: you will be asked before the restart.",
+        "Einige Tabs haben ungespeicherte Änderungen: Du wirst vor dem Neustart gefragt.",
+    ),
+    (
+        "Something is still being done on a server.",
+        "Auf einem Server läuft noch etwas.",
+    ),
+    ("The check stopped", "Die Suche wurde abgebrochen"),
+    (
+        "The download failed: {detail}",
+        "Der Download ist fehlgeschlagen: {detail}",
+    ),
+    ("The download was cancelled", "Der Download wurde abgebrochen"),
+    (
+        "The downloaded archive is not a clean DBCraft app",
+        "Das heruntergeladene Archiv ist keine saubere DBCraft-App",
+    ),
+    (
+        "The downloaded file does not match the signed information",
+        "Die heruntergeladene Datei passt nicht zu den signierten Angaben",
+    ),
+    (
+        "The latest release has no update information",
+        "Das neueste Release hat keine Update-Informationen",
+    ),
+    (
+        "The new version does not pass the check on this computer",
+        "Die neue Version besteht die Prüfung auf diesem Rechner nicht",
+    ),
+    (
+        "The update could not be written: {detail}",
+        "Das Update konnte nicht geschrieben werden: {detail}",
+    ),
+    (
+        "The update did not work. The previous version was started again.",
+        "Das Update hat nicht funktioniert. Die vorherige Version wurde wieder gestartet.",
+    ),
+    (
+        "The update information is damaged",
+        "Die Update-Informationen sind beschädigt",
+    ),
+    (
+        "The update information is not signed correctly",
+        "Die Update-Informationen sind nicht korrekt signiert",
+    ),
+    (
+        "This or a newer version is already installed",
+        "Diese oder eine neuere Version ist bereits installiert",
+    ),
+    (
+        "This version is too old to read the update information",
+        "Diese Version ist zu alt, um die Update-Informationen zu lesen",
+    ),
+    ("Update available", "Update verfügbar"),
+    ("Update failed", "Update fehlgeschlagen"),
+    ("Update status", "Update-Status"),
+    ("Updates", "Updates"),
+    ("Yes, check automatically", "Ja, automatisch suchen"),
+    (
+        "You can change this in the settings.",
+        "Du kannst das in den Einstellungen ändern.",
+    ),
+    ("You have version {current}.", "Du hast Version {current}."),
+    (
+        "{count} jobs are not finished. The restart cancels them.",
+        "{count} Jobs sind nicht fertig. Der Neustart bricht sie ab.",
+    ),
 ];

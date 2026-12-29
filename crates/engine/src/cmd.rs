@@ -1989,7 +1989,66 @@ macro_rules! spec {
     };
 }
 
+/// A command (also from the CLI or an agent) asks GitHub only if the user said yes to automatic
+/// checks. The window's "Check now" does not go through here.
+fn can_check_updates(s: &Session, _: &Json) -> std::result::Result<(), String> {
+    if s.store.is_none() {
+        Err(tr("Not available in the demo").into())
+    } else if s.update.prefs.consent.is_none() {
+        Err(tr("First answer the update question in the DBCraft window").into())
+    } else if s.update.prefs.consent != Some(true) {
+        Err(tr("Automatic checks are off; use Check now in the DBCraft window").into())
+    } else if s.update_running() {
+        Err(tr("Already checking").into())
+    } else if s.update_installing() {
+        Err(tr("An update is being installed").into())
+    } else {
+        Ok(())
+    }
+}
+
+fn update_found(s: &Session, _: &Json) -> std::result::Result<(), String> {
+    match s.update.status {
+        crate::UpdateStatus::Available { .. } => Ok(()),
+        _ => Err(tr("No update was found").into()),
+    }
+}
+
+fn update_check(s: &mut Session, p: &Json) -> Result<Json> {
+    s.update_start(true);
+    update_status(s, p)
+}
+
+fn update_status(s: &mut Session, _: &Json) -> Result<Json> {
+    Ok(json!({"current": Session::VERSION, "status": s.update.status, "automatic": s.update.prefs.consent}))
+}
+
+fn update_skip(s: &mut Session, _: &Json) -> Result<Json> {
+    s.update_reload_prefs();
+    if let crate::UpdateStatus::Available { version, .. } = &s.update.status {
+        s.update.prefs.skipped = Some(version.clone());
+        s.save_update_prefs();
+    }
+    Ok(json!({}))
+}
+
+// Deliberately no command to answer the update question or to install (window only).
 pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        id: "update.check",
+        label: "Check for updates",
+        params: "{}",
+        enabled: can_check_updates,
+        run: update_check,
+    },
+    spec!("update.status", "Update status", "{}", update_status),
+    CommandSpec {
+        id: "update.skip",
+        label: "Skip this version",
+        params: "{}",
+        enabled: update_found,
+        run: update_skip,
+    },
     spec!("conn.list", "List connections", "{}", conn_list),
     spec!("conn.get", "Show connection", "{conn}", conn_get),
     spec!(

@@ -881,6 +881,14 @@ pub enum AfterTx {
 }
 
 pub enum Dialog {
+    /// The one question before DBCraft looks for updates by itself.
+    UpdateConsent,
+    /// A newer release: notes, install, restart.
+    Update,
+    /// Help > Check for updates.
+    Updates,
+    /// The new version did not work, the previous one is back.
+    UpdateFailed,
     Connection(Box<ConnForm>),
     ApplyEdits {
         tab: usize,
@@ -1174,6 +1182,10 @@ pub struct App {
     pub notice: Option<(String, f64)>,
     pub now: f64,
     pub quit_requested: bool,
+    /// The quit in progress is the restart into a downloaded version.
+    pub restart_pending: bool,
+    /// Where that version waits until the window is closed (`None` in tests).
+    pub handover: Option<crate::Handover>,
     pub clipboard: Option<String>,
     pub next_query: u32,
 }
@@ -1248,6 +1260,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     u("app.lang", "Switch language (Deutsch/English)", None),
     u("app.settings", "Settings…", Some("Ctrl+,")),
     u("app.about", "About DBCraft", None),
+    u("app.updates", "Check for updates…", None),
     u("app.quit", "Quit", Some("Ctrl+Q")),
 ];
 
@@ -1325,7 +1338,7 @@ pub const MENUS: &[(&str, &[&str])] = &[
             "app.lang",
         ],
     ),
-    ("Help", &["app.about"]),
+    ("Help", &["app.updates", "app.about"]),
 ];
 
 pub fn command_meta(id: &str) -> Option<(&'static str, Option<&'static str>)> {
@@ -1361,6 +1374,8 @@ impl App {
             notice: None,
             now: 0.0,
             quit_requested: false,
+            restart_pending: false,
+            handover: None,
             clipboard: None,
             next_query: 1,
         }
@@ -1903,6 +1918,7 @@ impl App {
                 dbcraft_i18n::set_lang(self.lang);
             }
             "app.about" => self.dialog = Some(Dialog::About),
+            "app.updates" => self.show_updates(),
             "app.settings" => {
                 self.dialog = Some(Dialog::Settings(Box::new(SettingsForm {
                     store: self.s.settings.password_store,

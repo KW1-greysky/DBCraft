@@ -8,6 +8,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Update tests only (script/update-test.sh). Never released.
+update-test = ["dbcraft-ui-egui/update-test"]
+
 [dependencies]
 dbcraft-ui-egui.workspace = true
 eframe = { workspace = true, features = ["default_fonts", "glow", "wayland", "x11", "accesskit", "clipboard", "links"] }

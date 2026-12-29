@@ -18,7 +18,7 @@ use crate::theme::Tokens;
 use crate::view::{kind_options, mark_color};
 use crate::widgets;
 
-enum Outcome {
+pub(crate) enum Outcome {
     Keep,
     Close,
 }
@@ -26,7 +26,7 @@ enum Outcome {
 const W_MEDIUM: f32 = 520.0;
 const W_WIDE: f32 = 640.0;
 
-fn header(ui: &mut Ui, t: &Tokens, icon: Icon, color: Color32, title: &str) {
+pub(crate) fn header(ui: &mut Ui, t: &Tokens, icon: Icon, color: Color32, title: &str) {
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::hover());
         ui.painter().rect_filled(r, t.r_small(), color.gamma_multiply(0.15));
@@ -116,6 +116,14 @@ impl App {
                 self.blob_dialog(ui, t, f)
             } else if let Dialog::Import(f) = &mut d {
                 self.import_dialog(ui, t, f)
+            } else if matches!(d, Dialog::UpdateConsent) {
+                self.update_consent_dialog(ui, t)
+            } else if matches!(d, Dialog::Update) {
+                self.update_dialog(ui, t)
+            } else if matches!(d, Dialog::Updates) {
+                self.updates_dialog(ui, t)
+            } else if matches!(d, Dialog::UpdateFailed) {
+                crate::updates::update_failed(ui, t)
             } else if matches!(d, Dialog::About) {
                 about(ui, t)
             } else if matches!(d, Dialog::Password { .. }) {
@@ -1064,6 +1072,9 @@ impl App {
         if let Some(e) = &f.error {
             ui.label(RichText::new(e.as_str()).color(t.danger));
         }
+        ui.add_space(8.0);
+        widgets::section_label(ui, t, tr("Updates"));
+        self.update_settings(ui, t);
         ui.add_space(14.0);
         let mut out = Outcome::Keep;
         let mut save = false;

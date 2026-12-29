@@ -494,6 +494,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
 name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1098,7 +1104,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "dbcraft"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dbcraft-ui-egui",
  "eframe",
@@ -1107,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "dbcraft-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dbcraft-core",
  "dbcraft-engine",
@@ -1118,7 +1124,7 @@ dependencies = [
 
 [[package]]
 name = "dbcraft-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1126,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "dbcraft-driver"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dbcraft-core",
  "dbcraft-sql",
@@ -1143,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "dbcraft-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -1151,6 +1157,7 @@ dependencies = [
  "dbcraft-driver",
  "dbcraft-i18n",
  "dbcraft-sql",
+ "dbcraft-update",
  "getrandom 0.3.4",
  "jiff",
  "keyring",
@@ -1162,14 +1169,14 @@ dependencies = [
 
 [[package]]
 name = "dbcraft-i18n"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "jiff",
 ]
 
 [[package]]
 name = "dbcraft-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dbcraft-driver",
  "dbcraft-engine",
@@ -1178,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "dbcraft-sql"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dbcraft-core",
  "serde_json",
@@ -1186,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "dbcraft-ui-egui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dbcraft-core",
  "dbcraft-engine",
@@ -1200,6 +1207,22 @@ dependencies = [
  "jiff",
  "muda",
  "serde_json",
+]
+
+[[package]]
+name = "dbcraft-update"
+version = "0.3.0"
+dependencies = [
+ "flate2",
+ "rustix 1.1.6",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "ssh-key",
+ "tar",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]
@@ -1740,6 +1763,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2204,6 +2237,22 @@ checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
  "digest 0.11.3",
 ]
+
+[[package]]
+name = "http"
+version = "1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
+dependencies = [
+ "bytes",
+ "itoa",
+]
+
+[[package]]
+name = "httparse"
+version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hybrid-array"
@@ -2870,7 +2919,7 @@ version = "0.37.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0f27695f286b461da077b8c2f72f47feaa04ce3c3f9c0976257410e90e21208a"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "bitflags 2.13.2",
  "btoi",
  "byteorder",
@@ -4848,6 +4897,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5187,6 +5246,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
+name = "ureq"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dea7109cdcd5864d4eeb1b58a1648dc9bf520360d7af16ec26d0a9354bafcfc0"
+dependencies = [
+ "base64 0.22.1",
+ "log",
+ "percent-encoding",
+ "rustls",
+ "rustls-pki-types",
+ "ureq-proto",
+ "utf8-zero",
+ "webpki-roots",
+]
+
+[[package]]
+name = "ureq-proto"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "841583fc36089d7d59419568ae157f43a5a03a2e5a81ba87c77d1596ef46e922"
+dependencies = [
+ "base64 0.23.1",
+ "http",
+ "httparse",
+ "log",
+]
+
+[[package]]
 name = "url"
 version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5197,6 +5284,12 @@ dependencies = [
  "percent-encoding",
  "serde",
 ]
+
+[[package]]
+name = "utf8-zero"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8c0a043c9540bae7c578c88f91dda8bd82e59ae27c21baca69c8b191aaf5a6e"
 
 [[package]]
 name = "utf8_iter"

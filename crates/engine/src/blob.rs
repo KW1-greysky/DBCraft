@@ -109,7 +109,7 @@ pub fn capacity(ty: &str) -> Option<u64> {
 }
 
 /// Read the file and turn it into the value for the column.
-pub fn file_value(path: &std::path::Path, ty: &str) -> Result<Value, String> {
+pub fn file_value(path: &std::path::Path, ty: &str, d: Dialect) -> Result<Value, String> {
     let shown = path.display().to_string();
     let size = std::fs::metadata(path)
         .map_err(|e| {
@@ -135,7 +135,8 @@ pub fn file_value(path: &std::path::Path, ty: &str) -> Result<Value, String> {
             &[("path", &shown), ("error", &e.to_string())],
         )
     })?;
-    let cap = capacity(ty);
+    // SQLite ignores declared lengths.
+    let cap = if d == Dialect::Sqlite { None } else { capacity(ty) };
     match kind(ty) {
         Kind::Binary => {
             if let Some(c) = cap.filter(|c| bytes.len() as u64 > *c) {
@@ -179,7 +180,7 @@ pub fn file_value(path: &std::path::Path, ty: &str) -> Result<Value, String> {
 fn load(conn: &mut dyn Connection, ctx: &JobCtx, spec: &BlobSpec) -> Result<Finished, String> {
     let d = spec.dialect;
     let db = spec.table.db.as_str();
-    let value = file_value(&spec.path, &spec.ty)?;
+    let value = file_value(&spec.path, &spec.ty, d)?;
     let size = match &value {
         Value::Bytes { len, .. } => *len,
         Value::Text(s) => s.len() as u64,

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 use dbcraft_core::{ConnConfig, Diagram, Limits, ObjectList, ObjectPath, Outcome, ServerInfo, TableInfo, Value};
-use dbcraft_driver::{CancelToken, Connection, DriverError, ErrorKind, SshAccess};
+use dbcraft_driver::{CancelToken, Connection, DriverError, ErrorKind, SchemaChange, SshAccess};
 
 pub(crate) enum Job {
     Databases,
@@ -26,6 +26,11 @@ pub(crate) enum Job {
         limits: Limits,
         cancel: CancelToken,
         on_error: Option<String>,
+    },
+    /// A schema change the driver performs as one step; `statements` are what it shows.
+    Change {
+        change: SchemaChange,
+        statements: Vec<String>,
     },
 }
 
@@ -52,6 +57,11 @@ pub(crate) enum Answer {
     Ddl(String),
     Statements(Vec<StmtResult>),
     Failed(DriverError),
+    /// The session's transaction is over although the engine did not end it (request `after`
+    /// was the job that did).
+    TxEnded {
+        after: u64,
+    },
     /// The connection was lost and is open again (`tx_lost`: with an open transaction).
     Reconnected {
         info: ServerInfo,
@@ -153,10 +163,14 @@ fn serve(
     // A transaction was lost with a connection: every job still queued inside it is refused
     // until the engine has noticed (its next jobs come without `in_tx`).
     let mut tx_gone = false;
+    // SQLite ended the transaction (a cancelled statement, a typed COMMIT): jobs queued inside
+    // it must not run in autocommit.
+    let mut tx_ended = false;
     // Ends when the session drops its sender (disconnect) or stops listening.
     while let Ok((req, job, in_tx)) = jobs.recv() {
         if !in_tx {
             tx_gone = false;
+            tx_ended = false;
         }
         if !broken && last.elapsed() >= idle_check && conn.ping().is_err() {
             broken = true;
@@ -192,7 +206,21 @@ fn serve(
             last = Instant::now();
             continue;
         }
+        if tx_ended {
+            let e = DriverError::new(
+                ErrorKind::Query,
+                dbcraft_i18n::tr(
+                    "The transaction has already ended (a cancelled statement, or COMMIT/ROLLBACK). Nothing was run.",
+                ),
+            );
+            if answers.send((req, Answer::Failed(e))).is_err() {
+                return;
+            }
+            continue;
+        }
+        let was_open = in_tx || conn.in_transaction() == Some(true);
         let mut answer = handle(conn.as_mut(), job);
+        let ended = was_open && conn.in_transaction() == Some(false);
         if lost_connection(&answer) && conn.ping().is_err() {
             broken = true;
             mark_lost(&mut answer);
@@ -200,6 +228,12 @@ fn serve(
         last = Instant::now();
         if answers.send((req, answer)).is_err() {
             return;
+        }
+        if ended {
+            tx_ended = true;
+            if answers.send((0, Answer::TxEnded { after: req })).is_err() {
+                return;
+            }
         }
     }
 }
@@ -268,6 +302,28 @@ fn handle(conn: &mut dyn Connection, job: Job) -> Answer {
         Job::Describe(p) => conn.describe(&p).map(Answer::Table),
         Job::Diagram(db, schema) => diagram(conn, &db, &schema).map(Answer::Diagram),
         Job::Ddl(p) => conn.ddl(&p).map(Answer::Ddl),
+        Job::Change { change, statements } => {
+            let t = Instant::now();
+            let result = conn.change_schema(&change);
+            let ms = t.elapsed().as_millis() as u64;
+            // One guarded step: either all statements took effect or none.
+            let out = match result {
+                Ok(()) => statements
+                    .into_iter()
+                    .map(|sql| StmtResult {
+                        sql,
+                        ms,
+                        outcome: Ok(Outcome::Ok),
+                    })
+                    .collect(),
+                Err(e) => vec![StmtResult {
+                    sql: statements.join(";\n"),
+                    ms,
+                    outcome: Err(e),
+                }],
+            };
+            Ok(Answer::Statements(out))
+        }
         Job::Execute {
             db,
             statements,

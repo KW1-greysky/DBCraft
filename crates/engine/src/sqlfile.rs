@@ -132,8 +132,13 @@ impl Runner<'_> {
         if let Some(error) = failed {
             self.errors += 1;
             if !self.spec.continue_on_error {
+                let text = if self.conn.in_transaction() == Some(true) {
+                    "Statement {n} (line {line}) failed: {error}. The {done} statements before it ran; what was not committed is rolled back."
+                } else {
+                    "Statement {n} (line {line}) failed: {error}. The {done} statements before it ran and stay (no rollback)."
+                };
                 return Err(Stop(trf(
-                    "Statement {n} (line {line}) failed: {error}. The {done} statements before it ran and stay (no rollback).",
+                    text,
                     &[
                         ("n", &self.statements.to_string()),
                         ("line", &line.to_string()),

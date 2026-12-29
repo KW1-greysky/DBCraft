@@ -5,7 +5,7 @@
 //! `Session::tick` (GUI) or `Session::wait` (CLI) and is read with `request.get`.
 
 use dbcraft_core::{ConnConfig, ConnId, DbKind, Limits, ObjectPath, Outcome, TableDesign, TableInfo, Value};
-use dbcraft_driver::CancelToken;
+use dbcraft_driver::{CancelToken, SchemaChange};
 use dbcraft_i18n::{tr, trf};
 use dbcraft_sql::Dialect;
 use dbcraft_sql::ddl::{self, Problem};
@@ -93,10 +93,8 @@ fn path(p: &Json) -> Result<ObjectPath> {
 }
 
 fn dialect(s: &Session, conn: ConnId) -> Dialect {
-    match s.conn(conn).map(|c| c.kind) {
-        Some(DbKind::MsSql) => Dialect::MsSql,
-        _ => Dialect::MySql,
-    }
+    // An unknown connection fails on its own right after.
+    s.conn(conn).map_or(Dialect::MySql, |c| c.kind.into())
 }
 
 /// JSON cell value: plain JSON (`null`, number, string, bool) or the tagged form of [`Value`].
@@ -203,8 +201,25 @@ fn conn_save(s: &mut Session, p: &Json) -> Result<Json> {
     if c.name.trim().is_empty() {
         return err(tr("The connection needs a name"));
     }
-    if c.host.trim().is_empty() && c.demo.is_none() {
+    if c.kind == DbKind::Sqlite {
+        // A file and nothing else: no server, login, TLS or tunnel.
+        c.file = c.file.trim().to_string();
+        if c.demo.is_none() && !std::path::Path::new(&c.file).is_absolute() {
+            return err(tr("Choose the database file (full path)"));
+        }
+        if c.file.len() > 4096 {
+            return err(tr("Name, host or user is too long"));
+        }
+        c.host.clear();
+        c.user.clear();
+        c.database.clear();
+        c.agent_login.clear();
+        c.port = 0;
+        c.ssh = None;
+    } else if c.host.trim().is_empty() && c.demo.is_none() {
         return err(tr("The connection needs a host"));
+    } else {
+        c.file.clear();
     }
     if c.name.len() > 200 || c.host.len() > 255 || c.user.len() > 255 || c.ca_file.len() > 4096 {
         return err(tr("Name, host or user is too long"));
@@ -224,7 +239,8 @@ fn conn_save(s: &mut Session, p: &Json) -> Result<Json> {
                 existing.port,
                 &existing.user,
                 &existing.demo,
-            ) != (c.kind, &c.host, c.port, &c.user, &c.demo);
+                &existing.file,
+            ) != (c.kind, &c.host, c.port, &c.user, &c.demo, &c.file);
             let tls_changed = (existing.tls, &existing.ca_file) != (c.tls, &c.ca_file);
             let ssh_changed = existing.ssh != c.ssh;
             *existing = c.clone();
@@ -247,7 +263,9 @@ fn conn_save(s: &mut Session, p: &Json) -> Result<Json> {
         s.conns = before;
         return Err(e);
     }
-    if let Some(pw) = p.get("password").and_then(Json::as_str) {
+    if let Some(pw) = p.get("password").and_then(Json::as_str)
+        && c.kind != DbKind::Sqlite
+    {
         s.remember_password(c.id, pw);
         if opt_bool(p, "savePassword", true) {
             let account = crate::passwords::account(&c);
@@ -279,7 +297,10 @@ fn remember_ssh(s: &mut Session, id: ConnId, p: &Json, save_key: &str, save_defa
 fn conn_delete(s: &mut Session, p: &Json) -> Result<Json> {
     let id = req_conn(s, p)?;
     let before = s.conns.clone();
-    let account = s.conn(id).map(crate::passwords::account);
+    let account = s
+        .conn(id)
+        .filter(|c| c.kind != DbKind::Sqlite)
+        .map(crate::passwords::account);
     s.close(id);
     s.conns.retain(|c| c.id != id);
     if let Err(e) = s.persist() {
@@ -350,9 +371,26 @@ fn conn_forget_password(s: &mut Session, p: &Json) -> Result<Json> {
 
 fn conn_test(s: &mut Session, p: &Json) -> Result<Json> {
     let cfg = p.get("config").ok_or_else(|| missing("config"))?;
-    let c: ConnConfig = serde_json::from_value(cfg.clone()).map_err(|e| EngineError(e.to_string()))?;
-    if c.host.trim().is_empty() && c.demo.is_none() {
+    let mut c: ConnConfig = serde_json::from_value(cfg.clone()).map_err(|e| EngineError(e.to_string()))?;
+    if c.kind == DbKind::Sqlite {
+        // A file and nothing else: no server, login, TLS or tunnel.
+        c.file = c.file.trim().to_string();
+        if c.demo.is_none() && !std::path::Path::new(&c.file).is_absolute() {
+            return err(tr("Choose the database file (full path)"));
+        }
+        if c.file.len() > 4096 {
+            return err(tr("Name, host or user is too long"));
+        }
+        c.host.clear();
+        c.user.clear();
+        c.database.clear();
+        c.agent_login.clear();
+        c.port = 0;
+        c.ssh = None;
+    } else if c.host.trim().is_empty() && c.demo.is_none() {
         return err(tr("The connection needs a host"));
+    } else {
+        c.file.clear();
     }
     // The typed password, else the saved one of this connection (when it exists).
     let pw = match p.get("password").and_then(Json::as_str) {
@@ -621,7 +659,18 @@ fn change_statements(s: &Session, conn: ConnId, t: &TableInfo, p: &Json) -> Resu
             let Some(col) = t.columns.iter().find(|c| &c.name == k) else {
                 return err(trf("Unknown column {name}", &[("name", k)]));
             };
-            out.push((k.clone(), typed(json_to_value(v), &col.ty)));
+            let value = typed(json_to_value(v), &col.ty);
+            // SQLite would store any text in a number column without a word.
+            if d == Dialect::Sqlite
+                && crate::csvimport::sqlite_kind(&col.ty) == crate::csvimport::Kind::Number
+                && let Value::Text(t) = &value
+            {
+                return err(trf(
+                    "Column {name} takes numbers, not \"{value}\"",
+                    &[("name", k), ("value", &shorten(t))],
+                ));
+            }
+            out.push((k.clone(), value));
         }
         // Table order, not the alphabetical order of JSON objects: easier to read and check.
         out.sort_by_key(|(k, _)| t.columns.iter().position(|c| &c.name == k));
@@ -634,6 +683,10 @@ fn change_statements(s: &Session, conn: ConnId, t: &TableInfo, p: &Json) -> Resu
             ));
         }
         let k = pairs(v, "key")?;
+        // SQLite allows NULL in keys, many times over: such a row cannot be told apart.
+        if d == Dialect::Sqlite && k.iter().any(|(_, v)| v.is_null()) {
+            return err(tr("A row with NULL in its key cannot be changed here"));
+        }
         if key_names.iter().any(|n| !k.iter().any(|(c, _)| c == n)) || k.len() != key_names.len() {
             return err(trf(
                 "The key must name exactly: {cols}",
@@ -745,6 +798,7 @@ fn tx_words(d: Dialect) -> (&'static str, &'static str, &'static str) {
     match d {
         Dialect::MySql => ("START TRANSACTION", "COMMIT", "ROLLBACK"),
         Dialect::MsSql => ("BEGIN TRANSACTION", "COMMIT TRANSACTION", "ROLLBACK TRANSACTION"),
+        Dialect::Sqlite => ("BEGIN", "COMMIT", "ROLLBACK"),
     }
 }
 
@@ -764,7 +818,12 @@ fn data_apply(s: &mut Session, p: &Json) -> Result<Json> {
     }
     // One transaction: the worker stops at the first error and rolls back (Job::Execute);
     // with all statements fine, COMMIT ends it.
-    let (begin, commit, rollback) = tx_words(dialect(s, conn));
+    let d = dialect(s, conn);
+    let (mut begin, commit, rollback) = tx_words(d);
+    // Take the write lock at once: a later one could fail in the middle of the changes.
+    if d == Dialect::Sqlite {
+        begin = "BEGIN IMMEDIATE";
+    }
     let mut list = vec![(begin.to_string(), Vec::new())];
     list.extend(stmts.into_iter().map(|st| (st.sql, st.params)));
     list.push((commit.to_string(), Vec::new()));
@@ -852,7 +911,10 @@ fn run_ddl(s: &mut Session, conn: ConnId, db: &str, p: &Json, statements: Vec<St
     // First a lock limit: behind another connection's open transaction DDL waits only briefly
     // (the engine removes this statement from the result again).
     let d = dialect(s, conn);
-    let mut list = vec![(ddl::lock_limit(d).to_string(), Vec::new())];
+    let mut list: Vec<(String, Vec<Value>)> = ddl::lock_limit(d)
+        .map(|sql| (sql.to_string(), Vec::new()))
+        .into_iter()
+        .collect();
     list.extend(statements.iter().map(|sql| (sql.clone(), Vec::new())));
     // SQL Server: the limit would stay for the whole session; lift it again, also after an error.
     let reset = ddl::lock_reset(d).map(str::to_string);
@@ -863,8 +925,38 @@ fn run_ddl(s: &mut Session, conn: ConnId, db: &str, p: &Json, statements: Vec<St
     Ok(json!({ "request": id, "statements": statements }))
 }
 
-fn problems_or_err(design: &TableDesign) -> Result<()> {
-    let list = ddl::problems(design);
+/// SQLite: a schema change the driver runs as one guarded step (preview, confirmation and
+/// result like [`run_ddl`]).
+fn run_change(
+    s: &mut Session,
+    conn: ConnId,
+    db: &str,
+    p: &Json,
+    change: SchemaChange,
+    statements: Vec<String>,
+    always: bool,
+) -> Result<Json> {
+    if opt_bool(p, "preview", false) {
+        return Ok(json!({ "statements": statements }));
+    }
+    if statements.is_empty() {
+        return err(tr("No changes"));
+    }
+    confirm(s, conn, p, always)?;
+    let kind = ReqKind::Execute {
+        db: db.to_string(),
+        purpose: Purpose::Ddl,
+    };
+    let job = Job::Change {
+        change,
+        statements: statements.clone(),
+    };
+    let id = s.submit_to(conn, 0, kind, job)?;
+    Ok(json!({ "request": id, "statements": statements }))
+}
+
+fn problems_or_err(design: &TableDesign, d: Dialect) -> Result<()> {
+    let list = ddl::problems(design, d);
     if list.is_empty() {
         Ok(())
     } else {
@@ -877,30 +969,54 @@ fn table_alter(s: &mut Session, p: &Json) -> Result<Json> {
     let old = described(s, conn, &path(p)?)?;
     let design = design_param(p)?;
     let d = dialect(s, conn);
-    let mut found = ddl::problems(&design);
+    let mut found = ddl::problems(&design, d);
     found.extend(ddl::alter_problems(&old, &design, d));
-    let problems: Vec<String> = found.iter().map(problem_text).collect();
-    let statements = ddl::alter(&old, &design, d);
+    let mut problems: Vec<String> = found.iter().map(problem_text).collect();
+    let plan = (d == Dialect::Sqlite).then(|| dbcraft_sql::sqlite::plan(&old, &design));
+    if plan.as_ref().is_some_and(|p| p.rebuild.is_some()) && !old.rebuild_blocked.is_empty() {
+        problems.push(trf(
+            "This change needs the table rebuilt, which is not safe here: {why}",
+            &[("why", &old.rebuild_blocked)],
+        ));
+    }
+    let statements = match &plan {
+        Some(p) => p.statements.clone(),
+        None => ddl::alter(&old, &design, d),
+    };
     // Removing columns deletes data: confirmed like dropping a table.
     let dropped = ddl::dropped_columns(&old, &design);
     if opt_bool(p, "preview", false) {
-        return Ok(json!({ "statements": statements, "problems": problems, "dropped": dropped }));
+        let rebuild = plan.as_ref().is_some_and(|p| p.rebuild.is_some());
+        return Ok(json!({
+            "statements": statements, "problems": problems, "dropped": dropped, "rebuild": rebuild,
+        }));
     }
     if !problems.is_empty() {
         return err(problems.join("\n"));
     }
-    run_ddl(s, conn, &old.path.db, p, statements, !dropped.is_empty())
+    match plan {
+        Some(plan) => {
+            let db = old.path.db.clone();
+            let change = SchemaChange::Alter {
+                expected: Box::new(old),
+                plan,
+            };
+            run_change(s, conn, &db, p, change, statements, !dropped.is_empty())
+        }
+        None => run_ddl(s, conn, &old.path.db, p, statements, !dropped.is_empty()),
+    }
 }
 
 fn table_create(s: &mut Session, p: &Json) -> Result<Json> {
     let conn = req_conn(s, p)?;
     let design = design_param(p)?;
-    let problems: Vec<String> = ddl::problems(&design).iter().map(problem_text).collect();
+    let d = dialect(s, conn);
+    let problems: Vec<String> = ddl::problems(&design, d).iter().map(problem_text).collect();
     let statements = ddl::create_design(&design, dialect(s, conn));
     if opt_bool(p, "preview", false) {
         return Ok(json!({ "statements": statements, "problems": problems }));
     }
-    problems_or_err(&design)?;
+    problems_or_err(&design, d)?;
     run_ddl(s, conn, &design.path.db, p, statements, false)
 }
 
@@ -918,15 +1034,47 @@ fn table_rename(s: &mut Session, p: &Json) -> Result<Json> {
 fn table_truncate(s: &mut Session, p: &Json) -> Result<Json> {
     let conn = req_conn(s, p)?;
     let path = path(p)?;
-    let sql = ddl::truncate_table(&path, dialect(s, conn));
-    run_ddl(s, conn, &path.db, p, vec![sql], true)
+    let d = dialect(s, conn);
+    let sql = ddl::truncate_table(&path, d);
+    remove(s, conn, &path, p, d, sql, true)
 }
 
 fn table_drop(s: &mut Session, p: &Json) -> Result<Json> {
     let conn = req_conn(s, p)?;
     let path = path(p)?;
-    let sql = ddl::drop_table(&path, dialect(s, conn));
-    run_ddl(s, conn, &path.db, p, vec![sql], true)
+    let d = dialect(s, conn);
+    let sql = ddl::drop_table(&path, d);
+    remove(s, conn, &path, p, d, sql, false)
+}
+
+/// Drop or empty a table. SQLite would delete rows of referencing tables along: its driver
+/// refuses then.
+fn remove(
+    s: &mut Session,
+    conn: ConnId,
+    path: &ObjectPath,
+    p: &Json,
+    d: Dialect,
+    sql: String,
+    keep_table: bool,
+) -> Result<Json> {
+    if d != Dialect::Sqlite {
+        return run_ddl(s, conn, &path.db, p, vec![sql], true);
+    }
+    let change = SchemaChange::Remove {
+        table: path.table.clone(),
+        keep_table,
+    };
+    run_change(s, conn, &path.db, p, change, vec![sql], true)
+}
+
+fn one_database(d: Dialect) -> Result<()> {
+    if d == Dialect::Sqlite {
+        return err(tr(
+            "A SQLite connection is one file: it has no databases to create or drop",
+        ));
+    }
+    Ok(())
 }
 
 fn db_name(p: &Json) -> Result<&str> {
@@ -939,6 +1087,7 @@ fn db_name(p: &Json) -> Result<&str> {
 
 fn db_create(s: &mut Session, p: &Json) -> Result<Json> {
     let conn = req_conn(s, p)?;
+    one_database(dialect(s, conn))?;
     let sql = ddl::create_database(
         db_name(p)?,
         opt_str(p, "charset"),
@@ -951,11 +1100,12 @@ fn db_create(s: &mut Session, p: &Json) -> Result<Json> {
 fn db_drop(s: &mut Session, p: &Json) -> Result<Json> {
     let conn = req_conn(s, p)?;
     let d = dialect(s, conn);
+    one_database(d)?;
     let sql = ddl::drop_database(db_name(p)?, d);
     // SQL Server refuses to drop the database the connection is in: step out first.
     let from = match d {
         Dialect::MsSql => "master",
-        Dialect::MySql => "",
+        Dialect::MySql | Dialect::Sqlite => "",
     };
     run_ddl(s, conn, from, p, vec![sql], true)
 }
@@ -1027,6 +1177,7 @@ fn query_run(s: &mut Session, p: &Json) -> Result<Json> {
         if opt_bool(p, "explain", false) {
             match d {
                 Dialect::MySql => list.push((format!("EXPLAIN {st}"), Vec::new())),
+                Dialect::Sqlite => list.push((format!("EXPLAIN QUERY PLAN {st}"), Vec::new())),
                 Dialect::MsSql => {
                     list.push(("SET SHOWPLAN_ALL ON".into(), Vec::new()));
                     list.push((st, Vec::new()));
@@ -1324,6 +1475,27 @@ fn delimiter(p: &Json) -> Result<char> {
     }
 }
 
+/// Writing a file over an SQLite database (or its journal) in use would destroy it.
+fn not_a_database(s: &Session, target: &std::path::Path) -> Result<()> {
+    let real = |p: &std::path::Path| {
+        // The target may not exist yet: resolve its folder.
+        p.canonicalize().ok().or_else(|| {
+            let folder = p.parent()?.canonicalize().ok()?;
+            Some(folder.join(p.file_name()?))
+        })
+    };
+    let Some(target) = real(target) else { return Ok(()) };
+    for c in s.conns.iter().filter(|c| c.kind == DbKind::Sqlite) {
+        let taken = ["", "-wal", "-shm", "-journal"]
+            .iter()
+            .any(|end| real(std::path::Path::new(&format!("{}{end}", c.file))) == Some(target.clone()));
+        if taken {
+            return err(trf("This file is the database of {name}", &[("name", &c.name)]));
+        }
+    }
+    Ok(())
+}
+
 fn export_run(s: &mut Session, p: &Json) -> Result<Json> {
     use crate::export::{ExportSpec, FileFormat, Source};
     let conn = req_conn(s, p)?;
@@ -1334,6 +1506,7 @@ fn export_run(s: &mut Session, p: &Json) -> Result<Json> {
         // The caller asks the user, then sends overwrite: true.
         return Ok(json!({ "exists": true, "path": file.display().to_string() }));
     }
+    not_a_database(s, &file)?;
     crate::export::check_path(&file, overwrite).map_err(EngineError)?;
     let format = match req_str(p, "format")? {
         "csv" => FileFormat::Csv {
@@ -1418,6 +1591,7 @@ fn dump_run(s: &mut Session, p: &Json) -> Result<Json> {
     if file.exists() && !overwrite && !file.is_dir() {
         return Ok(json!({ "exists": true, "path": file.display().to_string() }));
     }
+    not_a_database(s, &file)?;
     crate::export::check_path(&file, overwrite).map_err(EngineError)?;
     let db = req_str(p, "db")?.trim().to_string();
     if db.is_empty() {
@@ -1515,6 +1689,7 @@ fn blob_save(s: &mut Session, p: &Json) -> Result<Json> {
     if file.exists() && !spec.overwrite && !file.is_dir() {
         return Ok(json!({ "exists": true, "path": file.display().to_string() }));
     }
+    not_a_database(s, &file)?;
     crate::export::check_path(&file, spec.overwrite).map_err(EngineError)?;
     let id = s.start_job(
         conn,
@@ -1548,7 +1723,7 @@ fn blob_load(s: &mut Session, p: &Json) -> Result<Json> {
     let size = std::fs::metadata(&spec.path).map(|m| m.len()).unwrap_or(0);
     let preview = crate::blob::preview(&spec, size);
     if opt_bool(p, "preview", false) {
-        crate::blob::file_value(&spec.path, &spec.ty).map_err(EngineError)?;
+        crate::blob::file_value(&spec.path, &spec.ty, dialect(s, conn)).map_err(EngineError)?;
         return Ok(json!({ "statement": preview, "size": size }));
     }
     if s.conn(conn).is_some_and(|c| c.production) && !opt_bool(p, "confirmed", false) {

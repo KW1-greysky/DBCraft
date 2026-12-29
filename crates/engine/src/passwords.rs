@@ -15,6 +15,8 @@ pub(crate) fn account(c: &ConnConfig) -> String {
         dbcraft_core::DbKind::MySql => "mysql",
         dbcraft_core::DbKind::MariaDb => "mariadb",
         dbcraft_core::DbKind::MsSql => "mssql",
+        // Has no password; the file keeps the account unique anyway.
+        dbcraft_core::DbKind::Sqlite => return format!("sqlite://{}", c.file),
     };
     format!("{kind}://{}@{}:{}", c.user.trim(), c.host.trim(), c.port)
 }

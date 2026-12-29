@@ -32,6 +32,8 @@ mod tests_import;
 mod tests_jobs;
 #[cfg(test)]
 mod tests_sqlfile;
+#[cfg(test)]
+mod tests_sqlite;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -407,11 +409,12 @@ impl Session {
         if matches!(self.conn_state(id), ConnState::Open(_) | ConnState::Connecting) {
             return Ok(());
         }
-        self.log(
-            id,
-            LogKind::Info,
-            format!("Connecting to {}:{} as {}", cfg.host, cfg.port, cfg.user),
-        );
+        let target = if cfg.kind == dbcraft_core::DbKind::Sqlite {
+            format!("Opening {}", cfg.file)
+        } else {
+            format!("Connecting to {}:{} as {}", cfg.host, cfg.port, cfg.user)
+        };
+        self.log(id, LogKind::Info, target);
         let secrets = self.secret(&cfg).and_then(|s| self.ssh_access(&cfg).map(|a| (s, a)));
         let (secret, ssh) = match secrets {
             Ok(s) => s,
@@ -532,6 +535,18 @@ impl Session {
         self.events.push(Event::Notice(msg));
     }
 
+    /// The transaction of a session ended on its own. A later job may already have begun the
+    /// next one, then nothing changes.
+    fn tx_ended(&mut self, conn: ConnId, session: SessionId, after: u64) {
+        let later = self
+            .requests
+            .values()
+            .any(|r| r.conn == conn && r.session == session && r.id > after && r.state == ReqState::Pending);
+        if !later {
+            self.open_tx.insert((conn, session), false);
+        }
+    }
+
     /// Close and open again (manual "Reconnect"). Refused while a transaction is open: it would
     /// be rolled back without asking.
     pub(crate) fn reconnect(&mut self, id: ConnId) -> Result<()> {
@@ -607,7 +622,7 @@ impl Session {
     /// Password for a connection: none for demo connections, else the one typed in this
     /// session or the saved one. `Err` = the event that asks the user.
     fn secret(&mut self, cfg: &ConnConfig) -> std::result::Result<Option<String>, Event> {
-        if cfg.demo.is_some() {
+        if cfg.demo.is_some() || cfg.kind == dbcraft_core::DbKind::Sqlite {
             return Ok(None);
         }
         if let Some(p) = self.session_passwords.get(&cfg.id) {
@@ -904,6 +919,7 @@ impl Session {
                     ),
                     Answer::ConnectFailed(e) => failed = Some(e.message),
                     Answer::Reconnected { info, tx_lost } => self.reconnected(key.0, key.1, &info, tx_lost),
+                    Answer::TxEnded { after } => self.tx_ended(key.0, key.1, after),
                     other => self.answer(key.0, req, other),
                 }
             }
@@ -979,6 +995,10 @@ impl Session {
             Answer::Reconnected { info, tx_lost } => {
                 self.reconnected(conn, 0, &info, tx_lost);
                 self.state.insert(conn, ConnState::Open(info));
+                return;
+            }
+            Answer::TxEnded { after } => {
+                self.tx_ended(conn, 0, after);
                 return;
             }
             Answer::Databases(v) => Reply::Databases(v),

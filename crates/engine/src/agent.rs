@@ -67,10 +67,7 @@ fn required<'a>(args: &'a Json, key: &str) -> Result<&'a str, String> {
 }
 
 fn dialect(c: &ConnConfig) -> Dialect {
-    match c.kind {
-        DbKind::MsSql => Dialect::MsSql,
-        DbKind::MySql | DbKind::MariaDb => Dialect::MySql,
-    }
+    c.kind.into()
 }
 
 fn database(c: &ConnConfig, args: &Json) -> Result<String, String> {
@@ -87,7 +84,7 @@ fn database(c: &ConnConfig, args: &Json) -> Result<String, String> {
 fn object_path(c: &ConnConfig, args: &Json) -> Result<ObjectPath, String> {
     let db = database(c, args)?;
     let schema = match (dialect(c), arg(args, "schema")) {
-        (Dialect::MySql, _) => "",
+        (Dialect::MySql | Dialect::Sqlite, _) => "",
         (Dialect::MsSql, "") => "dbo",
         (Dialect::MsSql, s) => s,
     };
@@ -175,11 +172,14 @@ fn read(
             }
             // SQL Server has no read-only transaction; the rollback is only a safety net.
             Dialect::MsSql => plain(conn, "BEGIN TRANSACTION")?,
+            // The file is open read only; this gives one snapshot.
+            Dialect::Sqlite => plain(conn, "BEGIN")?,
         }
     }
     let result = match (plan, d) {
         (false, _) => conn.execute_single(db, statement, &limits, cancel),
         (true, Dialect::MySql) => conn.execute_single(db, &format!("EXPLAIN {statement}"), &limits, cancel),
+        (true, Dialect::Sqlite) => conn.execute_single(db, &format!("EXPLAIN QUERY PLAN {statement}"), &limits, cancel),
         (true, Dialect::MsSql) => {
             plain(conn, "SET SHOWPLAN_ALL ON")?;
             let r = conn.execute_single(db, statement, &limits, cancel);
@@ -191,6 +191,8 @@ fn read(
         let undo = match d {
             Dialect::MySql => "ROLLBACK",
             Dialect::MsSql => "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION",
+            // The authorizer guards agent statements only, not this one.
+            Dialect::Sqlite => "ROLLBACK",
         };
         // Not cancellable. The connection is closed after the call in any case.
         let _ = conn.execute(db, undo, &[], &limits, &CancelToken::new());
@@ -264,7 +266,7 @@ impl Agent {
         let ssh = s
             .ssh_access(&c)
             .map_err(|_| "The password vault is locked; agents need the system keychain".to_string())?;
-        dbcraft_driver::connect_with(&c, password.as_deref(), &ssh).map_err(|e| neutral(&e))
+        dbcraft_driver::connect_agent(&c, password.as_deref(), &ssh).map_err(|e| neutral(&e))
     }
 
     /// Save the password of the login agents use for a connection.
@@ -385,8 +387,16 @@ impl Agent {
                 let mut info = conn.describe(&path).map_err(|e| neutral(&e))?;
                 if tool == "describe_table" {
                     // A default value may be a secret itself.
+                    let hides = info.columns.iter().any(|col| c.is_redacted(&col.name));
                     for col in info.columns.iter_mut().filter(|col| c.is_redacted(&col.name)) {
                         col.default = String::new();
+                    }
+                    // Expressions may quote a secret value.
+                    if hides && dialect(&c) == Dialect::Sqlite {
+                        info.checks.clear();
+                        for col in &mut info.columns {
+                            col.generated.clear();
+                        }
                     }
                     return serde_json::to_value(&info).map_err(|e| e.to_string());
                 }
@@ -401,7 +411,7 @@ impl Agent {
                 // The database is selected on the connection, as in the data tab.
                 let table = table_name(&path, d);
                 let sql = match d {
-                    Dialect::MySql => format!("SELECT {columns} FROM {table} LIMIT {limit}"),
+                    Dialect::MySql | Dialect::Sqlite => format!("SELECT {columns} FROM {table} LIMIT {limit}"),
                     Dialect::MsSql => format!("SELECT TOP ({limit}) {columns} FROM {table}"),
                 };
                 let rs = read(conn.as_mut(), &c, &path.db, &sql, false, cancel)?;

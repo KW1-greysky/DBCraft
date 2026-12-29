@@ -222,7 +222,7 @@ fn column(r: &mut Reader, out: &mut ParsedTable) -> Option<()> {
     if r.peek() == "(" {
         r.parens()?;
     }
-    while !r.done() && r.peek() != "," {
+    while !matches!(r.peek(), "" | "," | ")") {
         let constraint = if r.eat("CONSTRAINT") { Some(r.name()?) } else { None };
         if r.eat("CHECK") {
             let expr = r.parens()?.to_string();
@@ -257,7 +257,7 @@ fn column(r: &mut Reader, out: &mut ParsedTable) -> Option<()> {
                 r.parens()?;
             } else {
                 let _ = r.eat("+") || r.eat("-");
-                if r.done() || r.peek() == "," {
+                if matches!(r.peek(), "" | "," | ")") {
                     return None;
                 }
                 r.take();
@@ -837,6 +837,16 @@ mod tests {
         assert_eq!(p.generated, [("total".to_string(), "id * 2".to_string(), true)]);
         assert_eq!(p.checks.len(), 2);
         assert_eq!(p.checks[1].name, "positive");
+
+        // The last item may be a plain column.
+        for sql in [
+            "CREATE TABLE t (a)",
+            "CREATE TABLE t (a int, b TEXT)",
+            "CREATE TABLE t (a, b text NOT NULL DEFAULT 'x');",
+            "CREATE TABLE \"t\" (\"a\" INTEGER PRIMARY KEY)",
+        ] {
+            assert_eq!(parse_table(sql).blocked, "", "{sql}");
+        }
 
         for sql in [
             "CREATE TABLE t (a) WITHOUT ROWID",

@@ -44,6 +44,7 @@ const MSSQL_MAX_ROWS: usize = 1000;
 const MSSQL_MAX_PARAMS: usize = 2000;
 /// MySQL: placeholders in one prepared statement.
 const MYSQL_MAX_PARAMS: usize = 65_535;
+const SQLITE_MAX_PARAMS: usize = 32_766;
 /// Bytes of values in one INSERT (MySQL: also at most half of `max_allowed_packet`).
 const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LOG_ENTRIES: usize = 10_000;
@@ -98,6 +99,25 @@ pub enum Kind {
     Binary,
     Bit,
     Other,
+    /// SQLite number column: it would take any text.
+    Number,
+}
+
+/// SQLite column types by their affinity; declared date types stay as they are.
+pub fn sqlite_kind(ty: &str) -> Kind {
+    let t = ty.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
+    if has(&["bool"]) {
+        Kind::Bit
+    } else if has(&["int", "real", "floa", "doub", "numeric", "decimal"]) && !has(&["point"]) {
+        Kind::Number
+    } else if has(&["char", "clob", "text"]) {
+        Kind::Text
+    } else if has(&["blob"]) {
+        Kind::Binary
+    } else {
+        Kind::Other
+    }
 }
 
 pub fn kind(ty: &str) -> Kind {
@@ -151,7 +171,7 @@ pub fn value(f: &Field, k: Kind, empty_is_null: bool) -> Value {
                 Value::Text(f.text.clone())
             }
         }
-        Kind::Text | Kind::Other => Value::Text(f.text.clone()),
+        Kind::Text | Kind::Other | Kind::Number => Value::Text(f.text.clone()),
     }
 }
 
@@ -339,6 +359,7 @@ impl Importer<'_> {
     fn tx_words(&self) -> (&'static str, &'static str, &'static str) {
         match self.spec.dialect {
             Dialect::MySql => ("START TRANSACTION", "COMMIT", "ROLLBACK"),
+            Dialect::Sqlite => ("BEGIN IMMEDIATE", "COMMIT", "ROLLBACK"),
             Dialect::MsSql => (
                 "BEGIN TRANSACTION",
                 "COMMIT TRANSACTION",
@@ -504,6 +525,15 @@ impl Importer<'_> {
             self.block_line = rec.line;
             self.block_rows = 0;
         }
+        // SQLite would store the text in a number column without a word.
+        let wrong = rec.fields.iter().zip(&self.targets).find(|(f, k)| {
+            let t = f.text.trim();
+            **k == Some(Kind::Number) && !t.is_empty() && !t.parse::<f64>().is_ok_and(f64::is_finite)
+        });
+        if let Some((f, _)) = wrong {
+            let shown: String = f.text.chars().take(40).collect();
+            return self.bad_row(rec.line, &trf("\"{value}\" is not a number", &[("value", &shown)]));
+        }
         let mut values = Vec::with_capacity(self.columns.len());
         for (f, k) in rec.fields.iter().zip(&self.targets) {
             if let Some(k) = k {
@@ -543,7 +573,15 @@ impl Importer<'_> {
         }
         self.targets = map
             .iter()
-            .map(|m| m.and_then(|i| t.columns.get(i)).map(|c| kind(&c.ty)))
+            .map(|m| {
+                m.and_then(|i| t.columns.get(i)).map(|c| {
+                    if d == Dialect::Sqlite {
+                        sqlite_kind(&c.ty)
+                    } else {
+                        kind(&c.ty)
+                    }
+                })
+            })
             .collect();
         self.columns = map
             .iter()
@@ -556,6 +594,10 @@ impl Importer<'_> {
             ExecError::Failed(e) => Stop(e),
         };
         match d {
+            Dialect::Sqlite => {
+                self.rows_per_stmt = (BLOCK_ROWS as usize).min(SQLITE_MAX_PARAMS / n).max(1);
+                self.max_batch_bytes = MAX_BATCH_BYTES;
+            }
             Dialect::MsSql => {
                 self.rows_per_stmt = MSSQL_MAX_ROWS.min(MSSQL_MAX_PARAMS / n).max(1);
                 self.max_batch_bytes = MAX_BATCH_BYTES;

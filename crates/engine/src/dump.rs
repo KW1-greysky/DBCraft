@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use dbcraft_core::{Limits, ObjectPath, Outcome, TableInfo, Value};
 use dbcraft_driver::{Connection, DriverError, ErrorKind, RowSink};
 use dbcraft_i18n::trf;
+use dbcraft_sql::ddl::string_literal;
 use dbcraft_sql::dump::{comment, delimited, order_views, strip_definer};
 use dbcraft_sql::export::{Encoder, Format};
 use dbcraft_sql::{Dialect, ddl, generate, quote_ident};
@@ -97,6 +98,8 @@ impl Dumper<'_> {
         match self.d() {
             Dialect::MySql if s.ends_with(';') => self.w(&format!("{s}\n")),
             Dialect::MySql => self.w(&format!("{s};\n")),
+            Dialect::Sqlite if s.ends_with(';') => self.w(&format!("{s}\n")),
+            Dialect::Sqlite => self.w(&format!("{s};\n")),
             Dialect::MsSql => self.w(&format!("{s}\nGO\n")),
         }
     }
@@ -135,6 +138,12 @@ impl Dumper<'_> {
     /// Start a snapshot. `None` = consistent; else why not (written into the file head).
     fn snapshot(&mut self) -> Option<String> {
         match self.d() {
+            // The snapshot begins with the first read.
+            Dialect::Sqlite => self
+                .exec("BEGIN")
+                .and_then(|()| self.exec("SELECT count(*) FROM main.sqlite_schema"))
+                .err()
+                .map(|e| format!("no consistent snapshot: {e}")),
             Dialect::MySql => {
                 // TIMESTAMP values in UTC; the file sets the same zone for the restore.
                 if let Err(e) = self.exec("SET time_zone = '+00:00'") {
@@ -170,7 +179,7 @@ impl Dumper<'_> {
 
     fn end_snapshot(&mut self) {
         let sql = match self.d() {
-            Dialect::MySql => "COMMIT",
+            Dialect::MySql | Dialect::Sqlite => "COMMIT",
             Dialect::MsSql => "IF @@TRANCOUNT > 0 COMMIT",
         };
         let _ = self.exec(sql);
@@ -205,6 +214,7 @@ impl Dumper<'_> {
             Some(n) => format!("Snapshot: {n}\n"),
         });
         h.push_str(match d {
+            Dialect::Sqlite => "",
             Dialect::MySql => {
                 "Not included: users, rights, definers (objects belong to whoever restores), events, CREATE DATABASE.\n\
                  TIMESTAMP values are in UTC (time_zone '+00:00').\n"
@@ -225,12 +235,17 @@ impl Dumper<'_> {
                  SET @OLD_SQL_MODE = @@SQL_MODE, SQL_MODE = 'NO_AUTO_VALUE_ON_ZERO';\n\n"
             }
             Dialect::MsSql => "SET NOCOUNT ON;\nGO\n\n",
+            // Off, or restoring a table would delete the rows that reference it.
+            Dialect::Sqlite => "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n\n",
         });
         self.w(&s)
     }
 
     fn footer(&mut self) -> Result<(), String> {
         let mut s = String::from("\n");
+        if self.d() == Dialect::Sqlite {
+            s.push_str("COMMIT;\nPRAGMA foreign_keys=ON;\n");
+        }
         if self.d() == Dialect::MySql {
             s.push_str(
                 "SET SQL_MODE = @OLD_SQL_MODE;\n\
@@ -339,6 +354,102 @@ impl Dumper<'_> {
                         self.w("\n")?;
                     }
                     Err(e) => self.miss(format!("trigger {name}: {e}"))?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---- SQLite -----------------------------------------------------------------------------
+
+    /// Definitions word for word as the file keeps them; tables and rows first, then indexes,
+    /// views and triggers (which would otherwise fire while the rows go in).
+    fn sqlite(&mut self) -> Result<(), String> {
+        let spec = self.spec;
+        let objects = self.conn.objects(&spec.db, "").map_err(|e| e.message)?;
+        let tables = pick_tables(&objects.tables, &spec.tables)?;
+        let whole = spec.tables.is_empty();
+        let schema: Vec<[String; 4]> = self
+            .rows(
+                "SELECT type, name, tbl_name, sql FROM main.sqlite_schema WHERE sql IS NOT NULL ORDER BY rowid",
+                &[],
+            )?
+            .iter()
+            .map(|r| [0, 1, 2, 3].map(|i| r.get(i).and_then(text_of).unwrap_or_default()))
+            .collect();
+        let definition = |name: &str| {
+            schema
+                .iter()
+                .find(|o| o[0] == "table" && o[1] == name)
+                .map(|o| o[3].clone())
+        };
+        if spec.structure {
+            for t in &tables {
+                self.ctx.update(|p| p.step = t.clone());
+                if spec.drop {
+                    self.stmt(&format!("DROP TABLE IF EXISTS {}", self.local("", t)))?;
+                }
+                match definition(t) {
+                    Some(sql) => self.stmt(&sql)?,
+                    None => self.miss(format!("table {t}: no definition"))?,
+                }
+                self.w("\n")?;
+            }
+        }
+        if spec.data {
+            for t in &tables {
+                let sql = definition(t).unwrap_or_default().to_ascii_lowercase().replace(' ', "");
+                // A full-text index over other data has no rows of its own to copy.
+                if sql.starts_with("createvirtualtable") && sql.contains("content=") {
+                    self.miss(format!("data of {t}: the index keeps no copy of its own, rebuild it"))?;
+                    continue;
+                }
+                self.data("", t)?;
+            }
+        }
+        // Ids that were deleted must not be handed out again after a restore.
+        if spec.structure
+            && spec.data
+            && schema
+                .iter()
+                .any(|o| o[3].to_ascii_uppercase().contains("AUTOINCREMENT"))
+        {
+            let rows = self.rows("SELECT name, seq FROM main.sqlite_sequence", &[])?;
+            for r in rows {
+                let name = r.first().and_then(text_of).unwrap_or_default();
+                if let (true, Some(Value::Int(seq))) = (tables.contains(&name), r.get(1)) {
+                    let name = string_literal(&name, Dialect::Sqlite);
+                    self.stmt(&format!("DELETE FROM sqlite_sequence WHERE name = {name}"))?;
+                    self.stmt(&format!(
+                        "INSERT INTO sqlite_sequence (name, seq) VALUES ({name}, {seq})"
+                    ))?;
+                }
+            }
+        }
+        if spec.structure {
+            for kind in ["index", "view", "trigger"] {
+                for [ty, name, table, sql] in &schema {
+                    let wanted = whole || (kind != "view" && tables.contains(table));
+                    if ty != kind || !wanted {
+                        continue;
+                    }
+                    if spec.drop && kind != "index" {
+                        let object = self.local("", name);
+                        self.stmt(&format!("DROP {} IF EXISTS {object}", kind.to_ascii_uppercase()))?;
+                    }
+                    self.stmt(sql)?;
+                    self.w("\n")?;
+                }
+            }
+        }
+        // Many programs keep their schema version here.
+        if spec.structure && whole {
+            for pragma in ["user_version", "application_id"] {
+                let value = self.rows(&format!("PRAGMA {pragma}"), &[])?;
+                if let Some(Value::Int(v)) = value.first().and_then(|r| r.first())
+                    && *v != 0
+                {
+                    self.stmt(&format!("PRAGMA {pragma} = {v}"))?;
                 }
             }
         }
@@ -615,6 +726,7 @@ fn run(conn: &mut dyn Connection, ctx: &JobCtx, spec: &DumpSpec) -> Result<Finis
     match spec.dialect {
         Dialect::MySql => dm.mysql()?,
         Dialect::MsSql => dm.mssql()?,
+        Dialect::Sqlite => dm.sqlite()?,
     }
     dm.end_snapshot();
     dm.footer()?;

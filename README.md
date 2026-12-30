@@ -102,6 +102,21 @@ MySQL/MariaDB or SQL Server, and bring the target up to the source.
 - Not compared: views, routines, triggers, column order, table engine and character set. A renamed column
   shows as one removed and one added. New MySQL tables get utf8mb4. SQLite is not supported yet.
 
+### Compare data
+File → **Compare data…**: compare the rows of two MySQL/MariaDB or two SQL Server databases and bring
+them into the target.
+
+- Per table: insert new rows, update changed ones, delete rows only the target has. Deletions are never
+  ticked for you. Columns that may differ can be left out. Rows are shown before anything runs.
+- Rows are matched by primary key or a unique NOT NULL index; tables need the same columns on both sides.
+- New and changed rows are written first (referenced tables first), deletions last. Each table and step is
+  one transaction: the table is locked and read again, and nothing is saved if the changes are no longer the
+  ones you saw. The first error stops everything.
+- A deletion never cascades: it stops if other rows still belong to the row.
+- Not copied safely, so left out and marked: `xml`, geometry, `sql_variant` and similar types. Tables with
+  data masking, row-level security, `INSTEAD OF` triggers or without InnoDB are not written.
+- Triggers of the target run. Foreign keys or triggers the login cannot see are not taken into account.
+
 ### ER diagram
 Right-click a database or schema → **ER diagram**: every table with its columns and keys, foreign keys
 as lines. Referenced tables are placed to the left; drag boxes, scroll, and zoom with Ctrl/⌘ + wheel or

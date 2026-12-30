@@ -44,15 +44,25 @@ pub enum Reason {
     Engine(String),
     /// SQL Server: a trigger replaces writes to the target.
     InsteadOfTrigger,
+    /// SQL Server: data masking or row-level security hides what is really there.
+    Restricted,
     /// Reading it failed; the message may name values and stays in the window.
     Failed(String),
 }
 
-/// An example row: per column the target's and the source's value (`None`: the row is not there).
+/// One column of an example row (`None`: the row is not there on that side).
+#[derive(Clone, Debug, Default)]
+pub struct Cell {
+    pub target: Option<String>,
+    pub source: Option<String>,
+    pub changed: bool,
+}
+
+/// An example row.
 #[derive(Clone, Debug)]
 pub struct Sample {
     pub kind: usize,
-    pub cells: Vec<(Option<String>, Option<String>)>,
+    pub cells: Vec<Cell>,
     /// The statement that would be run, with values written out.
     pub sql: String,
 }
@@ -94,6 +104,8 @@ pub struct Comparison {
     pub source: (ConnId, String),
     pub target: (ConnId, String),
     pub dialect: Dialect,
+    /// Where source and target were when compared: a changed connection is not written to.
+    pub endpoints: [String; 2],
     /// Columns left out, per table title.
     pub ignored: HashMap<String, Vec<String>>,
     pub tables: Vec<TableResult>,
@@ -113,10 +125,17 @@ pub struct SyncReport {
     pub changed: [u64; 3],
     /// Table and what went wrong.
     pub failed: Option<(String, String)>,
+    /// Everything chosen was applied.
+    pub finished: bool,
 }
 
 pub type CompareSlot = Arc<Mutex<Option<Arc<Comparison>>>>;
 pub type SyncSlot = Arc<Mutex<SyncReport>>;
+
+/// Where a connection leads.
+pub(crate) fn endpoint(c: &ConnConfig) -> String {
+    format!("{:?}|{}|{}|{}|{:?}", c.kind, c.host, c.port, c.user, c.ssh)
+}
 
 /// How to reach the source from inside a job.
 pub(crate) struct Login {
@@ -168,10 +187,24 @@ fn text(row: &[Value], i: usize) -> String {
     }
 }
 
-/// Settings both connections need so that equal rows read equally.
+/// Settings both connections need: equal rows read equally, and nobody waits for ever for a
+/// lock while the target is locked.
 fn reading(conn: &mut dyn Connection, db: &str, d: Dialect) -> Result<(), String> {
-    if d == Dialect::MySql {
-        exec(conn, db, "SET SESSION time_zone = '+00:00'", &[], &CancelToken::new())?;
+    let list: &[&str] = match d {
+        Dialect::MySql => &[
+            "SET SESSION time_zone = '+00:00'",
+            "SET SESSION lock_wait_timeout = 8",
+            "SET SESSION innodb_lock_wait_timeout = 8",
+            // Server-wide settings must not cut the rows or switch off the keys.
+            "SET SESSION sql_select_limit = DEFAULT",
+            "SET SESSION foreign_key_checks = 1",
+        ],
+        // Dates are sent as `yyyy-mm-dd`; a German login would read day and month swapped.
+        Dialect::MsSql => &["SET DATEFORMAT ymd", "SET LOCK_TIMEOUT 8000"],
+        Dialect::Sqlite => &[],
+    };
+    for sql in list {
+        exec(conn, db, sql, &[], &CancelToken::new())?;
     }
     Ok(())
 }
@@ -182,11 +215,8 @@ fn writing(conn: &mut dyn Connection, db: &str, d: Dialect) -> Result<(), String
         Dialect::MySql => &[
             "SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO,ALLOW_INVALID_DATES'",
             "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
-            "SET SESSION lock_wait_timeout = 8",
-            "SET SESSION innodb_lock_wait_timeout = 8",
         ],
-        // Dates are sent as `yyyy-mm-dd`; a German login would read day and month swapped.
-        Dialect::MsSql => &["SET DATEFORMAT ymd", "SET XACT_ABORT ON", "SET LOCK_TIMEOUT 8000"],
+        Dialect::MsSql => &["SET XACT_ABORT ON"],
         Dialect::Sqlite => &[],
     };
     for sql in list {
@@ -281,6 +311,25 @@ fn references(conn: &mut dyn Connection, db: &str, d: Dialect) -> Result<Vec<Ref
             on_update: text(&r, 8),
         });
         last = Some(id);
+    }
+    Ok(out)
+}
+
+/// SQL Server: tables whose rows this login does not see as they are (masked values would be
+/// written as real ones, hidden rows would look deletable).
+fn restricted(conn: &mut dyn Connection, db: &str, d: Dialect) -> Result<HashMap<String, Reason>, String> {
+    let mut out = HashMap::new();
+    if d != Dialect::MsSql {
+        return Ok(out);
+    }
+    let sql = "SELECT SCHEMA_NAME(t.schema_id), t.name FROM sys.masked_columns m \
+               JOIN sys.tables t ON t.object_id = m.object_id \
+               WHERE m.is_masked = 1 AND ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'UNMASK'), 0) = 0 \
+               UNION SELECT SCHEMA_NAME(t.schema_id), t.name FROM sys.security_predicates p \
+               JOIN sys.security_policies s ON s.object_id = p.object_id \
+               JOIN sys.tables t ON t.object_id = p.target_object_id WHERE s.is_enabled = 1";
+    for r in query(conn, db, sql, &[])? {
+        out.insert(title(&text(&r, 0), &text(&r, 1)), Reason::Restricted);
     }
     Ok(out)
 }
@@ -594,7 +643,11 @@ struct Paths {
 }
 
 fn shown(v: &Value) -> String {
-    let s = v.display();
+    let s = match v {
+        // Not to be mistaken for no value.
+        Value::Text(s) if s == "NULL" => "'NULL'".to_string(),
+        v => v.display(),
+    };
     match s.char_indices().nth(SAMPLE_CHARS) {
         Some((i, _)) => format!("{}…", s.get(..i).unwrap_or("")),
         None => s,
@@ -604,6 +657,22 @@ fn shown(v: &Value) -> String {
 struct Examples {
     insert: Vec<Vec<Value>>,
     update: Vec<Vec<Value>>,
+}
+
+#[derive(Default)]
+struct FirstRow(Vec<Value>);
+
+impl RowSink for FirstRow {
+    fn columns(&mut self, _: &[String], _: &[String]) -> dbcraft_driver::Result<()> {
+        Ok(())
+    }
+
+    fn row(&mut self, row: Vec<Value>) -> dbcraft_driver::Result<()> {
+        if self.0.is_empty() {
+            self.0 = row;
+        }
+        Ok(())
+    }
 }
 
 fn samples(
@@ -619,23 +688,44 @@ fn samples(
     for row in &examples.insert {
         out.push(Sample {
             kind: INSERT,
-            cells: row.iter().map(|v| (None, Some(shown(v)))).collect(),
+            cells: row
+                .iter()
+                .map(|v| Cell {
+                    target: None,
+                    source: Some(shown(v)),
+                    changed: false,
+                })
+                .collect(),
             sql: rows::insert(plan, &paths.target, d, row).display,
         });
     }
+    // Streamed like the source, so that equal values are written the same way.
     let mut today = |key: &[Value]| -> Result<Vec<Value>, String> {
         let (sql, params) = rows::select_row(plan, &paths.target, d, key);
-        Ok(query(target, db, &sql, &params)?.into_iter().next().unwrap_or_default())
+        let mut row = FirstRow::default();
+        target
+            .stream(db, &sql, &params, &CancelToken::new(), &mut row)
+            .map_err(|e| e.message)?;
+        Ok(row.0)
     };
     for row in &examples.update {
         let key: Vec<Value> = key_of(plan, row).cloned().collect();
         let old = today(&key)?;
         out.push(Sample {
             kind: UPDATE,
-            cells: row
+            cells: plan
+                .columns
                 .iter()
+                .zip(row)
                 .enumerate()
-                .map(|(i, v)| (old.get(i).map(shown), Some(shown(v))))
+                .map(|(i, (column, v))| Cell {
+                    target: old.get(i).map(shown),
+                    source: Some(shown(v)),
+                    changed: column.compare
+                        && old
+                            .get(i)
+                            .is_none_or(|o| encode(std::iter::once(o)) != encode(std::iter::once(v))),
+                })
                 .collect(),
             sql: rows::update(plan, &paths.target, d, row)
                 .map(|s| s.display)
@@ -646,7 +736,14 @@ fn samples(
         let old = today(key)?;
         out.push(Sample {
             kind: DELETE,
-            cells: old.iter().map(|v| (Some(shown(v)), None)).collect(),
+            cells: old
+                .iter()
+                .map(|v| Cell {
+                    target: Some(shown(v)),
+                    source: None,
+                    changed: false,
+                })
+                .collect(),
             sql: rows::delete(plan, &paths.target, d, key).display,
         });
     }
@@ -705,11 +802,14 @@ impl Setup {
         d: Dialect,
         ctx: &JobCtx,
     ) -> Result<Self, String> {
+        let mut reasons = unfit(target, to, d)?;
+        reasons.extend(restricted(target, to, d)?);
+        reasons.extend(restricted(source, from, d)?);
         Ok(Self {
             source: catalog(source, from, ctx)?,
             target: catalog(target, to, ctx)?,
             references: references(target, to, d)?,
-            unfit: unfit(target, to, d)?,
+            unfit: reasons,
         })
     }
 
@@ -740,6 +840,8 @@ pub(crate) struct CompareSpec {
     pub to: (ConnId, String),
     pub dialect: Dialect,
     pub ignored: HashMap<String, Vec<String>>,
+    /// The target's connection, to remember where it leads.
+    pub target: ConnConfig,
 }
 
 pub(crate) fn compare_work(spec: CompareSpec, slot: CompareSlot) -> Work {
@@ -781,6 +883,7 @@ pub(crate) fn compare_work(spec: CompareSpec, slot: CompareSlot) -> Work {
             source: spec.from,
             target: spec.to,
             dialect: d,
+            endpoints: [endpoint(&spec.source.cfg), endpoint(&spec.target)],
             ignored: spec.ignored,
             tables,
         };
@@ -839,9 +942,23 @@ impl Apply<'_> {
             if step == Step::Delete {
                 return Ok(());
             }
+            let required =
+                |row: &[Value], written: fn(&rows::Column) -> bool| match rows::null_violation(plan, row, written) {
+                    Some(column) => Err(trf(
+                        "The source has NULL in {column}, which the target does not allow",
+                        &[("column", column)],
+                    )),
+                    None => Ok(()),
+                };
             let st = match change {
-                Change::Insert(row) if insert => Some(rows::insert(plan, &paths.target, d, row)),
-                Change::Update(row) if update => rows::update(plan, &paths.target, d, row),
+                Change::Insert(row) if insert => {
+                    required(row, |c| c.insert || c.key)?;
+                    Some(rows::insert(plan, &paths.target, d, row))
+                }
+                Change::Update(row) if update => {
+                    required(row, |c| c.update)?;
+                    rows::update(plan, &paths.target, d, row)
+                }
                 _ => None,
             };
             if let Some(st) = st {
@@ -900,11 +1017,10 @@ impl Apply<'_> {
         }
         let done = self.transaction(expected, paths, step, take, (begin, commit, rollback));
         if let Some(sql) = &identity {
-            let off = self.run(&format!("{sql} OFF"));
-            done.and(off)
-        } else {
-            done
+            // Saved is saved: should this fail, the next table's ON fails and says so.
+            let _ = self.run(&format!("{sql} OFF"));
         }
+        done
     }
 
     fn transaction(
@@ -1044,7 +1160,13 @@ pub(crate) fn sync_work(spec: SyncSpec, slot: SyncSlot) -> Work {
                 }
             }
         }
-        let done = slot.lock().map(|r| r.changed).unwrap_or_default();
+        let done = slot
+            .lock()
+            .map(|mut r| {
+                r.finished = true;
+                r.changed
+            })
+            .unwrap_or_default();
         Ok(Finished {
             summary: trf(
                 "{i} rows inserted, {u} updated, {d} deleted",

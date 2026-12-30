@@ -55,6 +55,8 @@ pub struct Column {
     pub insert: bool,
     pub update: bool,
     pub key: bool,
+    /// Whether the target column takes NULL.
+    pub nullable: bool,
     pub note: Option<Note>,
 }
 
@@ -220,8 +222,11 @@ fn points_at(r: &Reference, t: &TableInfo) -> bool {
     r.parent_table.eq_ignore_ascii_case(&t.path.table) && r.parent_schema.eq_ignore_ascii_case(&t.path.schema)
 }
 
-fn own(r: &Reference) -> bool {
-    r.child.table.eq_ignore_ascii_case(&r.parent_table) && r.child.schema.eq_ignore_ascii_case(&r.parent_schema)
+/// A key from `t` into itself (MySQL: a child of the same name may live in another database).
+fn own(r: &Reference, t: &TableInfo) -> bool {
+    r.child.table.eq_ignore_ascii_case(&r.parent_table)
+        && r.child.schema.eq_ignore_ascii_case(&r.parent_schema)
+        && r.child.db.eq_ignore_ascii_case(&t.path.db)
 }
 
 /// `references` are the foreign keys of the target database, `ignored` the columns the user
@@ -276,14 +281,16 @@ pub fn plan(
         left_out: Vec::new(),
         identity: false,
         no_insert: false,
-        no_delete: incoming.iter().any(|r| own(r) && changes_children(&r.on_delete)),
+        no_delete: incoming
+            .iter()
+            .any(|r| own(r, target) && changes_children(&r.on_delete)),
         guards: incoming
             .iter()
-            .filter(|r| !own(r) && changes_children(&r.on_delete))
+            .filter(|r| !own(r, target) && changes_children(&r.on_delete))
             .map(|r| (*r).clone())
             .collect(),
         keep: Vec::new(),
-        self_referencing: incoming.iter().any(|r| own(r)),
+        self_referencing: incoming.iter().any(|r| own(r, target)),
     };
     for t in &target.columns {
         if computed(t) || row_version(t, d) {
@@ -318,7 +325,8 @@ pub fn plan(
             plan.left_out.push((t.name.clone(), n));
         }
         let update = note.is_none() && !is_key;
-        if !update && !is_key && !t.on_update.is_empty() {
+        // A key column, too: the server would set the time and so change the row's key.
+        if !update && !t.on_update.is_empty() {
             plan.keep.push(t.name.clone());
         }
         let read_as = match (d, base(&t.ty).as_str()) {
@@ -336,6 +344,7 @@ pub fn plan(
             insert,
             update,
             key: is_key,
+            nullable: t.nullable,
             note,
         });
     }
@@ -435,6 +444,16 @@ pub fn update(plan: &Plan, path: &ObjectPath, d: Dialect, row: &[Value]) -> Opti
     Some(st)
 }
 
+/// The first column that would receive NULL although it takes none. MySQL would silently put
+/// the time or a new number there.
+pub fn null_violation<'a>(plan: &'a Plan, row: &[Value], written: impl Fn(&Column) -> bool) -> Option<&'a str> {
+    plan.columns
+        .iter()
+        .zip(row)
+        .find(|(c, v)| written(c) && !c.nullable && v.is_null())
+        .map(|(c, _)| c.name.as_str())
+}
+
 /// `key` are the values of the key columns, in the plan's order. The statement deletes nothing
 /// while rows the server would cascade to still point at this one.
 pub fn delete(plan: &Plan, path: &ObjectPath, d: Dialect, key: &[Value]) -> Stmt {
@@ -449,9 +468,17 @@ pub fn delete(plan: &Plan, path: &ObjectPath, d: Dialect, key: &[Value]) -> Stmt
             .zip(&r.parent_columns)
             .map(|(c, p)| format!("dbc_child.{} = {table}.{}", quote_ident(c, d), quote_ident(p, d)))
             .collect();
+        // MySQL: the child may be in another database. SQL Server: without the hint a child
+        // being inserted right now would be invisible under row versioning, and cascaded away.
+        let (child, hint) = match d {
+            Dialect::MySql => (
+                format!("{}.{}", quote_ident(&r.child.db, d), quote_ident(&r.child.table, d)),
+                "",
+            ),
+            _ => (table_name(&r.child, d), " WITH (HOLDLOCK)"),
+        };
         let guard = format!(
-            " AND NOT EXISTS (SELECT 1 FROM {} AS dbc_child WHERE {})",
-            table_name(&r.child, d),
+            " AND NOT EXISTS (SELECT 1 FROM {child} AS dbc_child{hint} WHERE {})",
             on.join(" AND ")
         );
         st.sql.push_str(&guard);
@@ -581,7 +608,7 @@ mod tests {
             return;
         };
         let sql = delete(&p, &t.path, Dialect::MySql, &[Value::Int(1)]).sql;
-        assert!(sql.contains("NOT EXISTS") && sql.contains("`kid`"), "{sql}");
+        assert!(sql.contains("NOT EXISTS") && sql.contains("`a`.`kid`"), "{sql}");
         assert!(!sql.contains("`other`"), "{sql}");
         let own = [reference("t", "SET NULL")];
         assert!(plan(Some(&t), &t, &own, &[], Dialect::MySql).is_ok_and(|p| p.no_delete));

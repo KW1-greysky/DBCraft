@@ -2450,6 +2450,13 @@ impl App {
     }
 
     fn close_tab_checked(&mut self, i: usize) {
+        // A running synchronisation is stopped with its button first, not by closing the tab.
+        if let Some(Tab::DataSync(c)) = self.tabs.get_mut(i)
+            && c.sync_job.is_some()
+        {
+            c.error = Some(tr("The synchronisation is still running. Cancel it first.").into());
+            return;
+        }
         // A query tab with an open transaction asks first (commit or roll back).
         if let Some(Tab::Query(q)) = self.tabs.get(i)
             && self.s.open_tx.get(&(q.conn, q.session)).copied().unwrap_or(false)

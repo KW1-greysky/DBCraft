@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Compare data:** compare the rows of two MySQL/MariaDB or two SQL Server databases, pick per table
+  what to insert, update and delete, and apply it in transactions.
 - **Compare structure:** compare the tables of two MySQL/MariaDB or two SQL Server databases, tick the
   differences and apply the script to the target (columns, keys, indexes, foreign keys, checks, comments).
 - Table designer: index prefix lengths and directions, SQL Server included columns and index filters, and

@@ -40,6 +40,9 @@ pub struct DataSyncTab {
     pub(crate) result: Option<Arc<Comparison>>,
     /// Per table of the result: insert, update, delete.
     pub(crate) takes: Vec<[bool; 3]>,
+    /// Insert and update as the user had them, per table title: kept over a new comparison of
+    /// the same two databases. Deletions always start unticked.
+    pub(crate) chosen: HashMap<String, [Option<bool>; 2]>,
     /// Columns left out, per table title.
     pub(crate) ignored: HashMap<String, BTreeSet<String>>,
     pub(crate) sync_job: Option<JobId>,
@@ -78,7 +81,18 @@ impl DataSyncTab {
         self.takes = (0..result.tables.len())
             .map(|i| {
                 let can = diff(&result, i).map(possible).unwrap_or_default();
-                [get(&can, INSERT), get(&can, UPDATE), false]
+                let before = result
+                    .tables
+                    .get(i)
+                    .and_then(|t| self.chosen.get(&t.title()))
+                    .copied()
+                    .unwrap_or_default();
+                let [insert, update] = before;
+                [
+                    get(&can, INSERT) && insert.unwrap_or(true),
+                    get(&can, UPDATE) && update.unwrap_or(true),
+                    false,
+                ]
             })
             .collect();
         let differs = |i: usize| diff(&result, i).is_some_and(|d| d.counts != [0; 3]);
@@ -89,7 +103,21 @@ impl DataSyncTab {
         self.result = Some(result);
     }
 
+    fn remember_choices(&mut self) {
+        let Some(c) = &self.result else { return };
+        for (i, (table, take)) in c.tables.iter().zip(&self.takes).enumerate() {
+            let can = diff(c, i).map(possible).unwrap_or_default();
+            let entry = self.chosen.entry(table.title()).or_default();
+            for (slot, kind) in entry.iter_mut().zip([INSERT, UPDATE]) {
+                if get(&can, kind) {
+                    *slot = Some(get(take, kind));
+                }
+            }
+        }
+    }
+
     fn forget(&mut self) {
+        self.chosen.clear();
         self.compare_job = None;
         self.result = None;
         self.report = None;
@@ -161,6 +189,7 @@ fn reason_text(r: &Reason) -> String {
             &[("engine", e)],
         ),
         Reason::InsteadOfTrigger => tr("A trigger of the target table replaces what is written to it.").into(),
+        Reason::Restricted => tr("Data masking or row-level security hides what is really in this table.").into(),
         Reason::Failed(e) => e.clone(),
     }
 }
@@ -407,13 +436,6 @@ fn detail(ui: &mut Ui, t: &Tokens, c: &mut DataSyncTab) {
 
 fn column_choice(ui: &mut Ui, t: &Tokens, c: &mut DataSyncTab, table: &str, d: &Diff) {
     let left = c.ignored.entry(table.to_string()).or_default();
-    // Start from what the shown comparison left out.
-    if left.is_empty()
-        && let Some(result) = &c.result
-        && let Some(list) = result.ignored.get(table)
-    {
-        left.extend(list.iter().cloned());
-    }
     let choosable = |note: Option<Note>| matches!(note, None | Some(Note::Ignored));
     let columns: Vec<_> = d.plan.columns.iter().filter(|c| !c.key && choosable(c.note)).collect();
     let used = columns.iter().filter(|c| !left.contains(&c.name)).count();
@@ -447,6 +469,15 @@ fn column_choice(ui: &mut Ui, t: &Tokens, c: &mut DataSyncTab, table: &str, d: &
                 &[("column", name), ("why", note_text(*note))],
             ),
         ));
+        if *note == Note::Unsupported && get(&d.counts, INSERT) > 0 {
+            ui.label(
+                RichText::new(trf(
+                    "New rows get NULL or the default in {column}.",
+                    &[("column", name)],
+                ))
+                .color(t.warning),
+            );
+        }
     }
 }
 
@@ -462,9 +493,9 @@ fn row_grid(ui: &mut Ui, t: &Tokens, d: &Diff, kind: usize) {
                 }
                 ui.end_row();
                 for r in &rows {
-                    for (target, source) in &r.cells {
-                        let target = target.as_deref().unwrap_or("");
-                        let source = source.as_deref().unwrap_or("");
+                    for cell in &r.cells {
+                        let target = cell.target.as_deref().unwrap_or("");
+                        let source = cell.source.as_deref().unwrap_or("");
                         match kind {
                             INSERT => {
                                 ui.label(RichText::new(source).monospace());
@@ -472,7 +503,7 @@ fn row_grid(ui: &mut Ui, t: &Tokens, d: &Diff, kind: usize) {
                             DELETE => {
                                 ui.label(RichText::new(target).monospace().color(t.danger));
                             }
-                            _ if target == source => {
+                            _ if !cell.changed => {
                                 ui.label(widgets::muted(t, source).monospace());
                             }
                             // Old above new, so that wide rows stay narrow.
@@ -563,6 +594,7 @@ impl App {
             .exec("data.compare", params)
             .and_then(|r| r.get("job").and_then(serde_json::Value::as_u64));
         if let Some(Tab::DataSync(c)) = self.tabs.get_mut(index) {
+            c.remember_choices();
             c.compare_job = job;
             c.result = None;
             c.error = None;
@@ -600,11 +632,16 @@ impl App {
         };
         let state = |id: JobId| self.s.jobs.get(id).map(|j| j.state.clone());
         if let Some(id) = c.sync_job {
-            let state = state(id).unwrap_or(JobState::Cancelled);
+            let report = self.s.data_report(id).unwrap_or_default();
+            // A finished job may have been cleared from the list meanwhile.
+            let state = state(id).unwrap_or(if report.finished {
+                JobState::Done
+            } else {
+                JobState::Cancelled
+            });
             if state.is_active() {
                 return;
             }
-            let report = self.s.data_report(id).unwrap_or_default();
             if let Some(Tab::DataSync(c)) = self.tabs.get_mut(index) {
                 c.sync_job = None;
                 c.report = Some((report, state));
@@ -620,6 +657,7 @@ impl App {
             Some(s) if s.is_active() => return,
             Some(JobState::Failed(e)) => (None, Some(e)),
             Some(JobState::Done) => (self.s.data_comparison(id), None),
+            None if self.s.data_comparison(id).is_some() => (self.s.data_comparison(id), None),
             _ => (None, Some(tr("Cancelled.").to_string())),
         };
         if let Some(Tab::DataSync(c)) = self.tabs.get_mut(index) {
@@ -787,7 +825,7 @@ impl App {
         header(ui, t, Icon::Query, t.accent, tr("SQL (examples)"));
         ui.label(widgets::muted(
             t,
-            tr("The first statements of each kind. Large comparisons are not listed in full."),
+            tr("The first statements of each kind, for reading: what runs has its values as parameters."),
         ));
         ui.add_space(6.0);
         ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
@@ -821,6 +859,44 @@ impl App {
             &trf("Change {target}?", &[("target", &target)]),
         );
         ui.label(summary(inserts, updates, deletes, tables));
+        let mut lines = Vec::new();
+        let mut defaults = Vec::new();
+        if let Some(result) = &c.result {
+            for (i, table) in result.tables.iter().enumerate() {
+                let [new, changed, gone] = KINDS.map(|k| c.picked(i, k));
+                if new + changed + gone == 0 {
+                    continue;
+                }
+                lines.push(format!(
+                    "{}:  +{}  ~{}  −{}",
+                    table.title(),
+                    group_digits(new),
+                    group_digits(changed),
+                    group_digits(gone)
+                ));
+                if let Ok(d) = &table.result
+                    && new > 0
+                {
+                    let lost = d.plan.left_out.iter().filter(|(_, n)| *n == Note::Unsupported);
+                    defaults.extend(lost.map(|(column, _)| format!("{}.{column}", table.title())));
+                }
+            }
+        }
+        ScrollArea::vertical()
+            .id_salt("data_confirm_tables")
+            .max_height(140.0)
+            .show(ui, |ui| {
+                for line in &lines {
+                    ui.label(RichText::new(line).monospace().size(12.0));
+                }
+            });
+        if !defaults.is_empty() {
+            let text = trf(
+                "New rows get NULL or the default in {column}.",
+                &[("column", &defaults.join(", "))],
+            );
+            ui.label(RichText::new(text).color(t.warning));
+        }
         ui.label(widgets::muted(
             t,
             tr("First new and changed rows, then deletions, each table in one transaction: an error stops everything and leaves that table as it was. The table is locked while it is changed, and its triggers run."),
@@ -873,7 +949,7 @@ impl App {
 
 fn example() -> Comparison {
     use dbcraft_core::{ColumnInfo, ObjectPath, TableInfo};
-    use dbcraft_engine::datasync::{Sample, TableResult};
+    use dbcraft_engine::datasync::{Cell, Sample, TableResult};
     use dbcraft_sql::Dialect;
 
     let table = |name: &str, columns: &[&str]| TableInfo {
@@ -902,7 +978,11 @@ fn example() -> Comparison {
             .iter()
             .map(|(a, b)| {
                 let side = |v: &str| (!v.is_empty()).then(|| v.to_string());
-                (side(a), side(b))
+                Cell {
+                    target: side(a),
+                    source: side(b),
+                    changed: kind == UPDATE && a != b,
+                }
             })
             .collect(),
         sql: sql.into(),
@@ -933,6 +1013,7 @@ fn example() -> Comparison {
         source: (2, "shop".into()),
         target: (1, "shop".into()),
         dialect: Dialect::MySql,
+        endpoints: Default::default(),
         ignored: HashMap::new(),
         tables: vec![
             compared(
@@ -1000,5 +1081,23 @@ fn example() -> Comparison {
             skipped("orders", Skip::Columns),
             skipped("tmp_import_2024", Skip::Missing),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_comparison_keeps_what_was_unticked_and_never_ticks_deletions() {
+        let mut tab = DataSyncTab::default();
+        tab.show(Arc::new(example()));
+        assert_eq!(tab.takes.first(), Some(&[true, true, false]));
+        if let Some(t) = tab.takes.first_mut() {
+            *t = [false, true, true];
+        }
+        tab.remember_choices();
+        tab.show(Arc::new(example()));
+        assert_eq!(tab.takes.first(), Some(&[false, true, false]));
     }
 }

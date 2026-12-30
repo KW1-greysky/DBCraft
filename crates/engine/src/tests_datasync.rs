@@ -324,6 +324,57 @@ fn data_sync_leaves_tables_that_cannot_roll_back_on_mysql() -> T {
     })
 }
 
+/// A cascading key from another database, a key the server would change by itself, and NULL
+/// where MySQL would put something else.
+#[test]
+fn data_sync_guards_foreign_databases_keys_and_nulls_on_mysql() -> T {
+    run("DBCRAFT_TEST_MYSQL", DbKind::MariaDb, |cfg, pass| {
+        let mut b = Bench::new(cfg, pass, "guard")?;
+        let other = "dbcraft_dump_data_guard_c";
+        b.sql("", &format!("DROP DATABASE IF EXISTS {other}"))?;
+        b.sql("", &format!("CREATE DATABASE {other}"))?;
+        b.both(&[
+            "CREATE TABLE parent (id INT NOT NULL PRIMARY KEY)",
+            // Same name as the child elsewhere: the guard must not look at this one.
+            "CREATE TABLE child (id INT NOT NULL PRIMARY KEY)",
+            "CREATE TABLE stamps (n INT NOT NULL, at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) \
+             ON UPDATE CURRENT_TIMESTAMP(6), v INT, PRIMARY KEY (n, at))",
+        ])?;
+        let to = b.to.clone();
+        b.sql(
+            other,
+            &format!(
+                "CREATE TABLE child (id INT NOT NULL PRIMARY KEY, parent_id INT NOT NULL, \
+                 FOREIGN KEY (parent_id) REFERENCES {to}.parent (id) ON DELETE CASCADE)"
+            ),
+        )?;
+        b.target("INSERT INTO parent VALUES (1)")?;
+        b.sql(other, "INSERT INTO child VALUES (10, 1)")?;
+        b.source("INSERT INTO stamps VALUES (1, '2024-01-01 00:00:00', 2)")?;
+        b.target("INSERT INTO stamps VALUES (1, '2024-01-01 00:00:00', 1)")?;
+
+        let (id, c) = b.compare()?;
+        let failed = b.sync(id, &c, [false, false, true])?;
+        assert!(failed.is_some(), "the other database's row still belongs to the parent");
+        assert_eq!(b.one(&format!("SELECT COUNT(*) FROM {other}.child"))?, "1");
+        b.sql(other, "DELETE FROM child")?;
+
+        let (id, c) = b.compare()?;
+        assert_eq!(b.sync(id, &c, [true; 3])?, None);
+        assert_equal(&b.compare()?.1);
+
+        b.source("CREATE TABLE maybe (id INT NOT NULL PRIMARY KEY, at TIMESTAMP NULL)")?;
+        b.target("CREATE TABLE maybe (id INT NOT NULL PRIMARY KEY, at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)")?;
+        b.source("INSERT INTO maybe VALUES (1, NULL)")?;
+        let (id, c) = b.compare()?;
+        assert!(b.sync(id, &c, [true; 3])?.is_some_and(|why| why.contains("at")));
+        assert_eq!(b.one(&format!("SELECT COUNT(*) FROM {to}.maybe"))?, "0");
+
+        b.sql("", &format!("DROP DATABASE {other}"))?;
+        b.drop_databases()
+    })
+}
+
 #[test]
 fn the_kinds_are_in_the_order_of_the_counts() {
     assert_eq!([INSERT, UPDATE, DELETE], [0, 1, 2]);

@@ -1745,10 +1745,6 @@ pub const TABLE: &[(&str, &str)] = &[
         "Ausgewählt: {i} neue, {u} geänderte, {d} gelöschte Zeilen in {tables} Tabellen",
     ),
     (
-        "The first statements of each kind. Large comparisons are not listed in full.",
-        "Die ersten Anweisungen jeder Art. Große Vergleiche werden nicht vollständig aufgelistet.",
-    ),
-    (
         "The target table uses the {engine} engine, which cannot undo changes.",
         "Die Zieltabelle nutzt die Engine {engine}, die Änderungen nicht zurücknehmen kann.",
     ),
@@ -1863,6 +1859,34 @@ pub const TABLE: &[(&str, &str)] = &[
     (
         "changing it would change other tables",
         "eine Änderung würde andere Tabellen ändern",
+    ),
+    (
+        "The source has NULL in {column}, which the target does not allow",
+        "Die Quelle hat NULL in {column}, was das Ziel nicht erlaubt",
+    ),
+    (
+        "A connection was changed since the comparison. Compare again.",
+        "Eine Verbindung wurde seit dem Vergleich geändert. Vergleiche erneut.",
+    ),
+    (
+        "This database is already being synchronised",
+        "Diese Datenbank wird bereits abgeglichen",
+    ),
+    (
+        "Data masking or row-level security hides what is really in this table.",
+        "Datenmaskierung oder Zeilensicherheit verbirgt, was wirklich in dieser Tabelle steht.",
+    ),
+    (
+        "New rows get NULL or the default in {column}.",
+        "Neue Zeilen bekommen in {column} NULL oder den Standardwert.",
+    ),
+    (
+        "The first statements of each kind, for reading: what runs has its values as parameters.",
+        "Die ersten Anweisungen jeder Art, zum Lesen: Ausgeführt wird mit Werten als Parametern.",
+    ),
+    (
+        "The synchronisation is still running. Cancel it first.",
+        "Der Abgleich läuft noch. Brich ihn zuerst ab.",
     ),
     ("Reading both databases …", "Beide Datenbanken werden gelesen …"),
     (

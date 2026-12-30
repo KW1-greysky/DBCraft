@@ -618,6 +618,7 @@ fn data_compare(s: &mut Session, p: &Json) -> Result<Json> {
         to: to.clone(),
         dialect: d,
         ignored,
+        target: s.conn(to.0).cloned().ok_or_else(|| missing("target"))?,
     };
     let slot = crate::datasync::CompareSlot::default();
     let id = s.start_job(
@@ -665,6 +666,18 @@ fn data_sync(s: &mut Session, p: &Json) -> Result<Json> {
         return err(tr("No changes"));
     }
     let (conn, db) = comparison.target.clone();
+    let now = [comparison.source.0, conn].map(|c| s.conn(c).map(crate::datasync::endpoint));
+    if now
+        .iter()
+        .zip(&comparison.endpoints)
+        .any(|(n, then)| n.as_ref() != Some(then))
+    {
+        return err(tr("A connection was changed since the comparison. Compare again."));
+    }
+    let busy = |j: &crate::jobs::JobInfo| j.kind == "sync" && j.conn == conn && j.path == db && j.state.is_active();
+    if s.jobs.list.iter().any(busy) {
+        return err(tr("This database is already being synchronised"));
+    }
     let spec = crate::datasync::SyncSpec {
         source: s.job_login(comparison.source.0)?,
         comparison,

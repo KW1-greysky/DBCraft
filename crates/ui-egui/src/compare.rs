@@ -15,6 +15,7 @@ use crate::dialogs::{Outcome, header};
 use crate::editor::sql_view;
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
+use crate::updates::footer;
 use crate::view::group_digits;
 use crate::widgets;
 
@@ -827,8 +828,7 @@ impl App {
         if *done {
             header(ui, t, Icon::Check, t.success, tr("That is where it would run"));
             ui.label(tr("Click dummy: example data. Nothing is compared or changed."));
-            ui.add_space(12.0);
-            ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+            footer(ui, |ui| {
                 if widgets::primary(ui, t, tr("Close")).clicked() {
                     out = Outcome::Close;
                 }
@@ -869,8 +869,7 @@ impl App {
                 .labelled_by(l);
             });
         }
-        ui.add_space(12.0);
-        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+        footer(ui, |ui| {
             ui.add_enabled_ui(!needs_name || typed.as_str() == database, |ui| {
                 if widgets::danger(ui, t, tr("Apply")).clicked() {
                     *done = true;

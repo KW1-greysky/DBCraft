@@ -26,6 +26,8 @@ mod tests;
 #[cfg(test)]
 mod tests_blob;
 #[cfg(test)]
+mod tests_compare;
+#[cfg(test)]
 mod tests_dump;
 #[cfg(test)]
 mod tests_import;
@@ -45,7 +47,7 @@ use dbcraft_driver::{CancelToken, DriverError, SshAccess, SshProblem};
 use jiff::Timestamp;
 use zeroize::Zeroizing;
 
-pub use cmd::{COMMANDS, CommandInfo, CommandSpec, find};
+pub use cmd::{COMMANDS, CommandInfo, CommandSpec, find, problem_text};
 pub use dbcraft_update::DOWNLOAD_PAGE;
 pub use dbcraft_update::install as selfupdate;
 pub use update::{InstallStatus, UpdatePrefs, UpdateStatus, Updater};
@@ -1050,6 +1052,21 @@ impl Session {
                 .last()
                 .is_some_and(|s| s.outcome.is_ok() && s.sql == dbcraft_sql::ddl::LOCK_RESET_MSSQL)
             {
+                list.pop();
+            }
+        }
+        // The same for what surrounds the script of a structure comparison.
+        if let (
+            Reply::Statements(list),
+            Some(ReqKind::Execute {
+                purpose: Purpose::Ddl, ..
+            }),
+        ) = (&mut reply, &kind)
+        {
+            let ours = |s: &StmtResult| s.outcome.is_ok() && dbcraft_sql::ddl::is_guard(&s.sql);
+            let start = list.iter().position(|s| !ours(s)).unwrap_or(list.len());
+            list.drain(..start);
+            while list.last().is_some_and(ours) {
                 list.pop();
             }
         }

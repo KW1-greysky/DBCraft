@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Compare structure:** compare the tables of two MySQL/MariaDB or two SQL Server databases, tick the
+  differences and apply the script to the target (columns, keys, indexes, foreign keys, checks, comments).
+- Table designer: index prefix lengths and directions, SQL Server included columns and index filters, and
+  MariaDB column checks are no longer lost when the designer rewrites an index or a column.
+
 ## 0.3.0 (2026-12-29)
 
 - **Updates:** DBCraft can look for new versions (asks first; "Check for updates…" in the Help menu,

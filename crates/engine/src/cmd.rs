@@ -4,6 +4,7 @@
 //! Commands that need the server answer `{"request": id}` at once; the result arrives through
 //! `Session::tick` (GUI) or `Session::wait` (CLI) and is read with `request.get`.
 
+use crate::worker::{COMPARE_TABLES, DIAGRAM_TABLES};
 use dbcraft_core::{ConnConfig, ConnId, DbKind, Limits, ObjectPath, Outcome, TableDesign, TableInfo, Value};
 use dbcraft_driver::{CancelToken, SchemaChange};
 use dbcraft_i18n::{tr, trf};
@@ -546,7 +547,48 @@ fn schema_diagram(s: &mut Session, p: &Json) -> Result<Json> {
     let conn = req_conn(s, p)?;
     let db = req_str(p, "db")?.to_string();
     let schema = opt_str(p, "schema").to_string();
-    s.submit(conn, ReqKind::Diagram, Job::Diagram(db, schema)).map(request)
+    let limit = if opt_bool(p, "complete", false) {
+        COMPARE_TABLES
+    } else {
+        DIAGRAM_TABLES
+    };
+    s.submit(conn, ReqKind::Diagram, Job::Diagram(db, schema, limit))
+        .map(request)
+}
+
+/// Run the script of a structure comparison: statement by statement, stopping at the first
+/// error. Always confirmed, whatever the connection.
+fn schema_apply(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let db = req_str(p, "db")?.to_string();
+    let statements: Vec<String> = p
+        .get("statements")
+        .and_then(Json::as_array)
+        .ok_or_else(|| missing("statements"))?
+        .iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    if !opt_bool(p, "preview", false) && !opt_bool(p, "confirmed", false) {
+        return err(tr("Structure changes: confirm the statements first (confirmed: true)"));
+    }
+    if opt_bool(p, "preview", false) || statements.is_empty() {
+        return run_ddl(s, conn, &db, p, statements, false);
+    }
+    confirm(s, conn, p, false)?;
+    let Some(guard) = ddl::script_guard(dialect(s, conn)) else {
+        return err(tr("Structure comparison is not available for this database type"));
+    };
+    let list = guard
+        .before
+        .iter()
+        .map(|sql| sql.to_string())
+        .chain(statements.iter().cloned())
+        .chain(guard.after.iter().map(|sql| sql.to_string()))
+        .map(|sql| (sql, Vec::new()))
+        .collect();
+    let undo = Some(guard.undo.to_string());
+    let id = run_statements(s, (conn, 0), &db, Purpose::Ddl, list, Limits::default(), undo)?;
+    Ok(json!({ "request": id, "statements": statements }))
 }
 
 fn table_ddl(s: &mut Session, p: &Json) -> Result<Json> {
@@ -874,6 +916,15 @@ pub fn problem_text(p: &Problem) -> String {
         Problem::ComputedChange(c) => trf(
             "SQL Server cannot turn column {name} into a computed column or back",
             &[("name", c)],
+        ),
+        Problem::KeyChange => tr(
+            "The primary key would end up different from both sides: tick the key together with its columns \
+             (a change of the column order only cannot be taken over)",
+        )
+        .into(),
+        Problem::ExpressionIndex(n) => trf(
+            "Index {name} is built on an expression, which cannot be taken over",
+            &[("name", n)],
         ),
     }
 }
@@ -2118,8 +2169,14 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec!(
         "schema.diagram",
         "Tables with their keys (for an ER diagram)",
-        "{conn, db, schema? (else all)}",
+        "{conn, db, schema? (else all), complete? (up to 2000 tables instead of 200)}",
         schema_diagram
+    ),
+    spec!(
+        "schema.apply",
+        "Run the statements of a structure comparison",
+        "{conn, db, statements: [sql], preview?, confirmed (required)}",
+        schema_apply
     ),
     spec!(
         "table.describe",

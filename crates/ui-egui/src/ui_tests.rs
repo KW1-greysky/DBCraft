@@ -9,6 +9,9 @@ use dbcraft_i18n::Lang;
 
 const SCENES: &[&str] = &[
     "empty",
+    "comparestart",
+    "compare",
+    "compareapply",
     "main",
     "edits",
     "filter",
@@ -1283,4 +1286,71 @@ fn the_update_question_has_no_default_answer() {
     steps(&mut h, 3);
     assert!(matches!(h.state().dialog, Some(Dialog::UpdateConsent)));
     assert_eq!(h.state().s.update.prefs.consent, None);
+}
+
+/// The demo databases are alike: compare them for real, then pretend the source had one more
+/// column and apply that, through the engine, to the production demo connection.
+#[test]
+fn structure_comparison_reads_and_applies_through_the_engine() {
+    use crate::compare::{Comparison, Side};
+    let mut h = harness("main");
+    let app = h.state_mut();
+    app.connect(1);
+    app.pump();
+    app.open_compare();
+    let index = app.active;
+    if let Some(Tab::Compare(c)) = app.tabs.get_mut(index) {
+        c.source = Side {
+            conn: Some(2),
+            db: "shop".into(),
+        };
+        c.target = Side {
+            conn: Some(1),
+            db: "shop".into(),
+        };
+    }
+    app.start_compare(index);
+    app.pump();
+    let Some(Tab::Compare(c)) = app.tabs.get_mut(index) else {
+        assert!(app.tabs.is_empty(), "comparison tab gone");
+        return;
+    };
+    assert_eq!(c.error, None);
+    assert!(c.result.as_ref().is_some_and(|r| !r.tables.is_empty()));
+    if let Some(r) = c.result.take() {
+        let mut source = r.source.clone();
+        for t in source.iter_mut().take(1) {
+            let mut extra = t.columns.first().cloned().unwrap_or_default();
+            extra.name = "added".into();
+            extra.pk = false;
+            extra.auto = false;
+            t.columns.push(extra);
+        }
+        c.show(Comparison::new(source, r.target, r.dialect));
+    }
+    app.apply_compare();
+    app.pump();
+    let Some(Tab::Compare(c)) = app.tabs.get(index) else {
+        return;
+    };
+    assert_eq!(c.error, None);
+    let report = c.report.as_ref().map(|r| (r.done, r.total, r.failed.clone()));
+    assert_eq!(report, Some((1, 1, None)));
+}
+
+/// What was compared is not what the target looks like now: nothing may run.
+#[test]
+fn structure_comparison_does_not_apply_to_a_changed_target() {
+    let mut h = harness("compare");
+    let app = h.state_mut();
+    app.connect(1);
+    app.pump();
+    app.apply_compare();
+    app.pump();
+    let Some(Tab::Compare(c)) = app.active_tab() else {
+        assert!(app.tabs.is_empty(), "comparison tab gone");
+        return;
+    };
+    assert!(c.error.is_some());
+    assert!(c.report.is_none() && c.apply_req.is_none());
 }

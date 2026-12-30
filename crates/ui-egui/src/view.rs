@@ -1011,6 +1011,7 @@ impl App {
                     ui.separator();
                     for id in [
                         "db.diagram",
+                        "db.compare",
                         "-",
                         "db.runFile",
                         "db.dump",
@@ -1138,6 +1139,7 @@ impl App {
                 Some(Tab::Query(_)) => crate::editor::query_tab(self, ui, t),
                 Some(Tab::Design(_)) => crate::design::design_tab(self, ui, t),
                 Some(Tab::Diagram(_)) => crate::diagram::diagram_tab(self, ui, t),
+                Some(Tab::Compare(_)) => crate::compare::compare_tab(self, ui, t),
                 None => {}
             }
             if let Some(r) = frame {
@@ -1169,6 +1171,7 @@ impl App {
                 Tab::Query(_) => Icon::Query,
                 Tab::Design(_) => Icon::Design,
                 Tab::Diagram(_) => Icon::Link,
+                Tab::Compare(_) => Icon::Refresh,
             };
             let g = ui
                 .painter()

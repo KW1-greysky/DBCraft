@@ -7,6 +7,7 @@ use std::ops::Range;
 
 pub mod agent;
 mod classify;
+pub mod compare;
 pub mod csv;
 pub mod ddl;
 pub mod dump;

@@ -200,6 +200,7 @@ pub fn add_row(d: &mut DesignTab, dialect: Dialect) {
             d.design.checks.insert(
                 at,
                 CheckInfo {
+                    column: false,
                     name: unique_name(&format!("chk_{table}_"), &taken),
                     expr: String::new(),
                 },

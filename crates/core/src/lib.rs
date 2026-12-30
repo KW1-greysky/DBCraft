@@ -384,6 +384,12 @@ pub struct IndexInfo {
     /// `UNIQUE CONSTRAINT` (a unique key, dropped as a constraint), `XML`, `SPATIAL`, … .
     #[serde(default)]
     pub kind: String,
+    /// What follows a column in the key, as SQL: prefix length (`(100)`, MySQL), ` DESC`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<(String, String)>,
+    /// SQL Server: ` INCLUDE (…)` and ` WHERE …` after the key columns.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tail: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,6 +413,10 @@ pub struct ForeignKeyInfo {
 pub struct CheckInfo {
     pub name: String,
     pub expr: String,
+    /// MariaDB: written as part of the column of the same name, and lost when that column is
+    /// redefined without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub column: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -507,6 +517,8 @@ impl TableDesign {
         let mut indexes = Vec::new();
         if !pk.is_empty() {
             indexes.push(IndexInfo {
+                options: Vec::new(),
+                tail: String::new(),
                 name: "PRIMARY".into(),
                 columns: pk,
                 unique: true,

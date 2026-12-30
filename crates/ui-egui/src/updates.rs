@@ -15,7 +15,7 @@ use crate::widgets;
 const W: f32 = 460.0;
 
 /// Buttons at the right; the first one added is the rightmost.
-fn footer(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn footer(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.add_space(14.0);
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), add);

@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 cargo build -q -p dbcraft
 bin=target/debug/dbcraft
 mkdir -p docs/screenshots
-scenes=${SCENES:-"empty main edits filter readonly live query complete mssql explain design ddl connect sqlite ssh agents drop export runfile dump import palette jobs history log password sshpassword hostkey hostkeychanged prodrun settings tls opentx saved savequery newrow designix designfk designms newtable newdb rename value blob blobload erd comparestart compare compareapply updateconsent update updateready updates updatefailed"}
+scenes=${SCENES:-"empty main edits filter readonly live query complete mssql explain design ddl connect sqlite ssh agents drop export runfile dump import palette jobs history log password sshpassword hostkey hostkeychanged prodrun settings tls opentx saved savequery newrow designix designfk designms newtable newdb rename value blob blobload erd comparestart compare compareapply datasyncstart datasync datasyncapply updateconsent update updateready updates updatefailed"}
 for scene in $scenes; do
   for theme in ${THEMES:-light dark}; do
     "$bin" --scene "$scene" --theme "$theme" --lang "${LANG_UI:-de}" --size 1440x900 \

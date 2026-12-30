@@ -1681,6 +1681,213 @@ pub const TABLE: &[(&str, &str)] = &[
         "Abgebrochen nach {done} von {total} Anweisungen",
     ),
     ("OK", "OK"),
+    ("Compare data", "Daten vergleichen"),
+    ("Compare data…", "Daten vergleichen …"),
+    ("New rows", "Neue Zeilen"),
+    ("Changed rows", "Geänderte Zeilen"),
+    ("Source: these rows are right", "Quelle: diese Zeilen gelten"),
+    (
+        "Bring the rows of one database into another",
+        "Die Zeilen einer Datenbank in eine andere übernehmen",
+    ),
+    (
+        "1. Choose source and target above, then press Compare data.",
+        "1. Oben Quelle und Ziel wählen, dann „Daten vergleichen“ drücken.",
+    ),
+    (
+        "2. Look at what differs and choose per table what to take over.",
+        "2. Unterschiede ansehen und je Tabelle wählen, was übernommen wird.",
+    ),
+    ("3. Apply it to the target.", "3. Auf das Ziel anwenden."),
+    (
+        "Rows are matched by their primary key. Nothing is deleted unless you tick it.",
+        "Zeilen werden über den Primärschlüssel zugeordnet. Gelöscht wird nur, was du ankreuzt.",
+    ),
+    (
+        "No primary or unique key: rows cannot be matched.",
+        "Kein Primär- oder eindeutiger Schlüssel: Zeilen lassen sich nicht zuordnen.",
+    ),
+    (
+        "The columns differ. Bring the structure up to date first.",
+        "Die Spalten unterscheiden sich. Gleiche zuerst die Struktur ab.",
+    ),
+    (
+        "The table is missing in the target. Create it with the structure comparison first.",
+        "Die Tabelle fehlt im Ziel. Lege sie zuerst mit dem Strukturvergleich an.",
+    ),
+    ("not comparable", "nicht vergleichbar"),
+    (
+        "Rows are matched by {key}. {same} rows are identical.",
+        "Zuordnung über {key}. {same} Zeilen sind identisch.",
+    ),
+    (
+        "Nothing to do: both sides have the same rows.",
+        "Nichts zu tun: Beide Seiten haben dieselben Zeilen.",
+    ),
+    ("Insert {n} new rows", "{n} neue Zeilen einfügen"),
+    ("Update {n} changed rows", "{n} geänderte Zeilen aktualisieren"),
+    (
+        "Delete {n} rows that only the target has",
+        "{n} Zeilen löschen, die nur das Ziel hat",
+    ),
+    (
+        "Columns to compare ({n} of {total})",
+        "Verglichene Spalten ({n} von {total})",
+    ),
+    (
+        "Leave out columns that may differ, for example a time of the last change.",
+        "Lass Spalten weg, die abweichen dürfen, zum Beispiel den Zeitpunkt der letzten Änderung.",
+    ),
+    ("Showing {n} of {total} rows", "{n} von {total} Zeilen angezeigt"),
+    ("Show SQL…", "SQL anzeigen …"),
+    (
+        "Selected: {i} new, {u} changed, {d} deleted rows in {tables} tables",
+        "Ausgewählt: {i} neue, {u} geänderte, {d} gelöschte Zeilen in {tables} Tabellen",
+    ),
+    (
+        "The target table uses the {engine} engine, which cannot undo changes.",
+        "Die Zieltabelle nutzt die Engine {engine}, die Änderungen nicht zurücknehmen kann.",
+    ),
+    (
+        "A trigger of the target table replaces what is written to it.",
+        "Ein Trigger der Zieltabelle ersetzt, was in sie geschrieben wird.",
+    ),
+    ("error", "Fehler"),
+    ("No tables to compare.", "Keine Tabellen zu vergleichen."),
+    (
+        "No new rows here: a required column cannot be copied.",
+        "Hier keine neuen Zeilen: Eine Pflichtspalte kann nicht kopiert werden.",
+    ),
+    (
+        "No deletions here: they would change other rows of this table by cascade.",
+        "Hier kein Löschen: Es würde per Kaskade andere Zeilen dieser Tabelle ändern.",
+    ),
+    (
+        "Leave out columns that may differ, for example a time of the last change. New rows still get their value.",
+        "Lass Spalten weg, die abweichen dürfen, zum Beispiel den Zeitpunkt der letzten Änderung. Neue Zeilen bekommen ihren Wert trotzdem.",
+    ),
+    ("Not compared: {column} ({why})", "Nicht verglichen: {column} ({why})"),
+    (
+        "The columns to compare changed: compare again.",
+        "Die Spaltenauswahl hat sich geändert: Vergleiche erneut.",
+    ),
+    (
+        "{i} rows inserted, {u} updated, {d} deleted",
+        "{i} Zeilen eingefügt, {u} aktualisiert, {d} gelöscht",
+    ),
+    (
+        "Stopped at table {table}: {why}",
+        "Abgebrochen bei Tabelle {table}: {why}",
+    ),
+    ("Cancelled.", "Abgebrochen."),
+    ("Saved before that: {done}", "Davor gespeichert: {done}"),
+    ("{what} {table} ({rows} rows)", "{what} {table} ({rows} Zeilen)"),
+    ("Applying:", "Wird angewendet:"),
+    ("Comparing:", "Wird verglichen:"),
+    ("SQL (examples)", "SQL (Beispiele)"),
+    (
+        "First new and changed rows, then deletions, each table in one transaction: an error stops everything and leaves that table as it was. The table is locked while it is changed, and its triggers run.",
+        "Zuerst neue und geänderte Zeilen, dann Löschungen, je Tabelle in einer Transaktion: Ein Fehler stoppt alles und lässt diese Tabelle, wie sie war. Die Tabelle ist währenddessen gesperrt, und ihre Trigger laufen.",
+    ),
+    (
+        "Only two databases of the same type (MySQL/MariaDB or SQL Server) can be compared",
+        "Vergleichen lassen sich nur zwei Datenbanken desselben Typs (MySQL/MariaDB oder SQL Server)",
+    ),
+    (
+        "Source and target are the same database",
+        "Quelle und Ziel sind dieselbe Datenbank",
+    ),
+    (
+        "Data changes: confirm them first (confirmed: true)",
+        "Datenänderungen: erst bestätigen (confirmed: true)",
+    ),
+    (
+        "The comparison is not there any more. Compare again.",
+        "Den Vergleich gibt es nicht mehr. Vergleiche erneut.",
+    ),
+    ("Compare data: {db}", "Daten vergleichen: {db}"),
+    ("Synchronise data: {db}", "Daten abgleichen: {db}"),
+    (
+        "Compare the data of two databases",
+        "Daten zweier Datenbanken vergleichen",
+    ),
+    ("Apply a data comparison", "Datenvergleich anwenden"),
+    (
+        "A value cannot be read correctly (invalid text or date)",
+        "Ein Wert lässt sich nicht korrekt lesen (ungültiger Text oder Datum)",
+    ),
+    (
+        "The table is too large to compare",
+        "Die Tabelle ist zu groß zum Vergleichen",
+    ),
+    ("Two rows have the same key", "Zwei Zeilen haben denselben Schlüssel"),
+    (
+        "The source did not send all rows",
+        "Die Quelle hat nicht alle Zeilen geliefert",
+    ),
+    (
+        "A statement changed {n} rows instead of one",
+        "Eine Anweisung hat {n} Zeilen statt einer geändert",
+    ),
+    (
+        "Rows in {tables} still belong to a row that would be deleted; deleting it would change them",
+        "Zeilen in {tables} gehören noch zu einer Zeile, die gelöscht würde; das Löschen würde sie ändern",
+    ),
+    (
+        "The rows changed since the comparison. Compare again.",
+        "Die Zeilen haben sich seit dem Vergleich geändert. Vergleiche erneut.",
+    ),
+    (
+        "A trigger ended the transaction; check the table",
+        "Ein Trigger hat die Transaktion beendet; prüfe die Tabelle",
+    ),
+    (
+        "It is not known whether the changes were saved. Compare again. ({error})",
+        "Unklar, ob die Änderungen gespeichert wurden. Vergleiche erneut. ({error})",
+    ),
+    ("{n} tables compared", "{n} Tabellen verglichen"),
+    ("Stopped at table {table}", "Abgebrochen bei Tabelle {table}"),
+    ("Unknown table", "Unbekannte Tabelle"),
+    ("This table was not compared", "Diese Tabelle wurde nicht verglichen"),
+    (
+        "The structure changed since the comparison. Compare again.",
+        "Die Struktur hat sich seit dem Vergleich geändert. Vergleiche erneut.",
+    ),
+    ("left out by you", "von dir ausgenommen"),
+    ("type cannot be copied safely", "Typ lässt sich nicht sicher kopieren"),
+    ("identity cannot be updated", "Identity lässt sich nicht ändern"),
+    (
+        "changing it would change other tables",
+        "eine Änderung würde andere Tabellen ändern",
+    ),
+    (
+        "The source has NULL in {column}, which the target does not allow",
+        "Die Quelle hat NULL in {column}, was das Ziel nicht erlaubt",
+    ),
+    (
+        "A connection was changed since the comparison. Compare again.",
+        "Eine Verbindung wurde seit dem Vergleich geändert. Vergleiche erneut.",
+    ),
+    (
+        "This database is already being synchronised",
+        "Diese Datenbank wird bereits abgeglichen",
+    ),
+    (
+        "Data masking or row-level security hides what is really in this table.",
+        "Datenmaskierung oder Zeilensicherheit verbirgt, was wirklich in dieser Tabelle steht.",
+    ),
+    (
+        "New rows get NULL or the default in {column}.",
+        "Neue Zeilen bekommen in {column} NULL oder den Standardwert.",
+    ),
+    (
+        "The first statements of each kind, for reading: what runs has its values as parameters.",
+        "Die ersten Anweisungen jeder Art, zum Lesen: Ausgeführt wird mit Werten als Parametern.",
+    ),
+    (
+        "The synchronisation is still running. Cancel it first.",
+        "Der Abgleich läuft noch. Brich ihn zuerst ab.",
+    ),
     ("Reading both databases …", "Beide Datenbanken werden gelesen …"),
     (
         "It is not known how far the script got. Check the differences.",

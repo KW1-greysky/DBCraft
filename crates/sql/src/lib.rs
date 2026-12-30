@@ -9,6 +9,7 @@ pub mod agent;
 mod classify;
 pub mod compare;
 pub mod csv;
+pub mod datasync;
 pub mod ddl;
 pub mod dump;
 pub mod export;

@@ -533,7 +533,7 @@ impl App {
             Tab::Query(q) => q.req == Some(req),
             Tab::Design(d) => d.ddl_req == Some(req) || d.apply_req == Some(req),
             Tab::Diagram(d) => d.req == Some(req),
-            Tab::Compare(_) => false,
+            Tab::Compare(_) | Tab::DataSync(_) => false,
         }) else {
             return;
         };
@@ -646,7 +646,7 @@ impl App {
                     _ => d.error = Some(tr("Unexpected answer").into()),
                 }
             }
-            Some(Tab::Diagram(_) | Tab::Compare(_)) => {}
+            Some(Tab::Diagram(_) | Tab::Compare(_) | Tab::DataSync(_)) => {}
             Some(Tab::Design(d)) if d.ddl_req == Some(req) => {
                 d.ddl_req = None;
                 d.ddl = Some(match state {
@@ -813,6 +813,12 @@ impl App {
         }
         match scene {
             "compare" => self.compare_scene(),
+            "datasync" => self.data_sync_scene(),
+            "datasyncstart" => self.open_data_sync(),
+            "datasyncapply" => {
+                self.data_sync_scene();
+                self.dialog = Some(Dialog::DataApply { typed: String::new() });
+            }
             "comparestart" => self.open_compare(),
             "compareapply" => {
                 self.compare_scene();

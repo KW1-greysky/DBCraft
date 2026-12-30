@@ -6,6 +6,7 @@ pub mod app_icon;
 mod bridge;
 mod compare;
 pub mod control;
+mod datasync;
 mod design;
 mod diagram;
 mod dialogs;

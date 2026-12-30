@@ -591,6 +591,112 @@ fn schema_apply(s: &mut Session, p: &Json) -> Result<Json> {
     Ok(json!({ "request": id, "statements": statements }))
 }
 
+fn data_compare(s: &mut Session, p: &Json) -> Result<Json> {
+    let side = |key: &str| -> Result<(ConnId, String)> {
+        let v = p.get(key).ok_or_else(|| missing(key))?;
+        Ok((req_conn(s, v)?, req_str(v, "db")?.to_string()))
+    };
+    let (from, to) = (side("source")?, side("target")?);
+    let d = dialect(s, to.0);
+    if d == Dialect::Sqlite || dialect(s, from.0) != d {
+        return err(tr(
+            "Only two databases of the same type (MySQL/MariaDB or SQL Server) can be compared",
+        ));
+    }
+    if from == to {
+        return err(tr("Source and target are the same database"));
+    }
+    let ignored = p
+        .get("ignore")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|e| missing(&format!("ignore: {e}")))?
+        .unwrap_or_default();
+    let spec = crate::datasync::CompareSpec {
+        source: s.job_login(from.0)?,
+        from,
+        to: to.clone(),
+        dialect: d,
+        ignored,
+        target: s.conn(to.0).cloned().ok_or_else(|| missing("target"))?,
+    };
+    let slot = crate::datasync::CompareSlot::default();
+    let id = s.start_job(
+        to.0,
+        crate::jobs::NewJob {
+            kind: "compare",
+            label: trf("Compare data: {db}", &[("db", &to.1)]),
+            path: to.1,
+            work: crate::datasync::compare_work(spec, slot.clone()),
+        },
+    )?;
+    s.data_compares.insert(id, slot);
+    // Results can be large: only the newest ones stay.
+    while s.data_compares.len() > 3 {
+        s.data_compares.pop_first();
+    }
+    Ok(json!({ "job": id }))
+}
+
+fn data_sync(s: &mut Session, p: &Json) -> Result<Json> {
+    if !opt_bool(p, "confirmed", false) {
+        return err(tr("Data changes: confirm them first (confirmed: true)"));
+    }
+    let job = p.get("job").and_then(Json::as_u64).ok_or_else(|| missing("job"))?;
+    let comparison = s
+        .data_comparison(job)
+        .ok_or_else(|| EngineError(tr("The comparison is not there any more. Compare again.").into()))?;
+    let selection: Vec<crate::datasync::Selection> = p
+        .get("tables")
+        .and_then(Json::as_array)
+        .ok_or_else(|| missing("tables"))?
+        .iter()
+        .map(|t| {
+            Ok(crate::datasync::Selection {
+                table: req_str(t, "table")?.to_string(),
+                take: [
+                    opt_bool(t, "insert", false),
+                    opt_bool(t, "update", false),
+                    opt_bool(t, "delete", false),
+                ],
+            })
+        })
+        .collect::<Result<_>>()?;
+    if selection.iter().all(|t| t.take == [false; 3]) {
+        return err(tr("No changes"));
+    }
+    let (conn, db) = comparison.target.clone();
+    let now = [comparison.source.0, conn].map(|c| s.conn(c).map(crate::datasync::endpoint));
+    if now
+        .iter()
+        .zip(&comparison.endpoints)
+        .any(|(n, then)| n.as_ref() != Some(then))
+    {
+        return err(tr("A connection was changed since the comparison. Compare again."));
+    }
+    let busy = |j: &crate::jobs::JobInfo| j.kind == "sync" && j.conn == conn && j.path == db && j.state.is_active();
+    if s.jobs.list.iter().any(busy) {
+        return err(tr("This database is already being synchronised"));
+    }
+    let spec = crate::datasync::SyncSpec {
+        source: s.job_login(comparison.source.0)?,
+        comparison,
+        selection,
+    };
+    let slot = crate::datasync::SyncSlot::default();
+    let id = s.start_job(
+        conn,
+        crate::jobs::NewJob {
+            kind: "sync",
+            label: trf("Synchronise data: {db}", &[("db", &db)]),
+            path: db,
+            work: crate::datasync::sync_work(spec, slot.clone()),
+        },
+    )?;
+    s.data_syncs.insert(id, slot);
+    Ok(json!({ "job": id }))
+}
+
 fn table_ddl(s: &mut Session, p: &Json) -> Result<Json> {
     let conn = req_conn(s, p)?;
     let path = path(p)?;
@@ -2177,6 +2283,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Run the statements of a structure comparison",
         "{conn, db, statements: [sql], preview?, confirmed (required)}",
         schema_apply
+    ),
+    spec!(
+        "data.compare",
+        "Compare the data of two databases",
+        "{source: {conn, db}, target: {conn, db}, ignore?: {table: [column]}}",
+        data_compare
+    ),
+    spec!(
+        "data.sync",
+        "Apply a data comparison",
+        "{job (of data.compare), tables: [{table, insert?, update?, delete?}], confirmed (required)}",
+        data_sync
     ),
     spec!(
         "table.describe",

@@ -436,7 +436,7 @@ fn status_text(t: &TableDiff, tokens: &Tokens) -> (String, egui::Color32) {
 }
 
 /// A connection that can be compared (SQLite needs a table rebuild and is not covered yet).
-struct Choice {
+pub(crate) struct Choice {
     conn: ConnId,
     name: String,
     production: bool,
@@ -445,7 +445,7 @@ struct Choice {
     databases: Vec<String>,
 }
 
-fn choices(app: &App) -> Vec<Choice> {
+pub(crate) fn choices(app: &App) -> Vec<Choice> {
     app.s
         .conns
         .iter()
@@ -461,7 +461,7 @@ fn choices(app: &App) -> Vec<Choice> {
         .collect()
 }
 
-fn side_name(list: &[Choice], side: &Side) -> String {
+pub(crate) fn side_name(list: &[Choice], side: &Side) -> String {
     let name = list
         .iter()
         .find(|c| Some(c.conn) == side.conn)
@@ -469,12 +469,12 @@ fn side_name(list: &[Choice], side: &Side) -> String {
     format!("{name} · {}", side.db)
 }
 
-fn production(list: &[Choice], side: &Side) -> bool {
+pub(crate) fn production(list: &[Choice], side: &Side) -> bool {
     list.iter().any(|c| Some(c.conn) == side.conn && c.production)
 }
 
 /// Connection and database of one side. Returns (changed, connection to open).
-fn side_picker(
+pub(crate) fn side_picker(
     ui: &mut Ui,
     t: &Tokens,
     label: &str,

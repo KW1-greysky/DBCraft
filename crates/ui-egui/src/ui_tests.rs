@@ -12,6 +12,9 @@ const SCENES: &[&str] = &[
     "comparestart",
     "compare",
     "compareapply",
+    "datasyncstart",
+    "datasync",
+    "datasyncapply",
     "main",
     "edits",
     "filter",
@@ -1353,4 +1356,99 @@ fn structure_comparison_does_not_apply_to_a_changed_target() {
     };
     assert!(c.error.is_some());
     assert!(c.report.is_none() && c.apply_req.is_none());
+}
+
+/// The whole way through the window on a real server (`DBCRAFT_TEST_MYSQL`): compare, apply,
+/// compare again. The demo connections cannot stream rows.
+#[test]
+fn data_comparison_applies_and_compares_again_on_a_server() -> Result<(), String> {
+    use crate::compare::Side;
+    use dbcraft_core::{ConnConfig, DbKind, TlsMode};
+    let Ok(url) = std::env::var("DBCRAFT_TEST_MYSQL") else {
+        return Ok(());
+    };
+    // mysql://user:password@host:port/database
+    let (auth, server) = url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.rsplit_once('@'))
+        .ok_or("URL")?;
+    let (user, password) = auth.split_once(':').ok_or("URL")?;
+    let (host, port) = server.split('/').next().and_then(|h| h.split_once(':')).ok_or("URL")?;
+    let mut config = ConnConfig::new(0, "server", DbKind::MariaDb, host, user);
+    config.port = port.parse().map_err(|_| "port")?;
+    config.tls = TlsMode::Required;
+
+    let mut app = App::new(dbcraft_engine::Session::new(), ThemeMode::Dark, Lang::En);
+    let run = |app: &mut App, id: &str, p| app.s.execute(id, &p).map_err(|e| format!("{id}: {e}"));
+    run(&mut app, "conn.save", serde_json::json!({ "config": config }))?;
+    run(
+        &mut app,
+        "conn.connect",
+        serde_json::json!({"conn": 1, "password": password}),
+    )?;
+    app.pump();
+    let (from, to) = ("dbcraft_dump_ui_a", "dbcraft_dump_ui_b");
+    let mut server = dbcraft_driver::connect(&config, Some(password)).map_err(|e| e.message)?;
+    let mut sql = |db: &str, text: &str| {
+        server
+            .execute(db, text, &[], &Default::default(), &dbcraft_driver::CancelToken::new())
+            .map_err(|e| format!("{text}: {}", e.message))
+    };
+    for db in [from, to] {
+        sql("", &format!("DROP DATABASE IF EXISTS {db}"))?;
+        sql("", &format!("CREATE DATABASE {db}"))?;
+        sql(db, "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, v INT NOT NULL)")?;
+    }
+    sql(from, "INSERT INTO t VALUES (1, 10), (2, 20)")?;
+    sql(to, "INSERT INTO t VALUES (2, 0), (3, 30)")?;
+
+    app.open_data_sync();
+    let index = app.active;
+    if let Some(Tab::DataSync(c)) = app.tabs.get_mut(index) {
+        c.source = Side {
+            conn: Some(1),
+            db: from.into(),
+        };
+        c.target = Side {
+            conn: Some(1),
+            db: to.into(),
+        };
+    }
+    app.start_data_compare(index);
+    let mut h = Harness::builder()
+        .with_size((1440.0, 900.0))
+        .build_ui_state(|ui, app: &mut App| app.show(ui), app);
+    let wait = |h: &mut Harness<'static, App>, done: &dyn Fn(&crate::datasync::DataSyncTab) -> bool| {
+        for _ in 0..1000 {
+            h.state_mut().pump();
+            h.step();
+            if matches!(h.state().active_tab(), Some(Tab::DataSync(c)) if done(c)) {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Err("the job did not finish".to_string())
+    };
+    wait(&mut h, &|c| c.result.is_some())?;
+    let Some(Tab::DataSync(c)) = h.state().active_tab() else {
+        return Err("tab gone".into());
+    };
+    // New and changed rows ticked, the deletion not.
+    assert_eq!(c.takes, [[true, true, false]]);
+    h.state_mut().start_data_sync();
+    wait(&mut h, &|c| c.report.is_some() && c.result.is_some())?;
+    let Some(Tab::DataSync(c)) = h.state().active_tab() else {
+        return Err("tab gone".into());
+    };
+    assert!(c.report.as_ref().is_some_and(|(r, _)| r.changed == [1, 1, 0]));
+    let left = c
+        .result
+        .as_ref()
+        .and_then(|r| r.tables.first())
+        .and_then(|t| t.result.as_ref().ok());
+    assert_eq!(left.map(|d| d.counts), Some([0, 0, 1]));
+    for db in [from, to] {
+        sql("", &format!("DROP DATABASE {db}"))?;
+    }
+    Ok(())
 }

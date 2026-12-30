@@ -124,6 +124,10 @@ impl App {
                 self.updates_dialog(ui, t)
             } else if matches!(d, Dialog::CompareScript) {
                 self.compare_script_dialog(ui, t)
+            } else if matches!(d, Dialog::DataScript) {
+                self.data_script_dialog(ui, t)
+            } else if let Dialog::DataApply { typed } = &mut d {
+                self.data_apply_dialog(ui, t, typed)
             } else if let Dialog::CompareApply { typed } = &mut d {
                 self.compare_apply_dialog(ui, t, typed)
             } else if matches!(d, Dialog::UpdateFailed) {

@@ -1198,6 +1198,7 @@ name = "dbcraft-ui-egui"
 version = "0.3.0"
 dependencies = [
  "dbcraft-core",
+ "dbcraft-driver",
  "dbcraft-engine",
  "dbcraft-i18n",
  "dbcraft-sql",

@@ -1,12 +1,21 @@
-//! Data comparison of two databases of one type: **click dummy**. The result is built from
-//! example rows; no database is read or changed. The engine part follows once the way it is
-//! used has been approved.
+//! Data comparison of two databases of one type: choose source and target, look at the rows that
+//! differ, pick per table what to take over, apply it to the target.
+//!
+//! Comparing and applying are engine jobs (`data.compare`, `data.sync`). After applying, the
+//! databases are compared again.
 
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use dbcraft_engine::datasync::{Comparison, DELETE, Diff, INSERT, Reason, SyncReport, UPDATE, note_text};
+use dbcraft_engine::jobs::{JobId, JobState};
 use dbcraft_i18n::{tr, trf};
+use dbcraft_sql::datasync::{Note, Skip};
 use egui::{
     Align, Checkbox, CollapsingHeader, CornerRadius, Layout, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui,
     UiBuilder, WidgetInfo, pos2, vec2,
 };
+use serde_json::json;
 
 use crate::app::{App, Dialog, Tab};
 use crate::compare::{Choice, Side, choices, production, side_name, side_picker};
@@ -21,236 +30,197 @@ use crate::widgets;
 const FOOTER_H: f32 = 46.0;
 const LIST_W: f32 = 290.0;
 
-/// What happens to a row of the target.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    Insert,
-    Update,
-    Delete,
-}
-
-const KINDS: [Kind; 3] = [Kind::Insert, Kind::Update, Kind::Delete];
-
-/// A row of the preview: per column the value in the target and in the source.
-pub struct Row {
-    kind: Kind,
-    cells: Vec<(&'static str, &'static str)>,
-}
-
-/// Why the rows of a table cannot be compared.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Skip {
-    NoKey,
-    Columns,
-    Missing,
-}
-
-pub struct Table {
-    name: &'static str,
-    skip: Option<Skip>,
-    key: &'static str,
-    columns: Vec<(&'static str, bool)>,
-    same: u64,
-    counts: [u64; 3],
-    take: [bool; 3],
-    rows: Vec<Row>,
-}
-
-impl Table {
-    fn differences(&self) -> u64 {
-        self.counts.iter().sum()
-    }
-
-    fn selected(&self, k: Kind) -> u64 {
-        let i = k as usize;
-        if self.take[i] { self.counts[i] } else { 0 }
-    }
-
-    /// The tick in the list: new and changed rows. Deleting is only ticked on its own.
-    fn toggle(&mut self) {
-        let on = !(self.take[0] || self.take[1] || self.take[2]);
-        self.take = [on && self.counts[0] > 0, on && self.counts[1] > 0, false];
-    }
-}
+const KINDS: [usize; 3] = [INSERT, UPDATE, DELETE];
 
 #[derive(Default)]
 pub struct DataSyncTab {
     pub source: Side,
     pub target: Side,
-    pub result: Option<Vec<Table>>,
+    pub(crate) compare_job: Option<JobId>,
+    pub(crate) result: Option<Arc<Comparison>>,
+    /// Per table of the result: insert, update, delete.
+    pub(crate) takes: Vec<[bool; 3]>,
+    /// Columns left out, per table title.
+    pub(crate) ignored: HashMap<String, BTreeSet<String>>,
+    pub(crate) sync_job: Option<JobId>,
+    pub(crate) report: Option<(SyncReport, JobState)>,
+    pub(crate) error: Option<String>,
     pub(crate) selected: usize,
-    pub(crate) preview: Option<Kind>,
+    pub(crate) preview: Option<usize>,
     pub(crate) all_tables: bool,
-    pub(crate) applied: bool,
 }
 
-impl DataSyncTab {
-    /// (inserts, updates, deletes, tables)
-    fn totals(&self) -> ([u64; 3], usize) {
-        let tables = self.result.as_deref().unwrap_or_default();
-        let sum = |k| tables.iter().map(|t| t.selected(k)).sum();
-        let touched = tables
-            .iter()
-            .filter(|t| KINDS.iter().any(|k| t.selected(*k) > 0))
-            .count();
-        ([sum(Kind::Insert), sum(Kind::Update), sum(Kind::Delete)], touched)
-    }
-
-    fn show_example(&mut self) {
-        self.result = Some(example());
-        self.selected = 0;
-        self.preview = None;
-        self.applied = false;
-    }
+fn get<T: Copy + Default>(list: &[T; 3], kind: usize) -> T {
+    list.get(kind).copied().unwrap_or_default()
 }
 
-fn row(kind: Kind, cells: &[(&'static str, &'static str)]) -> Row {
-    Row {
-        kind,
-        cells: cells.to_vec(),
-    }
+fn diff(c: &Comparison, i: usize) -> Option<&Diff> {
+    c.tables.get(i).and_then(|t| t.result.as_ref().ok())
 }
 
-fn example() -> Vec<Table> {
-    let columns = |names: &[&'static str]| names.iter().map(|n| (*n, true)).collect::<Vec<_>>();
-    let table = |name, same, counts: [u64; 3], names: &[&'static str], rows| Table {
-        name,
-        skip: None,
-        key: "id",
-        columns: columns(names),
-        same,
-        counts,
-        take: [counts[0] > 0, counts[1] > 0, false],
-        rows,
-    };
-    let skipped = |name, skip| Table {
-        name,
-        skip: Some(skip),
-        key: "",
-        columns: Vec::new(),
-        same: 0,
-        counts: [0; 3],
-        take: [false; 3],
-        rows: Vec::new(),
-    };
-    vec![
-        table(
-            "coupons",
-            1_204,
-            [12, 3, 2],
-            &["id", "code", "percent", "valid_until"],
-            vec![
-                row(
-                    Kind::Insert,
-                    &[("", "1217"), ("", "WINTER27"), ("", "15"), ("", "2027-02-28")],
-                ),
-                row(
-                    Kind::Insert,
-                    &[("", "1218"), ("", "NEWYEAR"), ("", "10"), ("", "2027-01-15")],
-                ),
-                row(
-                    Kind::Update,
-                    &[
-                        ("88", "88"),
-                        ("AUTUMN", "AUTUMN"),
-                        ("10", "20"),
-                        ("2026-11-30", "2026-12-31"),
-                    ],
-                ),
-                row(
-                    Kind::Update,
-                    &[("91", "91"), ("VIP", "VIP"), ("25", "30"), ("2027-06-30", "2027-06-30")],
-                ),
-                row(
-                    Kind::Delete,
-                    &[("940", ""), ("TEST", ""), ("100", ""), ("2030-01-01", "")],
-                ),
-            ],
-        ),
-        table(
-            "customers",
-            48_190,
-            [0, 41, 0],
-            &["id", "name", "country", "updated_at"],
-            vec![row(
-                Kind::Update,
-                &[
-                    ("17", "17"),
-                    ("Ada Berg", "Ada Berg"),
-                    ("DE", "AT"),
-                    ("2026-10-02 09:14", "2026-12-28 16:40"),
-                ],
-            )],
-        ),
-        table(
-            "countries",
-            0,
-            [249, 0, 0],
-            &["id", "iso", "name"],
-            vec![row(Kind::Insert, &[("", "1"), ("", "AD"), ("", "Andorra")])],
-        ),
-        table("settings", 36, [0, 0, 0], &["id", "name", "value"], Vec::new()),
-        skipped("audit_log", Skip::NoKey),
-        skipped("orders", Skip::Columns),
-        skipped("tmp_import_2024", Skip::Missing),
+/// The kinds that can be applied to a table at all.
+fn possible(d: &Diff) -> [bool; 3] {
+    let n = |k| get(&d.counts, k) > 0;
+    [
+        n(INSERT) && !d.plan.no_insert,
+        n(UPDATE),
+        n(DELETE) && !d.plan.no_delete,
     ]
 }
 
-fn skip_text(skip: Skip) -> &'static str {
-    match skip {
-        Skip::NoKey => tr("No primary or unique key: rows cannot be matched."),
-        Skip::Columns => tr("The columns differ. Bring the structure up to date first."),
-        Skip::Missing => tr("The table is missing in the target. Create it with the structure comparison first."),
+impl DataSyncTab {
+    fn busy(&self) -> bool {
+        self.compare_job.is_some() && self.result.is_none() && self.error.is_none() || self.sync_job.is_some()
+    }
+
+    /// Take a comparison: new and changed rows ticked, deletions not.
+    pub(crate) fn show(&mut self, result: Arc<Comparison>) {
+        self.takes = (0..result.tables.len())
+            .map(|i| {
+                let can = diff(&result, i).map(possible).unwrap_or_default();
+                [get(&can, INSERT), get(&can, UPDATE), false]
+            })
+            .collect();
+        let differs = |i: usize| diff(&result, i).is_some_and(|d| d.counts != [0; 3]);
+        if !differs(self.selected) {
+            self.selected = (0..result.tables.len()).find(|i| differs(*i)).unwrap_or(0);
+        }
+        self.preview = None;
+        self.result = Some(result);
+    }
+
+    fn forget(&mut self) {
+        self.compare_job = None;
+        self.result = None;
+        self.report = None;
+        self.error = None;
+    }
+
+    /// Whether the columns left out differ from those of the shown comparison.
+    fn outdated(&self) -> bool {
+        self.result.as_ref().is_some_and(|c| {
+            let left = |t: &str| c.ignored.get(t).map(|v| v.iter().cloned().collect::<BTreeSet<_>>());
+            self.ignored.iter().any(|(t, set)| left(t).unwrap_or_default() != *set)
+        })
+    }
+
+    /// Rows of one table that are ticked.
+    fn picked(&self, i: usize, kind: usize) -> u64 {
+        let ticked = self.takes.get(i).is_some_and(|t| get(t, kind));
+        self.result
+            .as_ref()
+            .and_then(|c| diff(c, i))
+            .filter(|_| ticked)
+            .map_or(0, |d| get(&d.counts, kind))
+    }
+
+    /// (rows per kind, tables touched)
+    fn totals(&self) -> ([u64; 3], usize) {
+        let n = self.takes.len();
+        let sum = |k| (0..n).map(|i| self.picked(i, k)).sum();
+        let touched = (0..n).filter(|i| KINDS.iter().any(|k| self.picked(*i, *k) > 0)).count();
+        ([sum(INSERT), sum(UPDATE), sum(DELETE)], touched)
+    }
+
+    /// The tick in the list: new and changed rows. Deleting is only ticked on its own.
+    fn toggle(&mut self, i: usize) {
+        let can = self
+            .result
+            .as_ref()
+            .and_then(|c| diff(c, i))
+            .map(possible)
+            .unwrap_or_default();
+        if let Some(t) = self.takes.get_mut(i) {
+            let on = *t == [false; 3];
+            *t = [on && get(&can, INSERT), on && get(&can, UPDATE), false];
+        }
+    }
+
+    fn selection(&self) -> Vec<serde_json::Value> {
+        let Some(c) = &self.result else { return Vec::new() };
+        c.tables
+            .iter()
+            .zip(&self.takes)
+            .filter(|(_, t)| **t != [false; 3])
+            .map(|(table, t)| {
+                json!({"table": table.title(), "insert": get(t, INSERT), "update": get(t, UPDATE), "delete": get(t, DELETE)})
+            })
+            .collect()
     }
 }
 
-fn kind_color(k: Kind, t: &Tokens) -> egui::Color32 {
-    match k {
-        Kind::Insert => t.success,
-        Kind::Update => t.warning,
-        Kind::Delete => t.danger,
+fn reason_text(r: &Reason) -> String {
+    match r {
+        Reason::Plan(Skip::NoKey) => tr("No primary or unique key: rows cannot be matched.").into(),
+        Reason::Plan(Skip::Columns) => tr("The columns differ. Bring the structure up to date first.").into(),
+        Reason::Plan(Skip::Missing) => {
+            tr("The table is missing in the target. Create it with the structure comparison first.").into()
+        }
+        Reason::Engine(e) => trf(
+            "The target table uses the {engine} engine, which cannot undo changes.",
+            &[("engine", e)],
+        ),
+        Reason::InsteadOfTrigger => tr("A trigger of the target table replaces what is written to it.").into(),
+        Reason::Failed(e) => e.clone(),
     }
 }
 
-fn kind_label(k: Kind) -> &'static str {
+fn kind_color(k: usize, t: &Tokens) -> egui::Color32 {
     match k {
-        Kind::Insert => tr("New rows"),
-        Kind::Update => tr("Changed rows"),
-        Kind::Delete => tr("Only in target"),
+        INSERT => t.success,
+        UPDATE => t.warning,
+        _ => t.danger,
+    }
+}
+
+fn kind_label(k: usize) -> &'static str {
+    match k {
+        INSERT => tr("New rows"),
+        UPDATE => tr("Changed rows"),
+        _ => tr("Only in target"),
     }
 }
 
 /// The two pickers and the button. Returns (compare now, connection to open).
 fn chooser(ui: &mut Ui, t: &Tokens, c: &mut DataSyncTab, list: &[Choice]) -> (bool, Option<dbcraft_core::ConnId>) {
     let (mut go, mut connect) = (false, None);
-    ui.horizontal_wrapped(|ui| {
-        ui.add_space(10.0);
-        let other = c.target.clone();
-        let label = tr("Source: these rows are right");
-        let (mut changed, open) = side_picker(ui, t, label, "data_source", list, &mut c.source, &other);
-        connect = connect.or(open);
-        ui.vertical(|ui| {
-            ui.add_space(16.0);
-            if widgets::secondary(ui, t, tr("Swap"))
-                .on_hover_text(tr("Swap source and target"))
-                .clicked()
-            {
-                std::mem::swap(&mut c.source, &mut c.target);
-                changed = true;
+    let busy = c.busy();
+    ui.add_enabled_ui(!busy, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(10.0);
+            let other = c.target.clone();
+            let label = tr("Source: these rows are right");
+            let (mut changed, open) = side_picker(ui, t, label, "data_source", list, &mut c.source, &other);
+            connect = connect.or(open);
+            ui.vertical(|ui| {
+                ui.add_space(16.0);
+                if widgets::secondary(ui, t, tr("Swap"))
+                    .on_hover_text(tr("Swap source and target"))
+                    .clicked()
+                {
+                    std::mem::swap(&mut c.source, &mut c.target);
+                    changed = true;
+                }
+            });
+            let other = c.source.clone();
+            let label = tr("Target: this will be changed");
+            let (changed_target, open) = side_picker(ui, t, label, "data_target", list, &mut c.target, &other);
+            connect = connect.or(open);
+            if changed || changed_target {
+                c.forget();
+                c.ignored.clear();
             }
-        });
-        let other = c.source.clone();
-        let label = tr("Target: this will be changed");
-        let (changed_target, open) = side_picker(ui, t, label, "data_target", list, &mut c.target, &other);
-        connect = connect.or(open);
-        if changed || changed_target {
-            c.result = None;
-        }
-        ui.vertical(|ui| {
-            ui.add_space(16.0);
-            let ready = !c.source.db.is_empty() && !c.target.db.is_empty();
-            ui.add_enabled_ui(ready, |ui| {
-                go = widgets::primary(ui, t, tr("Compare data")).clicked();
+            ui.vertical(|ui| {
+                ui.add_space(16.0);
+                let ready = !c.source.db.is_empty() && !c.target.db.is_empty();
+                let label = if c.result.is_some() {
+                    tr("Compare again")
+                } else {
+                    tr("Compare data")
+                };
+                ui.add_enabled_ui(ready, |ui| {
+                    go = widgets::primary(ui, t, label).clicked();
+                });
             });
         });
     });
@@ -283,21 +253,21 @@ fn start_page(ui: &mut Ui, t: &Tokens) {
 }
 
 fn table_list(ui: &mut Ui, t: &Tokens, c: &mut DataSyncTab) {
-    let all = c.all_tables;
-    let mut selected = c.selected;
-    let Some(tables) = &mut c.result else { return };
+    let Some(result) = c.result.clone() else { return };
     ScrollArea::vertical().id_salt("data_list").show(ui, |ui| {
-        for (i, table) in tables.iter_mut().enumerate() {
-            if !all && table.skip.is_none() && table.differences() == 0 {
+        for (i, table) in result.tables.iter().enumerate() {
+            let same = table.result.as_ref().is_ok_and(|d| d.counts == [0; 3]);
+            if !c.all_tables && same {
                 continue;
             }
             let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
-            let name = table.name;
+            let title = table.title();
+            let name = title.as_str();
             resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, name));
             if resp.clicked() {
-                selected = i;
+                c.selected = i;
             }
-            if selected == i {
+            if c.selected == i {
                 ui.painter().rect_filled(row, t.r_small(), t.row_selected);
             } else if resp.hovered() || resp.has_focus() {
                 ui.painter().rect_filled(row, t.r_small(), t.row_hover);
@@ -307,17 +277,18 @@ fn table_list(ui: &mut Ui, t: &Tokens, c: &mut DataSyncTab) {
                     .max_rect(row.shrink2(vec2(8.0, 0.0)))
                     .layout(Layout::left_to_right(Align::Center)),
                 |ui| {
-                    let ticked = KINDS.iter().filter(|k| table.selected(**k) > 0).count();
-                    let possible = table.counts.iter().filter(|n| **n > 0).count();
-                    let mut on = ticked > 0 && ticked == possible;
+                    let can = table.result.as_ref().map(possible).unwrap_or_default();
+                    let ticked = KINDS.iter().filter(|k| c.picked(i, **k) > 0).count();
+                    let choices = can.iter().filter(|x| **x).count();
+                    let mut on = ticked > 0 && ticked == choices;
                     let r = ui.add_enabled(
-                        possible > 0,
-                        Checkbox::new(&mut on, "").indeterminate(ticked > 0 && ticked < possible),
+                        choices > 0,
+                        Checkbox::new(&mut on, "").indeterminate(ticked > 0 && ticked < choices),
                     );
-                    r.widget_info(|| WidgetInfo::selected(egui::Role::CheckBox, possible > 0, on, name));
+                    r.widget_info(|| WidgetInfo::selected(egui::Role::CheckBox, choices > 0, on, name));
                     if r.changed() {
-                        table.toggle();
-                        selected = i;
+                        c.toggle(i);
+                        c.selected = i;
                     }
                     icons::show(ui, Icon::Table, 14.0, t.object);
                     ui.add(egui::Label::new(name).selectable(false).truncate());
@@ -325,16 +296,17 @@ fn table_list(ui: &mut Ui, t: &Tokens, c: &mut DataSyncTab) {
                         let text = |ui: &mut Ui, s: String, color| {
                             ui.add(egui::Label::new(RichText::new(s).size(11.5).color(color)).selectable(false));
                         };
-                        if table.skip.is_some() {
-                            text(ui, tr("not comparable").into(), t.text_muted);
-                        } else if table.differences() == 0 {
-                            text(ui, tr("identical").into(), t.text_muted);
-                        } else {
+                        match &table.result {
+                            Err(Reason::Failed(_)) => text(ui, tr("error").into(), t.danger),
+                            Err(_) => text(ui, tr("not comparable").into(), t.text_muted),
+                            Ok(d) if d.counts == [0; 3] => text(ui, tr("identical").into(), t.text_muted),
                             // Right to left: deletes first, so that the line reads + ~ −.
-                            for (k, sign) in [(Kind::Delete, "−"), (Kind::Update, "~"), (Kind::Insert, "+")] {
-                                let n = table.counts[k as usize];
-                                if n > 0 {
-                                    text(ui, format!("{sign}{}", group_digits(n)), kind_color(k, t));
+                            Ok(d) => {
+                                for (k, sign) in [(DELETE, "−"), (UPDATE, "~"), (INSERT, "+")] {
+                                    let n = get(&d.counts, k);
+                                    if n > 0 {
+                                        text(ui, format!("{sign}{}", group_digits(n)), kind_color(k, t));
+                                    }
                                 }
                             }
                         }
@@ -343,121 +315,171 @@ fn table_list(ui: &mut Ui, t: &Tokens, c: &mut DataSyncTab) {
             );
         }
     });
-    c.selected = selected;
 }
 
 fn detail(ui: &mut Ui, t: &Tokens, c: &mut DataSyncTab) {
     let selected = c.selected;
-    let preview = &mut c.preview;
-    let Some(table) = c.result.as_mut().and_then(|r| r.get_mut(selected)) else {
+    let Some(result) = c.result.clone() else { return };
+    let Some(table) = result.tables.get(selected) else {
+        ui.add_space(20.0);
+        ui.label(widgets::muted(t, tr("No tables to compare.")));
         return;
     };
     ScrollArea::vertical().id_salt("data_detail").show(ui, |ui| {
         ui.add_space(8.0);
-        ui.label(RichText::new(table.name).size(16.0).strong());
-        if let Some(skip) = table.skip {
-            ui.label(widgets::muted(t, skip_text(skip)));
-            return;
-        }
+        ui.label(RichText::new(table.title()).size(16.0).strong());
+        let d = match &table.result {
+            Ok(d) => d,
+            Err(r) => {
+                ui.label(widgets::muted(t, reason_text(r)));
+                return;
+            }
+        };
+        let key: Vec<&str> = d
+            .plan
+            .columns
+            .iter()
+            .filter(|c| c.key)
+            .map(|c| c.name.as_str())
+            .collect();
         ui.label(widgets::muted(
             t,
             trf(
                 "Rows are matched by {key}. {same} rows are identical.",
-                &[("key", table.key), ("same", &group_digits(table.same))],
+                &[("key", &key.join(", ")), ("same", &group_digits(d.same))],
             ),
         ));
         ui.add_space(10.0);
-        if table.differences() == 0 {
-            ui.label(tr("Nothing to do: both sides have the same rows."));
-            return;
-        }
+        let can = possible(d);
         for k in KINDS {
-            let i = k as usize;
-            let n = table.counts[i];
+            let n = get(&d.counts, k);
             let number = group_digits(n);
             let text = match k {
-                Kind::Insert => trf("Insert {n} new rows", &[("n", &number)]),
-                Kind::Update => trf("Update {n} changed rows", &[("n", &number)]),
-                Kind::Delete => trf("Delete {n} rows that only the target has", &[("n", &number)]),
+                INSERT => trf("Insert {n} new rows", &[("n", &number)]),
+                UPDATE => trf("Update {n} changed rows", &[("n", &number)]),
+                _ => trf("Delete {n} rows that only the target has", &[("n", &number)]),
             };
-            let text = if n > 0 && table.take[i] {
+            let Some(on) = c.takes.get_mut(selected).and_then(|x| x.get_mut(k)) else {
+                continue;
+            };
+            let text = if *on {
                 RichText::new(text).color(kind_color(k, t))
             } else {
                 RichText::new(text)
             };
-            ui.add_enabled(n > 0, Checkbox::new(&mut table.take[i], text));
+            ui.add_enabled(get(&can, k), Checkbox::new(on, text));
         }
-        ui.add_space(6.0);
-        let used = table.columns.iter().filter(|c| c.1).count();
-        let title = trf(
-            "Columns to compare ({n} of {total})",
-            &[("n", &used.to_string()), ("total", &table.columns.len().to_string())],
-        );
-        CollapsingHeader::new(title).id_salt("data_columns").show(ui, |ui| {
+        if d.plan.no_insert && get(&d.counts, INSERT) > 0 {
             ui.label(widgets::muted(
                 t,
-                tr("Leave out columns that may differ, for example a time of the last change."),
+                tr("No new rows here: a required column cannot be copied."),
             ));
-            let key = table.key;
-            ui.horizontal_wrapped(|ui| {
-                for (name, on) in &mut table.columns {
-                    ui.add_enabled(*name != key, Checkbox::new(on, *name));
-                }
-            });
-        });
+        }
+        if d.plan.no_delete && get(&d.counts, DELETE) > 0 {
+            ui.label(widgets::muted(
+                t,
+                tr("No deletions here: they would change other rows of this table by cascade."),
+            ));
+        }
+        ui.add_space(6.0);
+        column_choice(ui, t, c, &table.title(), d);
 
         ui.add_space(12.0);
         // The kind shown: the chosen one, else the first that has rows.
-        let shown = preview
-            .filter(|k| table.counts[*k as usize] > 0)
-            .or_else(|| KINDS.into_iter().find(|k| table.counts[*k as usize] > 0));
-        let Some(mut shown) = shown else { return };
-        let labels: Vec<(Kind, String)> = KINDS
+        let has = |k: &usize| get(&d.counts, *k) > 0;
+        let shown = c.preview.filter(has).or_else(|| KINDS.into_iter().find(has));
+        let Some(mut shown) = shown else {
+            ui.label(tr("Nothing to do: both sides have the same rows."));
+            return;
+        };
+        let labels: Vec<(usize, String)> = KINDS
             .into_iter()
-            .map(|k| {
-                (
-                    k,
-                    format!("{} ({})", kind_label(k), group_digits(table.counts[k as usize])),
-                )
-            })
+            .map(|k| (k, format!("{} ({})", kind_label(k), group_digits(get(&d.counts, k)))))
             .collect();
-        let labels: Vec<(Kind, &str)> = labels.iter().map(|(k, l)| (*k, l.as_str())).collect();
+        let labels: Vec<(usize, &str)> = labels.iter().map(|(k, l)| (*k, l.as_str())).collect();
         if widgets::segmented(ui, t, &mut shown, &labels) {
-            *preview = Some(shown);
+            c.preview = Some(shown);
         }
         ui.add_space(8.0);
-        row_grid(ui, t, table, shown);
+        row_grid(ui, t, d, shown);
     });
 }
 
-fn row_grid(ui: &mut Ui, t: &Tokens, table: &Table, kind: Kind) {
-    let rows: Vec<&Row> = table.rows.iter().filter(|r| r.kind == kind).collect();
+fn column_choice(ui: &mut Ui, t: &Tokens, c: &mut DataSyncTab, table: &str, d: &Diff) {
+    let left = c.ignored.entry(table.to_string()).or_default();
+    // Start from what the shown comparison left out.
+    if left.is_empty()
+        && let Some(result) = &c.result
+        && let Some(list) = result.ignored.get(table)
+    {
+        left.extend(list.iter().cloned());
+    }
+    let choosable = |note: Option<Note>| matches!(note, None | Some(Note::Ignored));
+    let columns: Vec<_> = d.plan.columns.iter().filter(|c| !c.key && choosable(c.note)).collect();
+    let used = columns.iter().filter(|c| !left.contains(&c.name)).count();
+    let title = trf(
+        "Columns to compare ({n} of {total})",
+        &[("n", &used.to_string()), ("total", &columns.len().to_string())],
+    );
+    CollapsingHeader::new(title).id_salt("data_columns").show(ui, |ui| {
+        ui.label(widgets::muted(
+            t,
+            tr("Leave out columns that may differ, for example a time of the last change. New rows still get their value."),
+        ));
+        ui.horizontal_wrapped(|ui| {
+            for column in &columns {
+                let mut on = !left.contains(&column.name);
+                if ui.checkbox(&mut on, column.name.as_str()).changed() {
+                    if on {
+                        left.remove(&column.name);
+                    } else {
+                        left.insert(column.name.clone());
+                    }
+                }
+            }
+        });
+    });
+    for (name, note) in d.plan.left_out.iter().filter(|(_, n)| *n != Note::Ignored) {
+        ui.label(widgets::muted(
+            t,
+            trf(
+                "Not compared: {column} ({why})",
+                &[("column", name), ("why", note_text(*note))],
+            ),
+        ));
+    }
+}
+
+fn row_grid(ui: &mut Ui, t: &Tokens, d: &Diff, kind: usize) {
+    let rows: Vec<_> = d.samples.iter().filter(|r| r.kind == kind).collect();
     ScrollArea::horizontal().id_salt("data_rows").show(ui, |ui| {
         egui::Grid::new("data_grid")
             .striped(true)
             .spacing(vec2(22.0, 8.0))
             .show(ui, |ui| {
-                for (name, _) in &table.columns {
-                    ui.label(widgets::muted(t, *name).size(11.5));
+                for column in &d.plan.columns {
+                    ui.label(widgets::muted(t, column.name.as_str()).size(11.5));
                 }
                 ui.end_row();
                 for r in &rows {
                     for (target, source) in &r.cells {
+                        let target = target.as_deref().unwrap_or("");
+                        let source = source.as_deref().unwrap_or("");
                         match kind {
-                            Kind::Insert => {
-                                ui.label(RichText::new(*source).monospace());
+                            INSERT => {
+                                ui.label(RichText::new(source).monospace());
                             }
-                            Kind::Delete => {
-                                ui.label(RichText::new(*target).monospace().color(t.danger));
+                            DELETE => {
+                                ui.label(RichText::new(target).monospace().color(t.danger));
                             }
-                            Kind::Update if target == source => {
-                                ui.label(widgets::muted(t, *source).monospace());
+                            _ if target == source => {
+                                ui.label(widgets::muted(t, source).monospace());
                             }
                             // Old above new, so that wide rows stay narrow.
-                            Kind::Update => {
+                            _ => {
                                 ui.vertical(|ui| {
-                                    ui.label(widgets::muted(t, *target).monospace().strikethrough());
-                                    ui.label(RichText::new(*source).monospace().strong().color(t.warning));
+                                    ui.label(widgets::muted(t, target).monospace().strikethrough());
+                                    ui.label(RichText::new(source).monospace().strong().color(t.warning));
                                 });
                             }
                         }
@@ -467,7 +489,7 @@ fn row_grid(ui: &mut Ui, t: &Tokens, table: &Table, kind: Kind) {
             });
     });
     ui.add_space(6.0);
-    let total = group_digits(table.counts[kind as usize]);
+    let total = group_digits(get(&d.counts, kind));
     ui.label(widgets::muted(
         t,
         trf(
@@ -477,8 +499,164 @@ fn row_grid(ui: &mut Ui, t: &Tokens, table: &Table, kind: Kind) {
     ));
 }
 
+fn report_line(ui: &mut Ui, t: &Tokens, c: &mut DataSyncTab) {
+    if let Some(error) = &c.error {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(10.0);
+            icons::show(ui, Icon::Warning, 13.0, t.danger);
+            ui.label(RichText::new(error).color(t.danger));
+        });
+    }
+    if c.outdated() {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(10.0);
+            icons::show(ui, Icon::Warning, 13.0, t.warning);
+            let text = tr("The columns to compare changed: compare again.");
+            ui.label(RichText::new(text).color(t.warning));
+        });
+    }
+    let Some((report, state)) = &c.report else { return };
+    let mut dismiss = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(10.0);
+        let [i, u, d] = report.changed.map(group_digits);
+        let counts = [("i", i.as_str()), ("u", u.as_str()), ("d", d.as_str())];
+        let done = trf("{i} rows inserted, {u} updated, {d} deleted", &counts);
+        if *state == JobState::Done {
+            icons::show(ui, Icon::Check, 13.0, t.success);
+            ui.label(done);
+        } else {
+            icons::show(ui, Icon::Warning, 13.0, t.danger);
+            let head = match &report.failed {
+                Some((table, why)) => trf("Stopped at table {table}: {why}", &[("table", table), ("why", why)]),
+                None => match state {
+                    JobState::Failed(e) => e.clone(),
+                    _ => tr("Cancelled.").into(),
+                },
+            };
+            ui.label(RichText::new(head).color(t.danger));
+            ui.label(trf("Saved before that: {done}", &[("done", &done)]));
+        }
+        dismiss = ui.button(tr("OK")).clicked();
+    });
+    if dismiss {
+        c.report = None;
+    }
+}
+
+impl App {
+    /// Compare the two databases of the data tab at `index`.
+    pub(crate) fn start_data_compare(&mut self, index: usize) {
+        let Some(Tab::DataSync(c)) = self.tabs.get(index) else {
+            return;
+        };
+        let (Some(source), Some(target)) = (c.source.conn, c.target.conn) else {
+            return;
+        };
+        let ignore: HashMap<&String, &BTreeSet<String>> = c.ignored.iter().filter(|(_, s)| !s.is_empty()).collect();
+        let params = json!({
+            "source": {"conn": source, "db": c.source.db},
+            "target": {"conn": target, "db": c.target.db},
+            "ignore": ignore,
+        });
+        let job = self
+            .exec("data.compare", params)
+            .and_then(|r| r.get("job").and_then(serde_json::Value::as_u64));
+        if let Some(Tab::DataSync(c)) = self.tabs.get_mut(index) {
+            c.compare_job = job;
+            c.result = None;
+            c.error = None;
+        }
+    }
+
+    /// Confirmed by the user: apply the ticked changes of the active tab.
+    pub(crate) fn start_data_sync(&mut self) {
+        let index = self.active;
+        let Some(Tab::DataSync(c)) = self.tabs.get(index) else {
+            return;
+        };
+        let (Some(compare), tables) = (c.compare_job, c.selection()) else {
+            return;
+        };
+        if c.busy() || c.outdated() || tables.is_empty() {
+            return;
+        }
+        let job = self
+            .exec(
+                "data.sync",
+                json!({"job": compare, "tables": tables, "confirmed": true}),
+            )
+            .and_then(|r| r.get("job").and_then(serde_json::Value::as_u64));
+        if let Some(Tab::DataSync(c)) = self.tabs.get_mut(index) {
+            c.sync_job = job;
+            c.report = None;
+        }
+    }
+
+    /// Take what finished jobs of the data tab at `index` brought.
+    fn poll_data_sync(&mut self, index: usize) {
+        let Some(Tab::DataSync(c)) = self.tabs.get(index) else {
+            return;
+        };
+        let state = |id: JobId| self.s.jobs.get(id).map(|j| j.state.clone());
+        if let Some(id) = c.sync_job {
+            let state = state(id).unwrap_or(JobState::Cancelled);
+            if state.is_active() {
+                return;
+            }
+            let report = self.s.data_report(id).unwrap_or_default();
+            if let Some(Tab::DataSync(c)) = self.tabs.get_mut(index) {
+                c.sync_job = None;
+                c.report = Some((report, state));
+            }
+            // Show what is left, whatever happened.
+            self.start_data_compare(index);
+            return;
+        }
+        let Some(id) = c.compare_job.filter(|_| c.result.is_none() && c.error.is_none()) else {
+            return;
+        };
+        let (result, error) = match state(id) {
+            Some(s) if s.is_active() => return,
+            Some(JobState::Failed(e)) => (None, Some(e)),
+            Some(JobState::Done) => (self.s.data_comparison(id), None),
+            _ => (None, Some(tr("Cancelled.").to_string())),
+        };
+        if let Some(Tab::DataSync(c)) = self.tabs.get_mut(index) {
+            match result {
+                Some(r) => c.show(r),
+                None => c.error = error.or_else(|| Some(tr("Unexpected answer").into())),
+            }
+        }
+    }
+}
+
+/// Spinner, what the job is doing and a button to stop it.
+fn progress(app: &mut App, ui: &mut Ui, job: JobId, what: &str) {
+    let Some(info) = app.s.jobs.get(job) else { return };
+    let text = trf(
+        "{what} {table} ({rows} rows)",
+        &[
+            ("what", what),
+            ("table", &info.progress.step),
+            ("rows", &group_digits(info.progress.rows)),
+        ],
+    );
+    let mut cancel = false;
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        ui.spinner();
+        ui.label(text);
+        cancel = ui.button(tr("Cancel")).clicked();
+    });
+    if cancel {
+        app.exec("job.cancel", json!({ "job": job }));
+    }
+}
+
 pub(crate) fn data_sync_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
     let i = app.active;
+    app.poll_data_sync(i);
     let list = choices(app);
     let Some(Tab::DataSync(c)) = app.tabs.get(i) else {
         return;
@@ -494,22 +672,18 @@ pub(crate) fn data_sync_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
     ui.add_space(8.0);
     let (go, connect) = chooser(ui, t, c, &list);
     ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.add_space(10.0);
-        icons::show(ui, Icon::Warning, 13.0, t.warning);
-        let text = tr("Click dummy: example data, nothing is read or changed.");
-        ui.label(RichText::new(text).color(t.warning));
-        if c.applied {
-            ui.add_space(14.0);
-            icons::show(ui, Icon::Check, 13.0, t.success);
-            ui.label(tr("Applied (example)."));
+    report_line(ui, t, c);
+    let running = match (c.sync_job, c.compare_job) {
+        (Some(job), _) => Some((job, tr("Applying:"))),
+        (None, Some(job)) if c.result.is_none() && c.error.is_none() => Some((job, tr("Comparing:"))),
+        _ => None,
+    };
+    if let Some((job, what)) = running {
+        progress(app, ui, job, what);
+    } else if c.result.is_none() {
+        if c.error.is_none() {
+            start_page(ui, t);
         }
-    });
-    if go {
-        c.show_example();
-    }
-    if c.result.is_none() {
-        start_page(ui, t);
     } else {
         ui.horizontal(|ui| {
             ui.add_space(10.0);
@@ -542,6 +716,7 @@ pub(crate) fn data_sync_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
         ui.painter()
             .rect_filled(footer_rect.shrink2(vec2(1.0, 1.0)), CornerRadius::ZERO, t.surface);
         let ([inserts, updates, deletes], tables) = c.totals();
+        let ready = tables > 0 && !c.outdated();
         ui.scope_builder(
             UiBuilder::new()
                 .max_rect(footer_rect.shrink2(vec2(12.0, 6.0)))
@@ -549,7 +724,7 @@ pub(crate) fn data_sync_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
             |ui| {
                 ui.label(summary(inserts, updates, deletes, tables));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_enabled_ui(tables > 0, |ui| {
+                    ui.add_enabled_ui(ready, |ui| {
                         if widgets::primary(ui, t, tr("Apply to target…")).clicked() {
                             open = Some(Dialog::DataApply { typed: String::new() });
                         }
@@ -566,6 +741,9 @@ pub(crate) fn data_sync_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
     }
     if let Some(conn) = connect {
         app.connect(conn);
+    }
+    if go {
+        app.start_data_compare(i);
     }
 }
 
@@ -591,20 +769,30 @@ impl App {
 
     pub(crate) fn data_script_dialog(&mut self, ui: &mut Ui, t: &Tokens) -> Outcome {
         ui.set_width(620.0);
-        let dialect = dbcraft_sql::Dialect::MySql;
-        header(ui, t, Icon::Query, t.accent, tr("SQL (example)"));
+        let Some(c) = self.data_sync_of_active() else {
+            return Outcome::Close;
+        };
+        let Some(result) = &c.result else {
+            return Outcome::Close;
+        };
+        let mut sql = String::new();
+        for (table, take) in result.tables.iter().zip(&c.takes) {
+            let Ok(d) = &table.result else { continue };
+            for s in d.samples.iter().filter(|s| get(take, s.kind) && !s.sql.is_empty()) {
+                sql.push_str(&s.sql);
+                sql.push_str(";\n");
+            }
+        }
+        let dialect = result.dialect;
+        header(ui, t, Icon::Query, t.accent, tr("SQL (examples)"));
         ui.label(widgets::muted(
             t,
             tr("The first statements of each kind. Large comparisons are not listed in full."),
         ));
         ui.add_space(6.0);
-        sql_view(
-            ui,
-            t,
-            "INSERT INTO `coupons` (`id`, `code`, `percent`, `valid_until`)\n  VALUES (1217, 'WINTER27', 15, '2027-02-28');\n\
-             UPDATE `coupons` SET `percent` = 20, `valid_until` = '2026-12-31' WHERE `id` = 88;",
-            dialect,
-        );
+        ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+            sql_view(ui, t, sql.trim_end(), dialect);
+        });
         let mut out = Outcome::Keep;
         footer(ui, |ui| {
             if widgets::primary(ui, t, tr("Close")).clicked() {
@@ -635,7 +823,7 @@ impl App {
         ui.label(summary(inserts, updates, deletes, tables));
         ui.label(widgets::muted(
             t,
-            tr("Each table is changed in one transaction: an error leaves that table as it was. Referenced tables come first."),
+            tr("First new and changed rows, then deletions, each table in one transaction: an error stops everything and leaves that table as it was. The table is locked while it is changed, and its triggers run."),
         ));
         if needs_name {
             ui.add_space(8.0);
@@ -660,15 +848,13 @@ impl App {
             }
         });
         if apply {
-            if let Some(Tab::DataSync(c)) = self.tabs.get_mut(self.active) {
-                c.applied = true;
-            }
+            self.start_data_sync();
             out = Outcome::Close;
         }
         out
     }
 
-    /// The example as a scene, for screenshots and UI tests.
+    /// An example as a scene, for screenshots and UI tests: the demo databases cannot stream.
     pub(crate) fn data_sync_scene(&mut self) {
         self.open_data_sync();
         if let Some(Tab::DataSync(c)) = self.tabs.get_mut(self.active) {
@@ -680,7 +866,139 @@ impl App {
                 conn: Some(1),
                 db: "shop".into(),
             };
-            c.show_example();
+            c.show(Arc::new(example()));
         }
+    }
+}
+
+fn example() -> Comparison {
+    use dbcraft_core::{ColumnInfo, ObjectPath, TableInfo};
+    use dbcraft_engine::datasync::{Sample, TableResult};
+    use dbcraft_sql::Dialect;
+
+    let table = |name: &str, columns: &[&str]| TableInfo {
+        path: ObjectPath::new("shop", "", name),
+        rows_estimate: 0,
+        columns: columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| ColumnInfo {
+                name: (*c).into(),
+                ty: if i == 0 { "int".into() } else { "varchar(60)".into() },
+                nullable: i > 0,
+                pk: i == 0,
+                ..ColumnInfo::default()
+            })
+            .collect(),
+        indexes: Vec::new(),
+        foreign_keys: Vec::new(),
+        checks: Vec::new(),
+        comment: String::new(),
+        rebuild_blocked: String::new(),
+    };
+    let row = |kind: usize, cells: &[(&str, &str)], sql: &str| Sample {
+        kind,
+        cells: cells
+            .iter()
+            .map(|(a, b)| {
+                let side = |v: &str| (!v.is_empty()).then(|| v.to_string());
+                (side(a), side(b))
+            })
+            .collect(),
+        sql: sql.into(),
+    };
+    let compared = |name: &str, columns: &[&str], counts: [u64; 3], same: u64, samples: Vec<Sample>| {
+        let info = table(name, columns);
+        let result = dbcraft_sql::datasync::plan(Some(&info), &info, &[], &[], Dialect::MySql)
+            .map_err(Reason::Plan)
+            .map(|plan| Diff {
+                plan,
+                counts,
+                same,
+                fingerprint: [0; 3],
+                samples,
+            });
+        TableResult {
+            schema: String::new(),
+            name: name.into(),
+            result,
+        }
+    };
+    let skipped = |name: &str, skip| TableResult {
+        schema: String::new(),
+        name: name.into(),
+        result: Err(Reason::Plan(skip)),
+    };
+    Comparison {
+        source: (2, "shop".into()),
+        target: (1, "shop".into()),
+        dialect: Dialect::MySql,
+        ignored: HashMap::new(),
+        tables: vec![
+            compared(
+                "coupons",
+                &["id", "code", "percent", "valid_until"],
+                [12, 3, 2],
+                1_204,
+                vec![
+                    row(
+                        INSERT,
+                        &[("", "1217"), ("", "WINTER27"), ("", "15"), ("", "2027-02-28")],
+                        "INSERT INTO `coupons` (`id`, `code`, `percent`, `valid_until`) VALUES (1217, 'WINTER27', '15', '2027-02-28')",
+                    ),
+                    row(
+                        INSERT,
+                        &[("", "1218"), ("", "NEWYEAR"), ("", "10"), ("", "2027-01-15")],
+                        "INSERT INTO `coupons` (`id`, `code`, `percent`, `valid_until`) VALUES (1218, 'NEWYEAR', '10', '2027-01-15')",
+                    ),
+                    row(
+                        UPDATE,
+                        &[
+                            ("88", "88"),
+                            ("AUTUMN", "AUTUMN"),
+                            ("10", "20"),
+                            ("2026-11-30", "2026-12-31"),
+                        ],
+                        "UPDATE `coupons` SET `percent` = '20', `valid_until` = '2026-12-31' WHERE `id` = 88",
+                    ),
+                    row(
+                        DELETE,
+                        &[("940", ""), ("TEST", ""), ("100", ""), ("2030-01-01", "")],
+                        "DELETE FROM `coupons` WHERE `id` = 940",
+                    ),
+                ],
+            ),
+            compared(
+                "customers",
+                &["id", "name", "country", "updated_at"],
+                [0, 41, 0],
+                48_190,
+                vec![row(
+                    UPDATE,
+                    &[
+                        ("17", "17"),
+                        ("Ada Berg", "Ada Berg"),
+                        ("DE", "AT"),
+                        ("2026-10-02 09:14", "2026-12-28 16:40"),
+                    ],
+                    "UPDATE `customers` SET `country` = 'AT', `updated_at` = '2026-12-28 16:40' WHERE `id` = 17",
+                )],
+            ),
+            compared(
+                "countries",
+                &["id", "iso", "name"],
+                [249, 0, 0],
+                0,
+                vec![row(
+                    INSERT,
+                    &[("", "1"), ("", "AD"), ("", "Andorra")],
+                    "INSERT INTO `countries` (`id`, `iso`, `name`) VALUES (1, 'AD', 'Andorra')",
+                )],
+            ),
+            compared("settings", &["id", "name", "value"], [0, 0, 0], 36, Vec::new()),
+            skipped("audit_log", Skip::NoKey),
+            skipped("orders", Skip::Columns),
+            skipped("tmp_import_2024", Skip::Missing),
+        ],
     }
 }

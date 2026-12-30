@@ -1739,24 +1739,130 @@ pub const TABLE: &[(&str, &str)] = &[
         "Lass Spalten weg, die abweichen dürfen, zum Beispiel den Zeitpunkt der letzten Änderung.",
     ),
     ("Showing {n} of {total} rows", "{n} von {total} Zeilen angezeigt"),
-    (
-        "Click dummy: example data, nothing is read or changed.",
-        "Klickdummy: Beispieldaten, es wird nichts gelesen oder geändert.",
-    ),
-    ("Applied (example).", "Angewendet (Beispiel)."),
     ("Show SQL…", "SQL anzeigen …"),
     (
         "Selected: {i} new, {u} changed, {d} deleted rows in {tables} tables",
         "Ausgewählt: {i} neue, {u} geänderte, {d} gelöschte Zeilen in {tables} Tabellen",
     ),
-    ("SQL (example)", "SQL (Beispiel)"),
     (
         "The first statements of each kind. Large comparisons are not listed in full.",
         "Die ersten Anweisungen jeder Art. Große Vergleiche werden nicht vollständig aufgelistet.",
     ),
     (
-        "Each table is changed in one transaction: an error leaves that table as it was. Referenced tables come first.",
-        "Jede Tabelle wird in einer Transaktion geändert: Bei einem Fehler bleibt sie, wie sie war. Referenzierte Tabellen kommen zuerst.",
+        "The target table uses the {engine} engine, which cannot undo changes.",
+        "Die Zieltabelle nutzt die Engine {engine}, die Änderungen nicht zurücknehmen kann.",
+    ),
+    (
+        "A trigger of the target table replaces what is written to it.",
+        "Ein Trigger der Zieltabelle ersetzt, was in sie geschrieben wird.",
+    ),
+    ("error", "Fehler"),
+    ("No tables to compare.", "Keine Tabellen zu vergleichen."),
+    (
+        "No new rows here: a required column cannot be copied.",
+        "Hier keine neuen Zeilen: Eine Pflichtspalte kann nicht kopiert werden.",
+    ),
+    (
+        "No deletions here: they would change other rows of this table by cascade.",
+        "Hier kein Löschen: Es würde per Kaskade andere Zeilen dieser Tabelle ändern.",
+    ),
+    (
+        "Leave out columns that may differ, for example a time of the last change. New rows still get their value.",
+        "Lass Spalten weg, die abweichen dürfen, zum Beispiel den Zeitpunkt der letzten Änderung. Neue Zeilen bekommen ihren Wert trotzdem.",
+    ),
+    ("Not compared: {column} ({why})", "Nicht verglichen: {column} ({why})"),
+    (
+        "The columns to compare changed: compare again.",
+        "Die Spaltenauswahl hat sich geändert: Vergleiche erneut.",
+    ),
+    (
+        "{i} rows inserted, {u} updated, {d} deleted",
+        "{i} Zeilen eingefügt, {u} aktualisiert, {d} gelöscht",
+    ),
+    (
+        "Stopped at table {table}: {why}",
+        "Abgebrochen bei Tabelle {table}: {why}",
+    ),
+    ("Cancelled.", "Abgebrochen."),
+    ("Saved before that: {done}", "Davor gespeichert: {done}"),
+    ("{what} {table} ({rows} rows)", "{what} {table} ({rows} Zeilen)"),
+    ("Applying:", "Wird angewendet:"),
+    ("Comparing:", "Wird verglichen:"),
+    ("SQL (examples)", "SQL (Beispiele)"),
+    (
+        "First new and changed rows, then deletions, each table in one transaction: an error stops everything and leaves that table as it was. The table is locked while it is changed, and its triggers run.",
+        "Zuerst neue und geänderte Zeilen, dann Löschungen, je Tabelle in einer Transaktion: Ein Fehler stoppt alles und lässt diese Tabelle, wie sie war. Die Tabelle ist währenddessen gesperrt, und ihre Trigger laufen.",
+    ),
+    (
+        "Only two databases of the same type (MySQL/MariaDB or SQL Server) can be compared",
+        "Vergleichen lassen sich nur zwei Datenbanken desselben Typs (MySQL/MariaDB oder SQL Server)",
+    ),
+    (
+        "Source and target are the same database",
+        "Quelle und Ziel sind dieselbe Datenbank",
+    ),
+    (
+        "Data changes: confirm them first (confirmed: true)",
+        "Datenänderungen: erst bestätigen (confirmed: true)",
+    ),
+    (
+        "The comparison is not there any more. Compare again.",
+        "Den Vergleich gibt es nicht mehr. Vergleiche erneut.",
+    ),
+    ("Compare data: {db}", "Daten vergleichen: {db}"),
+    ("Synchronise data: {db}", "Daten abgleichen: {db}"),
+    (
+        "Compare the data of two databases",
+        "Daten zweier Datenbanken vergleichen",
+    ),
+    ("Apply a data comparison", "Datenvergleich anwenden"),
+    (
+        "A value cannot be read correctly (invalid text or date)",
+        "Ein Wert lässt sich nicht korrekt lesen (ungültiger Text oder Datum)",
+    ),
+    (
+        "The table is too large to compare",
+        "Die Tabelle ist zu groß zum Vergleichen",
+    ),
+    ("Two rows have the same key", "Zwei Zeilen haben denselben Schlüssel"),
+    (
+        "The source did not send all rows",
+        "Die Quelle hat nicht alle Zeilen geliefert",
+    ),
+    (
+        "A statement changed {n} rows instead of one",
+        "Eine Anweisung hat {n} Zeilen statt einer geändert",
+    ),
+    (
+        "Rows in {tables} still belong to a row that would be deleted; deleting it would change them",
+        "Zeilen in {tables} gehören noch zu einer Zeile, die gelöscht würde; das Löschen würde sie ändern",
+    ),
+    (
+        "The rows changed since the comparison. Compare again.",
+        "Die Zeilen haben sich seit dem Vergleich geändert. Vergleiche erneut.",
+    ),
+    (
+        "A trigger ended the transaction; check the table",
+        "Ein Trigger hat die Transaktion beendet; prüfe die Tabelle",
+    ),
+    (
+        "It is not known whether the changes were saved. Compare again. ({error})",
+        "Unklar, ob die Änderungen gespeichert wurden. Vergleiche erneut. ({error})",
+    ),
+    ("{n} tables compared", "{n} Tabellen verglichen"),
+    ("Stopped at table {table}", "Abgebrochen bei Tabelle {table}"),
+    ("Unknown table", "Unbekannte Tabelle"),
+    ("This table was not compared", "Diese Tabelle wurde nicht verglichen"),
+    (
+        "The structure changed since the comparison. Compare again.",
+        "Die Struktur hat sich seit dem Vergleich geändert. Vergleiche erneut.",
+    ),
+    ("left out by you", "von dir ausgenommen"),
+    ("type cannot be copied safely", "Typ lässt sich nicht sicher kopieren"),
+    ("identity cannot be updated", "Identity lässt sich nicht ändern"),
+    (
+        "changing it would change other tables",
+        "eine Änderung würde andere Tabellen ändern",
     ),
     ("Reading both databases …", "Beide Datenbanken werden gelesen …"),
     (

@@ -63,7 +63,8 @@ pub struct Diff {
     /// Inserted, updated, deleted.
     pub counts: [u64; 3],
     pub same: u64,
-    fingerprint: [u128; 3],
+    /// Order-independent digest of the changes per kind.
+    pub fingerprint: [u128; 3],
     pub samples: Vec<Sample>,
 }
 

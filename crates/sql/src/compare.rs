@@ -183,7 +183,7 @@ impl TableDiff {
 }
 
 /// `int(11)` (MariaDB, older MySQL) and `int` are the same type.
-fn normal_type(ty: &str) -> String {
+pub(crate) fn normal_type(ty: &str) -> String {
     let ty = ty.trim();
     // The values of an ENUM or SET keep their case.
     if let Some((base, rest)) = ty.split_once('(')

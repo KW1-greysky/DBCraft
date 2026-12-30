@@ -8,6 +8,7 @@ pub mod agent;
 pub mod blob;
 pub mod cmd;
 pub mod csvimport;
+pub mod datasync;
 pub mod demo;
 pub mod dump;
 pub mod export;
@@ -27,6 +28,8 @@ mod tests;
 mod tests_blob;
 #[cfg(test)]
 mod tests_compare;
+#[cfg(test)]
+mod tests_datasync;
 #[cfg(test)]
 mod tests_dump;
 #[cfg(test)]
@@ -269,6 +272,9 @@ pub struct Session {
     pub saved: Vec<store::SavedQuery>,
     /// Export, import, dump and SQL file jobs (job panel).
     pub jobs: jobs::Jobs,
+    /// Results of data comparisons and synchronisations, by job.
+    pub(crate) data_compares: std::collections::BTreeMap<jobs::JobId, datasync::CompareSlot>,
+    pub(crate) data_syncs: std::collections::BTreeMap<jobs::JobId, datasync::SyncSlot>,
     /// Looking for and installing new releases.
     pub update: Updater,
     /// History changed since it was last written; written at most once a second.
@@ -325,6 +331,8 @@ impl Session {
             testers: HashMap::new(),
             saved: Vec::new(),
             jobs: jobs::Jobs::default(),
+            data_compares: Default::default(),
+            data_syncs: Default::default(),
             update: Updater::default(),
             history_dirty: false,
             history_saved: Instant::now(),
@@ -850,6 +858,34 @@ impl Session {
                 &[("error", &e.to_string())],
             )));
         }
+    }
+
+    /// What a job needs to open a further connection (the source of a data comparison).
+    pub(crate) fn job_login(&mut self, conn: ConnId) -> Result<datasync::Login> {
+        let Some(cfg) = self.conn(conn).cloned() else {
+            return err(dbcraft_i18n::tr("Unknown connection"));
+        };
+        match self.secret(&cfg).and_then(|s| self.ssh_access(&cfg).map(|a| (s, a))) {
+            Ok((secret, ssh)) => Ok(datasync::Login {
+                cfg,
+                secret: secret.map(zeroize::Zeroizing::new),
+                ssh,
+            }),
+            Err(e) => {
+                self.events.push(e);
+                err(dbcraft_i18n::tr("A password is needed first"))
+            }
+        }
+    }
+
+    /// The result of a finished data comparison.
+    pub fn data_comparison(&self, job: jobs::JobId) -> Option<std::sync::Arc<datasync::Comparison>> {
+        self.data_compares.get(&job)?.lock().ok()?.clone()
+    }
+
+    /// How far a synchronisation got.
+    pub fn data_report(&self, job: jobs::JobId) -> Option<datasync::SyncReport> {
+        Some(self.data_syncs.get(&job)?.lock().ok()?.clone())
     }
 
     /// Queue a job on its own server connection (same password and SSH access as the main

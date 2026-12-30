@@ -353,7 +353,7 @@ fn cell_with(v: mysql_async::Value, col: &Column, head: usize) -> Value {
                 ColumnType::MYSQL_TYPE_BIT => {
                     // BIT(n) arrives as big-endian bytes.
                     let n = b.iter().take(8).fold(0u64, |acc, x| (acc << 8) | u64::from(*x));
-                    Value::Int(i64::try_from(n).unwrap_or(i64::MAX))
+                    i64::try_from(n).map_or(Value::UInt(n), Value::Int)
                 }
                 ColumnType::MYSQL_TYPE_JSON => Value::Text(as_text()),
                 _ if binary => {

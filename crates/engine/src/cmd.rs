@@ -4,6 +4,7 @@
 //! Commands that need the server answer `{"request": id}` at once; the result arrives through
 //! `Session::tick` (GUI) or `Session::wait` (CLI) and is read with `request.get`.
 
+use crate::worker::{COMPARE_TABLES, DIAGRAM_TABLES};
 use dbcraft_core::{ConnConfig, ConnId, DbKind, Limits, ObjectPath, Outcome, TableDesign, TableInfo, Value};
 use dbcraft_driver::{CancelToken, SchemaChange};
 use dbcraft_i18n::{tr, trf};
@@ -546,7 +547,31 @@ fn schema_diagram(s: &mut Session, p: &Json) -> Result<Json> {
     let conn = req_conn(s, p)?;
     let db = req_str(p, "db")?.to_string();
     let schema = opt_str(p, "schema").to_string();
-    s.submit(conn, ReqKind::Diagram, Job::Diagram(db, schema)).map(request)
+    let limit = if opt_bool(p, "complete", false) {
+        COMPARE_TABLES
+    } else {
+        DIAGRAM_TABLES
+    };
+    s.submit(conn, ReqKind::Diagram, Job::Diagram(db, schema, limit))
+        .map(request)
+}
+
+/// Run the script of a structure comparison: statement by statement, stopping at the first
+/// error. Always confirmed, whatever the connection.
+fn schema_apply(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let db = req_str(p, "db")?.to_string();
+    let statements: Vec<String> = p
+        .get("statements")
+        .and_then(Json::as_array)
+        .ok_or_else(|| missing("statements"))?
+        .iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    if !opt_bool(p, "preview", false) && !opt_bool(p, "confirmed", false) {
+        return err(tr("Structure changes: confirm the statements first (confirmed: true)"));
+    }
+    run_ddl(s, conn, &db, p, statements, false)
 }
 
 fn table_ddl(s: &mut Session, p: &Json) -> Result<Json> {
@@ -2118,8 +2143,14 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec!(
         "schema.diagram",
         "Tables with their keys (for an ER diagram)",
-        "{conn, db, schema? (else all)}",
+        "{conn, db, schema? (else all), complete? (up to 2000 tables instead of 200)}",
         schema_diagram
+    ),
+    spec!(
+        "schema.apply",
+        "Run the statements of a structure comparison",
+        "{conn, db, statements: [sql], preview?, confirmed (required)}",
+        schema_apply
     ),
     spec!(
         "table.describe",

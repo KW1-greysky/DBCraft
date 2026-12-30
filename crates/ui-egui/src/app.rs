@@ -64,7 +64,7 @@ pub enum Tab {
     Query(QueryTab),
     Design(DesignTab),
     Diagram(DiagramTab),
-    /// Structure comparison (click dummy).
+    /// Structure comparison of two databases.
     Compare(Box<crate::compare::CompareTab>),
 }
 
@@ -891,7 +891,6 @@ pub enum Dialog {
     CompareScript,
     CompareApply {
         typed: String,
-        done: bool,
     },
     /// A newer release: notes, install, restart.
     Update,
@@ -1996,7 +1995,15 @@ impl App {
             self.active = i;
             return;
         }
-        self.tabs.push(Tab::Compare(Box::default()));
+        let mut tab = crate::compare::CompareTab::default();
+        // Start with the database selected in the tree as the source.
+        if let Some((conn, db, _)) = self
+            .selected_db()
+            .filter(|(c, _, _)| self.dialect(*c) != Dialect::Sqlite)
+        {
+            tab.source = crate::compare::Side { conn: Some(conn), db };
+        }
+        self.tabs.push(Tab::Compare(Box::new(tab)));
         self.active = self.tabs.len() - 1;
     }
 

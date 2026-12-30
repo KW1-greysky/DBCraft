@@ -16,7 +16,8 @@ pub(crate) enum Job {
     Objects(String, String),
     Describe(ObjectPath),
     /// Database, schema (empty = all).
-    Diagram(String, String),
+    /// Database, schema (empty = all), most tables to read.
+    Diagram(String, String, usize),
     Ddl(ObjectPath),
     /// Statements run in order; the first error stops the rest and runs `on_error`
     /// (ROLLBACK for changes applied in one transaction).
@@ -273,9 +274,11 @@ fn mark_lost(a: &mut Answer) {
 }
 
 /// Above this a diagram is unreadable, and each table costs several catalog queries.
-const DIAGRAM_TABLES: usize = 200;
+pub(crate) const DIAGRAM_TABLES: usize = 200;
+/// A structure comparison must see every table: more than this and it refuses.
+pub(crate) const COMPARE_TABLES: usize = 2000;
 
-fn diagram(conn: &mut dyn Connection, db: &str, schema: &str) -> dbcraft_driver::Result<Diagram> {
+fn diagram(conn: &mut dyn Connection, db: &str, schema: &str, limit: usize) -> dbcraft_driver::Result<Diagram> {
     let schemas = if schema.is_empty() {
         conn.schemas(db)?
     } else {
@@ -284,7 +287,7 @@ fn diagram(conn: &mut dyn Connection, db: &str, schema: &str) -> dbcraft_driver:
     let mut out = Diagram::default();
     for schema in schemas {
         for (name, _) in conn.objects(db, &schema)?.tables {
-            if out.tables.len() < DIAGRAM_TABLES {
+            if out.tables.len() < limit {
                 out.tables.push(conn.describe(&ObjectPath::new(db, &schema, &name))?);
             } else {
                 out.omitted += 1;
@@ -300,7 +303,7 @@ fn handle(conn: &mut dyn Connection, job: Job) -> Answer {
         Job::Schemas(db) => conn.schemas(&db).map(Answer::Schemas),
         Job::Objects(db, schema) => conn.objects(&db, &schema).map(Answer::Objects),
         Job::Describe(p) => conn.describe(&p).map(Answer::Table),
-        Job::Diagram(db, schema) => diagram(conn, &db, &schema).map(Answer::Diagram),
+        Job::Diagram(db, schema, limit) => diagram(conn, &db, &schema, limit).map(Answer::Diagram),
         Job::Ddl(p) => conn.ddl(&p).map(Answer::Ddl),
         Job::Change { change, statements } => {
             let t = Instant::now();

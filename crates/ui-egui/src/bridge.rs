@@ -525,6 +525,9 @@ impl App {
                 _ => Err(tr("Unexpected answer").into()),
             }
         };
+        if self.compare_answer(req, &state) {
+            return;
+        }
         let Some(i) = self.tabs.iter().position(|t| match t {
             Tab::Data(d) => d.req == Some(req) || d.apply_req == Some(req),
             Tab::Query(q) => q.req == Some(req),
@@ -809,23 +812,11 @@ impl App {
             d.cursor = Some((3, 2));
         }
         match scene {
-            "compare" => {
-                self.open_compare();
-                if let Some(Tab::Compare(c)) = self.tabs.get_mut(self.active) {
-                    c.compare();
-                    c.selected = 1;
-                }
-            }
+            "compare" => self.compare_scene(),
             "comparestart" => self.open_compare(),
             "compareapply" => {
-                self.open_compare();
-                if let Some(Tab::Compare(c)) = self.tabs.get_mut(self.active) {
-                    c.compare();
-                }
-                self.dialog = Some(Dialog::CompareApply {
-                    typed: String::new(),
-                    done: false,
-                });
+                self.compare_scene();
+                self.dialog = Some(Dialog::CompareApply { typed: String::new() });
             }
             "erd" => {
                 self.open_diagram(2, "shop", "");

@@ -124,8 +124,8 @@ impl App {
                 self.updates_dialog(ui, t)
             } else if matches!(d, Dialog::CompareScript) {
                 self.compare_script_dialog(ui, t)
-            } else if let Dialog::CompareApply { typed, done } = &mut d {
-                self.compare_apply_dialog(ui, t, typed, done)
+            } else if let Dialog::CompareApply { typed } = &mut d {
+                self.compare_apply_dialog(ui, t, typed)
             } else if matches!(d, Dialog::UpdateFailed) {
                 crate::updates::update_failed(ui, t)
             } else if matches!(d, Dialog::About) {

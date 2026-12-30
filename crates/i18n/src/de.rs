@@ -1628,10 +1628,6 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Only in target", "Nur im Ziel"),
     ("All tables", "Alle Tabellen"),
     (
-        "Click dummy: example data. Nothing is compared or changed.",
-        "Clickdummy: Beispieldaten. Es wird nichts verglichen oder geändert.",
-    ),
-    (
         "Selected: {changes} changes in {tables} tables",
         "Ausgewählt: {changes} Änderungen in {tables} Tabellen",
     ),
@@ -1640,7 +1636,6 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Show whole SQL script…", "Ganzes SQL-Skript ansehen …"),
     ("SQL script for the target", "SQL-Skript für das Ziel"),
     ("Copy", "Kopieren"),
-    ("That is where it would run", "Hier würde es jetzt laufen"),
     ("Change {target}?", "{target} ändern?"),
     (
         "Structure changes cannot be undone. Make a backup first if in doubt.",
@@ -1655,6 +1650,51 @@ pub const TABLE: &[(&str, &str)] = &[
     ("Source", "Quelle"),
     ("Show unchanged ({n})", "Unveränderte anzeigen ({n})"),
     ("Swap", "Tauschen"),
+    (
+        "Structure changes: confirm the statements first (confirmed: true)",
+        "Strukturänderungen: erst die Anweisungen bestätigen (confirmed: true)",
+    ),
+    ("Connection …", "Verbindung …"),
+    ("Database …", "Datenbank …"),
+    (
+        "Too many tables to compare (more than 2000)",
+        "Zu viele Tabellen zum Vergleichen (mehr als 2000)",
+    ),
+    (
+        "The target changed since the comparison. Nothing was run: check the differences again.",
+        "Das Ziel hat sich seit dem Vergleich geändert. Es wurde nichts ausgeführt: Prüfe die Unterschiede noch einmal.",
+    ),
+    (
+        "No differences: both databases have the same table structure.",
+        "Keine Unterschiede: Beide Datenbanken haben dieselbe Tabellenstruktur.",
+    ),
+    (
+        "Fails if the rows do not fit",
+        "Scheitert, wenn die Zeilen nicht passen",
+    ),
+    (
+        "Applied: {done} of {total} statements",
+        "Angewendet: {done} von {total} Anweisungen",
+    ),
+    (
+        "Stopped after {done} of {total} statements",
+        "Abgebrochen nach {done} von {total} Anweisungen",
+    ),
+    ("OK", "OK"),
+    ("Reading both databases …", "Beide Datenbanken werden gelesen …"),
+    (
+        "Checking the target before applying …",
+        "Ziel wird vor dem Anwenden geprüft …",
+    ),
+    ("Applying the changes …", "Änderungen werden angewendet …"),
+    (
+        "{n} tables cannot be changed like this",
+        "{n} Tabellen lassen sich so nicht ändern",
+    ),
+    (
+        "Run the statements of a structure comparison",
+        "Anweisungen eines Strukturvergleichs ausführen",
+    ),
     (
         "GitHub could not be reached: {detail}",
         "GitHub ist nicht erreichbar: {detail}",

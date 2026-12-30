@@ -26,6 +26,8 @@ mod tests;
 #[cfg(test)]
 mod tests_blob;
 #[cfg(test)]
+mod tests_compare;
+#[cfg(test)]
 mod tests_dump;
 #[cfg(test)]
 mod tests_import;
@@ -45,7 +47,7 @@ use dbcraft_driver::{CancelToken, DriverError, SshAccess, SshProblem};
 use jiff::Timestamp;
 use zeroize::Zeroizing;
 
-pub use cmd::{COMMANDS, CommandInfo, CommandSpec, find};
+pub use cmd::{COMMANDS, CommandInfo, CommandSpec, find, problem_text};
 pub use dbcraft_update::DOWNLOAD_PAGE;
 pub use dbcraft_update::install as selfupdate;
 pub use update::{InstallStatus, UpdatePrefs, UpdateStatus, Updater};

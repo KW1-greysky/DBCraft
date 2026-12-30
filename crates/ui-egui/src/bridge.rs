@@ -530,6 +530,7 @@ impl App {
             Tab::Query(q) => q.req == Some(req),
             Tab::Design(d) => d.ddl_req == Some(req) || d.apply_req == Some(req),
             Tab::Diagram(d) => d.req == Some(req),
+            Tab::Compare(_) => false,
         }) else {
             return;
         };
@@ -642,7 +643,7 @@ impl App {
                     _ => d.error = Some(tr("Unexpected answer").into()),
                 }
             }
-            Some(Tab::Diagram(_)) => {}
+            Some(Tab::Diagram(_) | Tab::Compare(_)) => {}
             Some(Tab::Design(d)) if d.ddl_req == Some(req) => {
                 d.ddl_req = None;
                 d.ddl = Some(match state {
@@ -808,6 +809,24 @@ impl App {
             d.cursor = Some((3, 2));
         }
         match scene {
+            "compare" => {
+                self.open_compare();
+                if let Some(Tab::Compare(c)) = self.tabs.get_mut(self.active) {
+                    c.compare();
+                    c.selected = 1;
+                }
+            }
+            "comparestart" => self.open_compare(),
+            "compareapply" => {
+                self.open_compare();
+                if let Some(Tab::Compare(c)) = self.tabs.get_mut(self.active) {
+                    c.compare();
+                }
+                self.dialog = Some(Dialog::CompareApply {
+                    typed: String::new(),
+                    done: false,
+                });
+            }
             "erd" => {
                 self.open_diagram(2, "shop", "");
                 self.pump();

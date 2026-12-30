@@ -9,6 +9,9 @@ use dbcraft_i18n::Lang;
 
 const SCENES: &[&str] = &[
     "empty",
+    "comparestart",
+    "compare",
+    "compareapply",
     "main",
     "edits",
     "filter",

@@ -4,6 +4,7 @@
 pub mod app;
 pub mod app_icon;
 mod bridge;
+mod compare;
 pub mod control;
 mod design;
 mod diagram;

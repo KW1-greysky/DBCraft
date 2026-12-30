@@ -64,6 +64,8 @@ pub enum Tab {
     Query(QueryTab),
     Design(DesignTab),
     Diagram(DiagramTab),
+    /// Structure comparison (click dummy).
+    Compare(Box<crate::compare::CompareTab>),
 }
 
 /// The ER diagram of a database (`schema` empty = all its schemas).
@@ -94,6 +96,8 @@ impl Tab {
             Self::Query(q) => q.conn,
             Self::Design(d) => d.obj.conn,
             Self::Diagram(d) => d.conn,
+            // No single connection (and so no production frame around the whole tab).
+            Self::Compare(_) => 0,
         }
     }
 
@@ -111,6 +115,7 @@ impl Tab {
             }
             Self::Design(d) => trf("{table} (design)", &[("table", &d.obj.table)]),
             Self::Diagram(d) => trf("{db} (diagram)", &[("db", &d.db)]),
+            Self::Compare(_) => tr("Compare structure").to_string(),
         }
     }
 
@@ -119,7 +124,7 @@ impl Tab {
             Self::Data(d) => d.pending() > 0,
             Self::Query(_) => false,
             Self::Design(d) => d.changed(),
-            Self::Diagram(_) => false,
+            Self::Diagram(_) | Self::Compare(_) => false,
         }
     }
 }
@@ -883,6 +888,11 @@ pub enum AfterTx {
 pub enum Dialog {
     /// The one question before DBCraft looks for updates by itself.
     UpdateConsent,
+    CompareScript,
+    CompareApply {
+        typed: String,
+        done: bool,
+    },
     /// A newer release: notes, install, restart.
     Update,
     /// Help > Check for updates.
@@ -1246,6 +1256,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     u("db.drop", "Drop database…", None),
     u("db.runFile", "Import SQL file…", None),
     u("db.diagram", "ER diagram", None),
+    u("db.compare", "Compare structure…", None),
     u("design.save", "Save design…", None),
     u("design.discard", "Discard design changes", None),
     u("tab.close", "Close tab", Some("Ctrl+W")),
@@ -1274,6 +1285,7 @@ pub const MENUS: &[(&str, &[&str])] = &[
             "query.new",
             "db.runFile",
             "db.dump",
+            "db.compare",
             "-",
             "app.settings",
             "-",
@@ -1426,7 +1438,7 @@ impl App {
         match self.active_tab()? {
             Tab::Data(d) => Some(d.obj.clone()),
             Tab::Design(d) if !d.is_new => Some(d.obj.clone()),
-            Tab::Design(_) | Tab::Query(_) | Tab::Diagram(_) => None,
+            Tab::Design(_) | Tab::Query(_) | Tab::Diagram(_) | Tab::Compare(_) => None,
         }
     }
 
@@ -1451,6 +1463,7 @@ impl App {
             Tab::Design(d) => Some((d.obj.conn, d.obj.db.clone(), d.obj.schema.clone())),
             Tab::Diagram(d) => Some((d.conn, d.db.clone(), d.schema.clone())),
             Tab::Query(q) => Some((q.conn, q.db.clone(), String::new())),
+            Tab::Compare(_) => None,
         }
     }
 
@@ -1543,6 +1556,7 @@ impl App {
                     Tab::Query(_) => "query",
                     Tab::Design(_) => "design",
                     Tab::Diagram(_) => "diagram",
+                    Tab::Compare(_) => "compare",
                 };
                 json!({
                     "kind": kind,
@@ -1648,7 +1662,7 @@ impl App {
                     Some(Tab::Data(_)) => "data.apply",
                     Some(Tab::Query(_)) => "query.save",
                     Some(Tab::Design(_)) => "design.save",
-                    Some(Tab::Diagram(_)) | None => "",
+                    Some(Tab::Diagram(_) | Tab::Compare(_)) | None => "",
                 };
                 if !id.is_empty() && self.enabled(id) {
                     self.run(id);
@@ -1837,6 +1851,7 @@ impl App {
                     self.structure(op);
                 }
             }
+            "db.compare" => self.open_compare(),
             "db.diagram" => {
                 if let Some((conn, db, schema)) = self.selected_db() {
                     self.open_diagram(conn, &db, &schema);
@@ -1973,6 +1988,15 @@ impl App {
             return;
         }
         self.tabs.push(Tab::Data(DataTab::new(obj)));
+        self.active = self.tabs.len() - 1;
+    }
+
+    pub fn open_compare(&mut self) {
+        if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Compare(_))) {
+            self.active = i;
+            return;
+        }
+        self.tabs.push(Tab::Compare(Box::default()));
         self.active = self.tabs.len() - 1;
     }
 

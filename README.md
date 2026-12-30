@@ -11,7 +11,7 @@ can use it from the command line.
   <img alt="DBCraft: the connection tree on the left with tables, views and routines, a data tab with the orders table on the right" src="docs/images/main-en-light.png">
 </picture>
 
-> **Status: early releases (0.3.0).** The features listed here are built and tested against real MariaDB
+> **Status: early releases (0.4.0).** The features listed here are built and tested against real MariaDB
 > and SQL Server servers, and with real SQLite database files. Agents can only read: see the [MCP server](docs/MCP.md) and the
 > [control port](docs/CONTROL.md). What changed: [CHANGELOG](CHANGELOG.md).
 

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-30)
 
 - **Compare data:** compare the rows of two MySQL/MariaDB or two SQL Server databases, pick per table
   what to insert, update and delete, and apply it in transactions.

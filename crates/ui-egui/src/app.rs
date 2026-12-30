@@ -66,6 +66,7 @@ pub enum Tab {
     Diagram(DiagramTab),
     /// Structure comparison of two databases.
     Compare(Box<crate::compare::CompareTab>),
+    DataSync(Box<crate::datasync::DataSyncTab>),
 }
 
 /// The ER diagram of a database (`schema` empty = all its schemas).
@@ -97,7 +98,7 @@ impl Tab {
             Self::Design(d) => d.obj.conn,
             Self::Diagram(d) => d.conn,
             // No single connection (and so no production frame around the whole tab).
-            Self::Compare(_) => 0,
+            Self::Compare(_) | Self::DataSync(_) => 0,
         }
     }
 
@@ -116,6 +117,7 @@ impl Tab {
             Self::Design(d) => trf("{table} (design)", &[("table", &d.obj.table)]),
             Self::Diagram(d) => trf("{db} (diagram)", &[("db", &d.db)]),
             Self::Compare(_) => tr("Compare structure").to_string(),
+            Self::DataSync(_) => tr("Compare data").to_string(),
         }
     }
 
@@ -124,7 +126,7 @@ impl Tab {
             Self::Data(d) => d.pending() > 0,
             Self::Query(_) => false,
             Self::Design(d) => d.changed(),
-            Self::Diagram(_) | Self::Compare(_) => false,
+            Self::Diagram(_) | Self::Compare(_) | Self::DataSync(_) => false,
         }
     }
 }
@@ -889,6 +891,10 @@ pub enum Dialog {
     /// The one question before DBCraft looks for updates by itself.
     UpdateConsent,
     CompareScript,
+    DataScript,
+    DataApply {
+        typed: String,
+    },
     CompareApply {
         typed: String,
     },
@@ -1256,6 +1262,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     u("db.runFile", "Import SQL file…", None),
     u("db.diagram", "ER diagram", None),
     u("db.compare", "Compare structure…", None),
+    u("db.datasync", "Compare data…", None),
     u("design.save", "Save design…", None),
     u("design.discard", "Discard design changes", None),
     u("tab.close", "Close tab", Some("Ctrl+W")),
@@ -1285,6 +1292,7 @@ pub const MENUS: &[(&str, &[&str])] = &[
             "db.runFile",
             "db.dump",
             "db.compare",
+            "db.datasync",
             "-",
             "app.settings",
             "-",
@@ -1437,7 +1445,7 @@ impl App {
         match self.active_tab()? {
             Tab::Data(d) => Some(d.obj.clone()),
             Tab::Design(d) if !d.is_new => Some(d.obj.clone()),
-            Tab::Design(_) | Tab::Query(_) | Tab::Diagram(_) | Tab::Compare(_) => None,
+            Tab::Design(_) | Tab::Query(_) | Tab::Diagram(_) | Tab::Compare(_) | Tab::DataSync(_) => None,
         }
     }
 
@@ -1462,7 +1470,7 @@ impl App {
             Tab::Design(d) => Some((d.obj.conn, d.obj.db.clone(), d.obj.schema.clone())),
             Tab::Diagram(d) => Some((d.conn, d.db.clone(), d.schema.clone())),
             Tab::Query(q) => Some((q.conn, q.db.clone(), String::new())),
-            Tab::Compare(_) => None,
+            Tab::Compare(_) | Tab::DataSync(_) => None,
         }
     }
 
@@ -1556,6 +1564,7 @@ impl App {
                     Tab::Design(_) => "design",
                     Tab::Diagram(_) => "diagram",
                     Tab::Compare(_) => "compare",
+                    Tab::DataSync(_) => "datasync",
                 };
                 json!({
                     "kind": kind,
@@ -1661,7 +1670,7 @@ impl App {
                     Some(Tab::Data(_)) => "data.apply",
                     Some(Tab::Query(_)) => "query.save",
                     Some(Tab::Design(_)) => "design.save",
-                    Some(Tab::Diagram(_) | Tab::Compare(_)) | None => "",
+                    Some(Tab::Diagram(_) | Tab::Compare(_) | Tab::DataSync(_)) | None => "",
                 };
                 if !id.is_empty() && self.enabled(id) {
                     self.run(id);
@@ -1851,6 +1860,7 @@ impl App {
                 }
             }
             "db.compare" => self.open_compare(),
+            "db.datasync" => self.open_data_sync(),
             "db.diagram" => {
                 if let Some((conn, db, schema)) = self.selected_db() {
                     self.open_diagram(conn, &db, &schema);
@@ -1990,19 +2000,37 @@ impl App {
         self.active = self.tabs.len() - 1;
     }
 
+    /// The data comparison (one tab), with the tree's database as the source.
+    pub fn open_data_sync(&mut self) {
+        if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::DataSync(_))) {
+            self.active = i;
+            return;
+        }
+        let tab = crate::datasync::DataSyncTab {
+            source: self.compare_source(),
+            ..Default::default()
+        };
+        self.tabs.push(Tab::DataSync(Box::new(tab)));
+        self.active = self.tabs.len() - 1;
+    }
+
+    /// The database selected in the tree, as the source of a new comparison.
+    fn compare_source(&self) -> crate::compare::Side {
+        self.selected_db()
+            .filter(|(c, _, _)| self.dialect(*c) != Dialect::Sqlite)
+            .map(|(conn, db, _)| crate::compare::Side { conn: Some(conn), db })
+            .unwrap_or_default()
+    }
+
     pub fn open_compare(&mut self) {
         if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Compare(_))) {
             self.active = i;
             return;
         }
-        let mut tab = crate::compare::CompareTab::default();
-        // Start with the database selected in the tree as the source.
-        if let Some((conn, db, _)) = self
-            .selected_db()
-            .filter(|(c, _, _)| self.dialect(*c) != Dialect::Sqlite)
-        {
-            tab.source = crate::compare::Side { conn: Some(conn), db };
-        }
+        let tab = crate::compare::CompareTab {
+            source: self.compare_source(),
+            ..Default::default()
+        };
         self.tabs.push(Tab::Compare(Box::new(tab)));
         self.active = self.tabs.len() - 1;
     }

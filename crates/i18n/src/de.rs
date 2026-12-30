@@ -1681,6 +1681,83 @@ pub const TABLE: &[(&str, &str)] = &[
         "Abgebrochen nach {done} von {total} Anweisungen",
     ),
     ("OK", "OK"),
+    ("Compare data", "Daten vergleichen"),
+    ("Compare data…", "Daten vergleichen …"),
+    ("New rows", "Neue Zeilen"),
+    ("Changed rows", "Geänderte Zeilen"),
+    ("Source: these rows are right", "Quelle: diese Zeilen gelten"),
+    (
+        "Bring the rows of one database into another",
+        "Die Zeilen einer Datenbank in eine andere übernehmen",
+    ),
+    (
+        "1. Choose source and target above, then press Compare data.",
+        "1. Oben Quelle und Ziel wählen, dann „Daten vergleichen“ drücken.",
+    ),
+    (
+        "2. Look at what differs and choose per table what to take over.",
+        "2. Unterschiede ansehen und je Tabelle wählen, was übernommen wird.",
+    ),
+    ("3. Apply it to the target.", "3. Auf das Ziel anwenden."),
+    (
+        "Rows are matched by their primary key. Nothing is deleted unless you tick it.",
+        "Zeilen werden über den Primärschlüssel zugeordnet. Gelöscht wird nur, was du ankreuzt.",
+    ),
+    (
+        "No primary or unique key: rows cannot be matched.",
+        "Kein Primär- oder eindeutiger Schlüssel: Zeilen lassen sich nicht zuordnen.",
+    ),
+    (
+        "The columns differ. Bring the structure up to date first.",
+        "Die Spalten unterscheiden sich. Gleiche zuerst die Struktur ab.",
+    ),
+    (
+        "The table is missing in the target. Create it with the structure comparison first.",
+        "Die Tabelle fehlt im Ziel. Lege sie zuerst mit dem Strukturvergleich an.",
+    ),
+    ("not comparable", "nicht vergleichbar"),
+    (
+        "Rows are matched by {key}. {same} rows are identical.",
+        "Zuordnung über {key}. {same} Zeilen sind identisch.",
+    ),
+    (
+        "Nothing to do: both sides have the same rows.",
+        "Nichts zu tun: Beide Seiten haben dieselben Zeilen.",
+    ),
+    ("Insert {n} new rows", "{n} neue Zeilen einfügen"),
+    ("Update {n} changed rows", "{n} geänderte Zeilen aktualisieren"),
+    (
+        "Delete {n} rows that only the target has",
+        "{n} Zeilen löschen, die nur das Ziel hat",
+    ),
+    (
+        "Columns to compare ({n} of {total})",
+        "Verglichene Spalten ({n} von {total})",
+    ),
+    (
+        "Leave out columns that may differ, for example a time of the last change.",
+        "Lass Spalten weg, die abweichen dürfen, zum Beispiel den Zeitpunkt der letzten Änderung.",
+    ),
+    ("Showing {n} of {total} rows", "{n} von {total} Zeilen angezeigt"),
+    (
+        "Click dummy: example data, nothing is read or changed.",
+        "Klickdummy: Beispieldaten, es wird nichts gelesen oder geändert.",
+    ),
+    ("Applied (example).", "Angewendet (Beispiel)."),
+    ("Show SQL…", "SQL anzeigen …"),
+    (
+        "Selected: {i} new, {u} changed, {d} deleted rows in {tables} tables",
+        "Ausgewählt: {i} neue, {u} geänderte, {d} gelöschte Zeilen in {tables} Tabellen",
+    ),
+    ("SQL (example)", "SQL (Beispiel)"),
+    (
+        "The first statements of each kind. Large comparisons are not listed in full.",
+        "Die ersten Anweisungen jeder Art. Große Vergleiche werden nicht vollständig aufgelistet.",
+    ),
+    (
+        "Each table is changed in one transaction: an error leaves that table as it was. Referenced tables come first.",
+        "Jede Tabelle wird in einer Transaktion geändert: Bei einem Fehler bleibt sie, wie sie war. Referenzierte Tabellen kommen zuerst.",
+    ),
     ("Reading both databases …", "Beide Datenbanken werden gelesen …"),
     (
         "It is not known how far the script got. Check the differences.",

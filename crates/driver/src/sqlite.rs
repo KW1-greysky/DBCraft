@@ -270,6 +270,8 @@ impl SqliteConn {
         let pk = self.primary_key(name)?;
         if !pk.is_empty() {
             indexes.push(IndexInfo {
+                options: Vec::new(),
+                tail: String::new(),
                 name: "PRIMARY".into(),
                 columns: pk,
                 unique: true,
@@ -307,6 +309,8 @@ impl SqliteConn {
                 }
             }
             indexes.push(IndexInfo {
+                options: Vec::new(),
+                tail: String::new(),
                 unique: cell(&r, 1) != "0",
                 primary: false,
                 kind: if origin == "u" {

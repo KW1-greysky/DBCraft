@@ -393,6 +393,7 @@ fn mssql_designer_round_trip() -> T {
         ref_schema: "dbo".into(),
     });
     design.checks.push(CheckInfo {
+        column: false,
         name: "ck_dbc_qty".into(),
         expr: "[qty]>=(0)".into(),
     });

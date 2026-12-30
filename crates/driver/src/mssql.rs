@@ -977,7 +977,8 @@ impl Connection for MsSqlConn {
         let mut indexes: Vec<IndexInfo> = Vec::new();
         for r in self.rows(
             &format!(
-                "SELECT i.name, i.is_unique, i.is_primary_key, c.name, i.type_desc, i.is_unique_constraint \
+                "SELECT i.name, i.is_unique, i.is_primary_key, c.name, i.type_desc, i.is_unique_constraint, \
+                        ic.is_descending_key, i.filter_definition \
                  FROM {sys}indexes i \
                  JOIN {sys}index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
                  JOIN {sys}columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
@@ -989,8 +990,13 @@ impl Connection for MsSqlConn {
             let name = text(&r, 0);
             let col = text(&r, 3);
             let kind = text(&r, 4).to_uppercase();
+            let options = bool_at(&r, 6).then(|| (col.clone(), " DESC".to_string()));
+            let filter = text(&r, 7);
             match indexes.iter_mut().find(|i| i.name == name) {
-                Some(ix) => ix.columns.push(col),
+                Some(ix) => {
+                    ix.columns.push(col);
+                    ix.options.extend(options);
+                }
                 None => indexes.push(IndexInfo {
                     unique: bool_at(&r, 1),
                     primary: bool_at(&r, 2),
@@ -1007,7 +1013,35 @@ impl Connection for MsSqlConn {
                     } else {
                         kind.replace('_', " ")
                     },
+                    options: options.into_iter().collect(),
+                    tail: if filter.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" WHERE {filter}")
+                    },
                 }),
+            }
+        }
+        let mut included: Vec<(String, Vec<String>)> = Vec::new();
+        for r in self.rows(
+            &format!(
+                "SELECT i.name, c.name FROM {sys}indexes i \
+                 JOIN {sys}index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+                 JOIN {sys}columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+                 WHERE i.object_id = @P1 AND i.type = 2 AND ic.is_included_column = 1 \
+                 ORDER BY i.name, c.name"
+            ),
+            p(),
+        )? {
+            let (name, column) = (text(&r, 0), format!("[{}]", text(&r, 1).replace(']', "]]")));
+            match included.iter_mut().find(|i| i.0 == name) {
+                Some(i) => i.1.push(column),
+                None => included.push((name, vec![column])),
+            }
+        }
+        for (name, columns) in included {
+            if let Some(ix) = indexes.iter_mut().find(|i| i.name == name) {
+                ix.tail = format!(" INCLUDE ({}){}", columns.join(", "), ix.tail);
             }
         }
         let pk_cols: Vec<String> = indexes
@@ -1108,6 +1142,7 @@ impl Connection for MsSqlConn {
             )?
             .iter()
             .map(|r| CheckInfo {
+                column: false,
                 name: text(r, 0),
                 expr: strip_parens(&text(r, 1)),
             })

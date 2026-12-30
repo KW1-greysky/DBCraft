@@ -45,6 +45,10 @@ pub enum Problem {
     ColumnOrder,
     /// SQL Server: a normal column cannot become computed or the other way round.
     ComputedChange(String),
+    /// Comparison: the primary key would end up different from both sides.
+    KeyChange,
+    /// Comparison: an index over an expression cannot be written back.
+    ExpressionIndex(String),
 }
 
 /// What the server cannot do when changing `old` into `new` (on top of [`problems`]).
@@ -347,6 +351,18 @@ fn check_def(c: &CheckInfo, d: Dialect) -> String {
     format!("CONSTRAINT {} CHECK ({})", quote_ident(&c.name, d), c.expr.trim())
 }
 
+/// The key columns of an index with their prefix lengths and directions.
+fn key_cols(ix: &IndexInfo, d: Dialect) -> String {
+    ix.columns
+        .iter()
+        .map(|c| {
+            let option = ix.options.iter().find(|o| o.0 == *c).map_or("", |o| &o.1);
+            format!("{}{option}", quote_ident(c, d))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// MySQL index clause inside CREATE/ALTER TABLE: `[UNIQUE|FULLTEXT|SPATIAL] INDEX name (cols)`.
 fn mysql_index(ix: &IndexInfo) -> String {
     let kind = match ix.kind.to_uppercase().as_str() {
@@ -358,7 +374,7 @@ fn mysql_index(ix: &IndexInfo) -> String {
     format!(
         "{kind}INDEX {} ({})",
         quote_ident(&ix.name, Dialect::MySql),
-        cols(&ix.columns, Dialect::MySql)
+        key_cols(ix, Dialect::MySql)
     )
 }
 
@@ -376,7 +392,7 @@ fn mssql_index(ix: &IndexInfo, table: &str) -> String {
         return format!(
             "ALTER TABLE {table} ADD CONSTRAINT {} UNIQUE ({})",
             q(&ix.name),
-            cols(&ix.columns, Dialect::MsSql)
+            key_cols(ix, Dialect::MsSql)
         );
     }
     let kind = ix.kind.trim();
@@ -386,10 +402,11 @@ fn mssql_index(ix: &IndexInfo, table: &str) -> String {
         String::new()
     };
     format!(
-        "CREATE {}{kind}INDEX {} ON {table} ({})",
+        "CREATE {}{kind}INDEX {} ON {table} ({}){}",
         if ix.unique { "UNIQUE " } else { "" },
         q(&ix.name),
-        cols(&ix.columns, Dialect::MsSql)
+        key_cols(ix, Dialect::MsSql),
+        ix.tail
     )
 }
 
@@ -405,7 +422,7 @@ fn mssql_drop_index(ix: &IndexInfo, table: &str) -> String {
 }
 
 /// Primary key columns: the primary index (its order), else the columns marked `pk`.
-fn primary_key(t: &TableInfo) -> Vec<String> {
+pub(crate) fn primary_key(t: &TableInfo) -> Vec<String> {
     match t.indexes.iter().find(|i| i.primary) {
         Some(ix) => ix.columns.clone(),
         None => t.columns.iter().filter(|c| c.pk).map(|c| c.name.clone()).collect(),
@@ -529,6 +546,46 @@ pub fn lock_reset(d: Dialect) -> Option<&'static str> {
 
 pub const LOCK_RESET_MSSQL: &str = "SET LOCK_TIMEOUT -1";
 
+/// What the engine runs around the script of a structure comparison.
+pub struct Guard {
+    pub before: &'static [&'static str],
+    pub after: &'static [&'static str],
+    /// Run after the first error.
+    pub undo: &'static str,
+}
+
+const SQL_MODE_RESTORE: &str = "SET SESSION sql_mode = @dbcraft_sql_mode";
+
+/// MySQL: strict mode, so that values which do not fit stop the script instead of being
+/// changed silently. SQL Server: one transaction, so that an error leaves nothing half done.
+pub fn script_guard(d: Dialect) -> Option<Guard> {
+    match d {
+        Dialect::MySql => Some(Guard {
+            before: &[
+                "SET @dbcraft_sql_mode = @@SESSION.sql_mode",
+                LOCK_LIMIT_MYSQL,
+                "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'STRICT_ALL_TABLES')",
+            ],
+            after: &[SQL_MODE_RESTORE],
+            undo: SQL_MODE_RESTORE,
+        }),
+        Dialect::MsSql => Some(Guard {
+            before: &[LOCK_LIMIT_MSSQL, "BEGIN TRANSACTION"],
+            after: &["COMMIT TRANSACTION", LOCK_RESET_MSSQL],
+            undo: "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION; SET LOCK_TIMEOUT -1",
+        }),
+        Dialect::Sqlite => None,
+    }
+}
+
+/// Whether a statement is one of the guard's own.
+pub fn is_guard(sql: &str) -> bool {
+    [Dialect::MySql, Dialect::MsSql]
+        .into_iter()
+        .filter_map(script_guard)
+        .any(|g| g.before.contains(&sql) || g.after.contains(&sql) || g.undo == sql)
+}
+
 /// Same definition, ignoring the name and the key flag (keys are compared on their own).
 fn same_def(a: &ColumnInfo, b: &ColumnInfo) -> bool {
     let norm = |c: &ColumnInfo| ColumnInfo {
@@ -577,7 +634,11 @@ pub fn alter(old: &TableInfo, new: &TableDesign, d: Dialect) -> Vec<String> {
     let old_ix: Vec<IndexInfo> = old.indexes.iter().filter(|i| !i.primary).cloned().collect();
     let new_ix: Vec<&IndexInfo> = new.indexes.iter().filter(|i| !i.primary).collect();
     let ix_same = |o: &IndexInfo, n: &IndexInfo| {
-        mapped(&o.columns) == n.columns && o.unique == n.unique && o.kind.eq_ignore_ascii_case(&n.kind)
+        mapped(&o.columns) == n.columns
+            && o.unique == n.unique
+            && o.kind.eq_ignore_ascii_case(&n.kind)
+            && o.options == n.options
+            && o.tail == n.tail
     };
     let ix_drop: Vec<&IndexInfo> = old_ix
         .iter()
@@ -637,7 +698,21 @@ pub fn alter(old: &TableInfo, new: &TableDesign, d: Dialect) -> Vec<String> {
                 out.push(format!("ALTER TABLE {table}\n  {}", clauses.join(",\n  ")));
             }
             let mut clauses: Vec<String> = Vec::new();
-            clauses.extend(ck_drop.iter().map(|c| format!("DROP CONSTRAINT {}", q(&c.name))));
+            // A column's own check (MariaDB) is changed with the column, not as a constraint.
+            clauses.extend(
+                ck_drop
+                    .iter()
+                    .filter(|c| !c.column)
+                    .map(|c| format!("DROP CONSTRAINT {}", q(&c.name))),
+            );
+            let inline = |name: &str| {
+                new.checks
+                    .iter()
+                    .find(|c| c.column && c.name == name)
+                    .map(|c| format!(" CHECK ({})", c.expr.trim()))
+                    .unwrap_or_default()
+            };
+            let check_changed = |name: &str| ck_drop.iter().chain(&ck_add).any(|c| c.column && c.name == name);
             clauses.extend(ix_drop.iter().map(|i| format!("DROP INDEX {}", q(&i.name))));
             if pk_changed && !old_pk.is_empty() {
                 clauses.push("DROP PRIMARY KEY".into());
@@ -674,11 +749,12 @@ pub fn alter(old: &TableInfo, new: &TableDesign, d: Dialect) -> Vec<String> {
                         let moved = first_move.is_some_and(|f| kept_seen >= f);
                         kept_seen += 1;
                         let renamed = o.name != c.column.name.trim();
-                        if renamed || moved || !same_def(o, &c.column) {
+                        if renamed || moved || !same_def(o, &c.column) || check_changed(&o.name) {
                             clauses.push(format!(
-                                "CHANGE COLUMN {} {}{}",
+                                "CHANGE COLUMN {} {}{}{}",
                                 q(&o.name),
                                 column_def(&c.column, d),
+                                inline(c.column.name.trim()),
                                 if moved { pos.as_str() } else { "" }
                             ));
                         }
@@ -686,8 +762,9 @@ pub fn alter(old: &TableInfo, new: &TableDesign, d: Dialect) -> Vec<String> {
                     None => {
                         let at_end = last_kept.is_none_or(|l| i > l);
                         clauses.push(format!(
-                            "ADD COLUMN {}{}",
+                            "ADD COLUMN {}{}{}",
                             column_def(&c.column, d),
+                            inline(c.column.name.trim()),
                             if at_end { "" } else { pos.as_str() }
                         ));
                     }
@@ -697,7 +774,13 @@ pub fn alter(old: &TableInfo, new: &TableDesign, d: Dialect) -> Vec<String> {
                 clauses.push(format!("ADD PRIMARY KEY ({})", cols(&new_pk, d)));
             }
             clauses.extend(ix_add.iter().map(|i| format!("ADD {}", mysql_index(i))));
-            clauses.extend(ck_add.iter().map(|c| format!("ADD {}", check_def(c, d))));
+            let has_column = |name: &str| new.columns.iter().any(|c| c.column.name == name);
+            clauses.extend(
+                ck_add
+                    .iter()
+                    .filter(|c| !(c.column && has_column(&c.name)))
+                    .map(|c| format!("ADD {}", check_def(c, d))),
+            );
             if new.comment != old.comment {
                 clauses.push(format!("COMMENT = {}", string_literal(&new.comment, d)));
             }

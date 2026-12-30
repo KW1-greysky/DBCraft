@@ -1683,6 +1683,30 @@ pub const TABLE: &[(&str, &str)] = &[
     ("OK", "OK"),
     ("Reading both databases …", "Beide Datenbanken werden gelesen …"),
     (
+        "It is not known how far the script got. Check the differences.",
+        "Unklar, wie weit das Skript gekommen ist. Prüfe die Unterschiede.",
+    ),
+    (
+        "Stopped by an error. Everything was rolled back: nothing changed.",
+        "Durch einen Fehler abgebrochen. Alles wurde zurückgerollt: Es hat sich nichts geändert.",
+    ),
+    (
+        "Views, routines and triggers that use what is removed are not checked.",
+        "Views, Routinen und Trigger, die Entferntes nutzen, werden nicht geprüft.",
+    ),
+    (
+        "The primary key would end up different from both sides: tick the key together with its columns (a change of the column order only cannot be taken over)",
+        "Der Primärschlüssel würde von beiden Seiten abweichen: Hake den Schlüssel zusammen mit seinen Spalten an (nur die Reihenfolge der Spalten zu ändern geht nicht)",
+    ),
+    (
+        "Index {name} is built on an expression, which cannot be taken over",
+        "Der Index {name} beruht auf einem Ausdruck und kann nicht übernommen werden",
+    ),
+    (
+        "Structure comparison is not available for this database type",
+        "Für diesen Datenbanktyp gibt es keinen Strukturvergleich",
+    ),
+    (
         "Checking the target before applying …",
         "Ziel wird vor dem Anwenden geprüft …",
     ),

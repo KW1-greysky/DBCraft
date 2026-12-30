@@ -625,6 +625,7 @@ fn mysql_designer_round_trip() -> T {
         ref_schema: String::new(),
     });
     d.checks.push(CheckInfo {
+        column: false,
         name: "chk_rank".into(),
         expr: "`rank` >= 0".into(),
     });

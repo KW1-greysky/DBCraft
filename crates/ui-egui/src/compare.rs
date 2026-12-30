@@ -83,6 +83,10 @@ pub struct Report {
     pub done: usize,
     pub total: usize,
     pub failed: Option<(String, String)>,
+    /// No answer says how far the script got.
+    pub unknown: bool,
+    /// SQL Server: the error undid the whole script.
+    pub rolled_back: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -294,24 +298,38 @@ impl App {
         };
         if let Some((_, sql)) = c.apply_req.take_if(|(r, _)| *r == req) {
             let total = sql.len();
+            let transaction = c.result.as_ref().is_some_and(|r| r.dialect == Dialect::MsSql);
             let report = match state {
-                ReqState::Done(Reply::Statements(list)) => Report {
-                    done: list.iter().filter(|s| s.outcome.is_ok()).count(),
-                    total,
-                    failed: list
+                ReqState::Done(Reply::Statements(list)) => {
+                    let failed = list
                         .iter()
-                        .find_map(|s| s.outcome.as_ref().err().map(|e| (s.sql.clone(), e.message.clone()))),
-                },
-                ReqState::Failed(e) => Report {
-                    done: 0,
-                    total,
-                    failed: Some((String::new(), e.clone())),
-                },
-                _ => Report {
-                    done: 0,
-                    total,
-                    failed: Some((String::new(), tr("Unexpected answer").into())),
-                },
+                        .find_map(|s| s.outcome.as_ref().err().map(|e| (s.sql.clone(), e.message.clone())));
+                    let rolled_back = transaction && failed.is_some();
+                    Report {
+                        done: if rolled_back {
+                            0
+                        } else {
+                            list.iter().filter(|s| s.outcome.is_ok()).count()
+                        },
+                        total,
+                        failed,
+                        unknown: false,
+                        rolled_back,
+                    }
+                }
+                state => {
+                    let error = match state {
+                        ReqState::Failed(e) => e.clone(),
+                        _ => tr("Unexpected answer").into(),
+                    };
+                    Report {
+                        done: 0,
+                        total,
+                        failed: Some((String::new(), error)),
+                        unknown: true,
+                        rolled_back: false,
+                    }
+                }
             };
             c.report = Some(report);
             // Show what is left, whatever happened.
@@ -632,7 +650,7 @@ fn table_list(ui: &mut Ui, t: &Tokens, c: &mut CompareTab) {
                     );
                     r.widget_info(|| WidgetInfo::selected(egui::Role::CheckBox, true, on, name));
                     if r.changed() {
-                        table.set_all(on);
+                        table.toggle();
                         selected = i;
                     }
                     icons::show(ui, Icon::Table, 14.0, t.object);
@@ -839,7 +857,14 @@ fn report_line(ui: &mut Ui, t: &Tokens, c: &mut CompareTab) {
             }
             Some((_, error)) => {
                 icons::show(ui, Icon::Warning, 13.0, t.danger);
-                ui.label(RichText::new(trf("Stopped after {done} of {total} statements", &count)).color(t.danger));
+                let head = if r.unknown {
+                    tr("It is not known how far the script got. Check the differences.").to_string()
+                } else if r.rolled_back {
+                    tr("Stopped by an error. Everything was rolled back: nothing changed.").to_string()
+                } else {
+                    trf("Stopped after {done} of {total} statements", &count)
+                };
+                ui.label(RichText::new(head).color(t.danger));
                 ui.label(RichText::new(error).color(t.danger));
             }
         }
@@ -1035,6 +1060,10 @@ impl App {
         ));
         if losses > 0 {
             ui.label(RichText::new(trf("{n} can lose data", &[("n", &losses.to_string())])).color(t.danger));
+            ui.label(widgets::muted(
+                t,
+                tr("Views, routines and triggers that use what is removed are not checked."),
+            ));
         }
         ui.label(widgets::muted(
             t,

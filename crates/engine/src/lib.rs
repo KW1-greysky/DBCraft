@@ -1055,6 +1055,21 @@ impl Session {
                 list.pop();
             }
         }
+        // The same for what surrounds the script of a structure comparison.
+        if let (
+            Reply::Statements(list),
+            Some(ReqKind::Execute {
+                purpose: Purpose::Ddl, ..
+            }),
+        ) = (&mut reply, &kind)
+        {
+            let ours = |s: &StmtResult| s.outcome.is_ok() && dbcraft_sql::ddl::is_guard(&s.sql);
+            let start = list.iter().position(|s| !ours(s)).unwrap_or(list.len());
+            list.drain(..start);
+            while list.last().is_some_and(ours) {
+                list.pop();
+            }
+        }
         match (&reply, &kind) {
             (Reply::Databases(v), _) => {
                 self.cache.databases.insert(conn, v.clone());

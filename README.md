@@ -89,6 +89,19 @@ every signature. Versions before 0.3.0 have to be replaced by hand once.
 
 <img alt="Table designer: columns of the orders table with the ALTER TABLE preview below" src="docs/images/design-en-light.png">
 
+### Compare structure
+File → **Compare structure…** (or right-click a database): compare two databases of the same type,
+MySQL/MariaDB or SQL Server, and bring the target up to the source.
+
+- Differences per table and column, with the definition on both sides. Additions and changes are ticked;
+  anything that removes or cuts data is not, and is ticked one by one.
+- The whole SQL script can be read first. Before applying, the target is read again; production targets and
+  data loss need the database name typed.
+- SQL Server: the script runs in one transaction. MySQL/MariaDB cannot roll back structure changes: what
+  ran before an error stays. The script runs in strict mode, so values that do not fit stop it.
+- Not compared: views, routines, triggers, column order, table engine and character set. A renamed column
+  shows as one removed and one added. New MySQL tables get utf8mb4. SQLite is not supported yet.
+
 ### ER diagram
 Right-click a database or schema → **ER diagram**: every table with its columns and keys, foreign keys
 as lines. Referenced tables are placed to the left; drag boxes, scroll, and zoom with Ctrl/⌘ + wheel or

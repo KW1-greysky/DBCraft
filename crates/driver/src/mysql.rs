@@ -766,15 +766,30 @@ impl Connection for MySqlConn {
         }
         let mut indexes: Vec<IndexInfo> = Vec::new();
         for r in self.rows(
-            "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE FROM information_schema.STATISTICS \
+            "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE, SUB_PART, COLLATION FROM information_schema.STATISTICS \
              WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY INDEX_NAME = 'PRIMARY' DESC, INDEX_NAME, SEQ_IN_INDEX",
             p(),
         )? {
             let name = text(&r, 0);
             let col = text(&r, 2);
             let kind = text(&r, 3).to_uppercase();
+            let mut option = if is_null(&r, 4) {
+                String::new()
+            } else {
+                format!("({})", number(&r, 4))
+            };
+            // FULLTEXT and SPATIAL keys take neither a length nor a direction.
+            if kind == "FULLTEXT" || kind == "SPATIAL" {
+                option.clear();
+            } else if text(&r, 5) == "D" {
+                option.push_str(" DESC");
+            }
+            let options = (!option.is_empty()).then(|| (col.clone(), option));
             match indexes.iter_mut().find(|i| i.name == name) {
-                Some(ix) => ix.columns.push(col),
+                Some(ix) => {
+                    ix.columns.push(col);
+                    ix.options.extend(options);
+                }
                 None => indexes.push(IndexInfo {
                     primary: name == "PRIMARY",
                     unique: number(&r, 1) == 0,
@@ -785,6 +800,8 @@ impl Connection for MySqlConn {
                     } else {
                         String::new()
                     },
+                    options: options.into_iter().collect(),
+                    tail: String::new(),
                 }),
             }
         }
@@ -824,7 +841,7 @@ impl Connection for MySqlConn {
         // has CHECK_CONSTRAINTS.TABLE_NAME: match on it there, or two tables with a JSON column
         // `data` would show each other's check.
         let check_sql = if mariadb {
-            "SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS \
+            "SELECT CONSTRAINT_NAME, CHECK_CLAUSE, LEVEL FROM information_schema.CHECK_CONSTRAINTS \
              WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = ? ORDER BY CONSTRAINT_NAME"
         } else {
             "SELECT cc.CONSTRAINT_NAME, cc.CHECK_CLAUSE \
@@ -834,14 +851,17 @@ impl Connection for MySqlConn {
              WHERE tc.TABLE_SCHEMA = ? AND tc.TABLE_NAME = ? AND tc.CONSTRAINT_TYPE = 'CHECK' \
              ORDER BY cc.CONSTRAINT_NAME"
         };
+        // MariaDB without the LEVEL column: the same list without it.
         let checks = self
             .rows(check_sql, p())
+            .or_else(|_| self.rows(&check_sql.replace(", LEVEL", ""), p()))
             // Older servers have no CHECK_CONSTRAINTS table: no checks then.
             .unwrap_or_default()
             .iter()
             .map(|r| CheckInfo {
                 name: text(r, 0),
                 expr: text(r, 1),
+                column: mariadb && r.len() > 2 && text(r, 2) == "Column",
             })
             .collect();
         Ok(TableInfo {

@@ -66,6 +66,8 @@ fn id_col(ty: &str) -> ColumnInfo {
 
 fn index(name: &str, cols: &[&str], unique: bool) -> IndexInfo {
     IndexInfo {
+        options: Vec::new(),
+        tail: String::new(),
         name: name.into(),
         columns: cols.iter().map(|c| c.to_string()).collect(),
         unique,
@@ -165,6 +167,7 @@ fn shop_tables(kind: DbKind, db: &str, schema: &str) -> Vec<TableInfo> {
             ],
             foreign_keys: vec![fk("fk_orders_customer", "customer_id", "customers", "RESTRICT")],
             checks: vec![dbcraft_core::CheckInfo {
+                column: false,
                 name: "chk_orders_total".into(),
                 expr: "`total` >= 0".into(),
             }],

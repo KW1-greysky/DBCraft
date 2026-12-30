@@ -571,7 +571,24 @@ fn schema_apply(s: &mut Session, p: &Json) -> Result<Json> {
     if !opt_bool(p, "preview", false) && !opt_bool(p, "confirmed", false) {
         return err(tr("Structure changes: confirm the statements first (confirmed: true)"));
     }
-    run_ddl(s, conn, &db, p, statements, false)
+    if opt_bool(p, "preview", false) || statements.is_empty() {
+        return run_ddl(s, conn, &db, p, statements, false);
+    }
+    confirm(s, conn, p, false)?;
+    let Some(guard) = ddl::script_guard(dialect(s, conn)) else {
+        return err(tr("Structure comparison is not available for this database type"));
+    };
+    let list = guard
+        .before
+        .iter()
+        .map(|sql| sql.to_string())
+        .chain(statements.iter().cloned())
+        .chain(guard.after.iter().map(|sql| sql.to_string()))
+        .map(|sql| (sql, Vec::new()))
+        .collect();
+    let undo = Some(guard.undo.to_string());
+    let id = run_statements(s, (conn, 0), &db, Purpose::Ddl, list, Limits::default(), undo)?;
+    Ok(json!({ "request": id, "statements": statements }))
 }
 
 fn table_ddl(s: &mut Session, p: &Json) -> Result<Json> {
@@ -899,6 +916,15 @@ pub fn problem_text(p: &Problem) -> String {
         Problem::ComputedChange(c) => trf(
             "SQL Server cannot turn column {name} into a computed column or back",
             &[("name", c)],
+        ),
+        Problem::KeyChange => tr(
+            "The primary key would end up different from both sides: tick the key together with its columns \
+             (a change of the column order only cannot be taken over)",
+        )
+        .into(),
+        Problem::ExpressionIndex(n) => trf(
+            "Index {name} is built on an expression, which cannot be taken over",
+            &[("name", n)],
         ),
     }
 }

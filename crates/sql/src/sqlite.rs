@@ -170,7 +170,11 @@ fn item(r: &mut Reader, out: &mut ParsedTable) -> Option<()> {
     let named = constraint.clone().unwrap_or_default();
     if r.eat("CHECK") {
         let expr = r.parens()?.to_string();
-        out.checks.push(CheckInfo { name: named, expr });
+        out.checks.push(CheckInfo {
+            column: false,
+            name: named,
+            expr,
+        });
         return Some(());
     }
     if r.eat("FOREIGN") {
@@ -227,6 +231,7 @@ fn column(r: &mut Reader, out: &mut ParsedTable) -> Option<()> {
         if r.eat("CHECK") {
             let expr = r.parens()?.to_string();
             out.checks.push(CheckInfo {
+                column: false,
                 name: constraint.unwrap_or_default(),
                 expr,
             });
@@ -763,6 +768,8 @@ pub fn plan(old: &TableInfo, new: &TableDesign) -> Plan {
         wanted.indexes.insert(
             0,
             IndexInfo {
+                options: Vec::new(),
+                tail: String::new(),
                 name: "PRIMARY".into(),
                 columns: key,
                 unique: true,

@@ -111,23 +111,87 @@ impl TableDiff {
         if self.status() == Status::Extra { n.min(1) } else { n }
     }
 
-    /// Why the server cannot make the selected changes; empty = it can.
+    /// Ticks or unticks the whole table. In a table that differs, only what removes or cuts
+    /// nothing is ticked: those changes are ticked one by one.
+    pub fn toggle(&mut self) {
+        if self.whole() {
+            let on = self.selected() == 0;
+            return self.set_all(on);
+        }
+        let safe = |e: &Element| e.differs && e.source.is_some() && e.risk != Some(Risk::DataLoss);
+        let on = self.selected() == 0 || self.elements.iter().any(|e| safe(e) && !e.on);
+        for e in &mut self.elements {
+            e.on = on && safe(e);
+        }
+    }
+
+    /// Why the selected changes cannot be made; empty = they can.
     pub fn problems(&self, d: Dialect) -> Vec<Problem> {
+        if self.selected() == 0 {
+            return Vec::new();
+        }
+        let expression = |indexes: &[IndexInfo]| -> Vec<Problem> {
+            indexes
+                .iter()
+                .filter(|i| i.columns.iter().any(String::is_empty))
+                .map(|i| Problem::ExpressionIndex(i.name.clone()))
+                .collect()
+        };
         match (&self.source, &self.target) {
-            (Some(source), Some(target)) if self.selected() > 0 => {
+            (Some(source), None) => expression(&source.indexes),
+            (Some(source), Some(target)) => {
                 let (old, design) = merged(self, source, target, d);
                 let mut out = ddl::problems(&design, d);
+                // SQL Server numbers identity columns without a key.
+                if d == Dialect::MsSql {
+                    out.retain(|p| !matches!(p, Problem::AutoNeedsKey(_)));
+                }
                 out.extend(ddl::alter_problems(&old, &design, d));
+                out.extend(expression(&design.indexes));
+                if !self.key_as_ticked(source, target, &design) {
+                    out.push(Problem::KeyChange);
+                }
                 out
             }
             _ => Vec::new(),
         }
     }
+
+    /// The primary key stays the target's, or becomes exactly the source's when ticked.
+    fn key_as_ticked(&self, source: &TableInfo, target: &TableInfo, design: &TableDesign) -> bool {
+        let lower = |v: Vec<String>| -> Vec<String> { v.iter().map(|c| c.to_lowercase()).collect() };
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        let result = lower(
+            design
+                .columns
+                .iter()
+                .filter(|c| c.column.pk)
+                .map(|c| c.column.name.clone())
+                .collect(),
+        );
+        let old = lower(ddl::primary_key(target));
+        if picked(self, Part::PrimaryKey).next().is_none() {
+            return sorted(result) == sorted(old);
+        }
+        let new = lower(ddl::primary_key(source));
+        // Only a change of the order cannot be written.
+        result == new && sorted(new) != sorted(old)
+    }
 }
 
 /// `int(11)` (MariaDB, older MySQL) and `int` are the same type.
 fn normal_type(ty: &str) -> String {
-    let t = ty.trim().to_ascii_lowercase();
+    let ty = ty.trim();
+    // The values of an ENUM or SET keep their case.
+    if let Some((base, rest)) = ty.split_once('(')
+        && (base.eq_ignore_ascii_case("enum") || base.eq_ignore_ascii_case("set"))
+    {
+        return format!("{}({rest}", base.to_ascii_lowercase());
+    }
+    let t = ty.to_ascii_lowercase();
     for int in ["tinyint", "smallint", "mediumint", "int", "bigint"] {
         if let Some(rest) = t.strip_prefix(int).and_then(|r| r.strip_prefix('('))
             && let Some((width, tail)) = rest.split_once(')')
@@ -142,7 +206,11 @@ fn normal_type(ty: &str) -> String {
 fn normal_column(c: &ColumnInfo) -> ColumnInfo {
     ColumnInfo {
         ty: normal_type(&c.ty),
-        default: c.default.trim().to_string(),
+        // MariaDB writes `NULL` where MySQL says nothing.
+        default: match c.default.trim() {
+            d if c.nullable && d.eq_ignore_ascii_case("NULL") => String::new(),
+            d => d.to_string(),
+        },
         // SQL Server names default constraints by itself, differently in every database.
         default_name: String::new(),
         pk: false,
@@ -156,7 +224,8 @@ fn column_text(c: &ColumnInfo) -> String {
         s.push_str(&format!(" COLLATE {}", c.collation));
     }
     if !c.generated.trim().is_empty() {
-        s.push_str(&format!(" AS ({})", c.generated.trim()));
+        let kept = if c.stored { "STORED" } else { "VIRTUAL" };
+        s.push_str(&format!(" AS ({}) {kept}", c.generated.trim()));
     }
     s.push_str(if c.nullable { " NULL" } else { " NOT NULL" });
     if !c.default.trim().is_empty() {
@@ -193,6 +262,26 @@ fn type_parts(ty: &str) -> (String, Vec<u64>, String) {
     }
 }
 
+/// The quoted values of `enum('a','b')` / `set(…)`.
+fn listed(ty: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = ty.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\'' {
+            continue;
+        }
+        let mut value = String::new();
+        while let Some(c) = chars.next() {
+            if c == '\'' && chars.next_if_eq(&'\'').is_none() {
+                break;
+            }
+            value.push(c);
+        }
+        out.push(value);
+    }
+    out
+}
+
 /// Every value of `from` fits into `to`. Only the obvious cases; all others count as a risk.
 fn widens(from: &str, to: &str) -> bool {
     let (a, an, at) = type_parts(from);
@@ -206,6 +295,10 @@ fn widens(from: &str, to: &str) -> bool {
     }
     if a != b {
         return false;
+    }
+    if a == "enum" || a == "set" {
+        let kept = listed(to);
+        return listed(from).iter().all(|v| kept.contains(v));
     }
     match (an.as_slice(), bn.as_slice()) {
         ([], []) => true,
@@ -221,6 +314,10 @@ fn column_risk(source: Option<&ColumnInfo>, target: Option<&ColumnInfo>) -> Opti
         (Some(s), None) => (!s.nullable && s.default.trim().is_empty() && !s.auto && s.generated.trim().is_empty())
             .then_some(Risk::MayFail),
         (Some(s), Some(t)) => {
+            // Turning a column into a computed one, or back, replaces its values.
+            if s.generated.trim().is_empty() != t.generated.trim().is_empty() {
+                return Some(Risk::DataLoss);
+            }
             if normal_type(&s.ty) != normal_type(&t.ty) && !widens(&t.ty, &s.ty) || s.collation != t.collation {
                 Some(Risk::DataLoss)
             } else if t.nullable && !s.nullable {
@@ -255,7 +352,12 @@ fn index_text(i: &IndexInfo) -> String {
     if !i.kind.is_empty() {
         s.push_str(&format!("{} ", i.kind.to_ascii_uppercase()));
     }
-    s.push_str(&format!("({})", i.columns.join(", ")));
+    let columns: Vec<String> = i
+        .columns
+        .iter()
+        .map(|c| format!("{c}{}", i.options.iter().find(|o| o.0 == *c).map_or("", |o| &o.1)))
+        .collect();
+    s.push_str(&format!("({}){}", columns.join(", "), i.tail));
     s
 }
 
@@ -319,33 +421,40 @@ fn named(part: Part, source: &[(String, String)], target: &[(String, String)], r
 fn elements(source: Option<&TableInfo>, target: Option<&TableInfo>, d: Dialect) -> Vec<Element> {
     let columns = |t: Option<&TableInfo>| t.map(|t| t.columns.clone()).unwrap_or_default();
     let (sc, tc) = (columns(source), columns(target));
-    let find = |list: &[ColumnInfo], name: &str| list.iter().find(|c| c.name == name).cloned();
-    let mut names: Vec<&str> = sc.iter().map(|c| c.name.as_str()).collect();
-    names.extend(
-        tc.iter()
-            .map(|c| c.name.as_str())
-            .filter(|n| !sc.iter().any(|c| c.name == *n)),
-    );
-    let mut out: Vec<Element> = names
+    // By name, else by name ignoring case (the servers treat `ID` and `id` as one column).
+    let partner = |c: &ColumnInfo| {
+        tc.iter().find(|t| t.name == c.name).or_else(|| {
+            tc.iter()
+                .find(|t| t.name.eq_ignore_ascii_case(&c.name) && !sc.iter().any(|s| s.name == t.name))
+        })
+    };
+    let mut pairs: Vec<(Option<&ColumnInfo>, Option<&ColumnInfo>)> = sc.iter().map(|c| (Some(c), partner(c))).collect();
+    let unmatched: Vec<_> = tc
+        .iter()
+        .filter(|t| !pairs.iter().any(|p| p.1.is_some_and(|m| m.name == t.name)))
+        .map(|t| (None, Some(t)))
+        .collect();
+    pairs.extend(unmatched);
+    let mut out: Vec<Element> = pairs
         .into_iter()
-        .map(|name| {
-            let (s, t) = (find(&sc, name), find(&tc, name));
-            let same = matches!((&s, &t), (Some(a), Some(b)) if normal_column(a) == normal_column(b));
-            let text_t = t.as_ref().map(column_text);
-            // Equal definitions show the same text, whatever the servers wrote.
-            let text_s = if same {
-                text_t.clone()
-            } else {
-                s.as_ref().map(column_text)
+        .filter_map(|(s, t)| {
+            let name = s.or(t)?.name.as_str();
+            let renamed = matches!((s, t), (Some(a), Some(b)) if a.name != b.name);
+            let same = matches!((s, t), (Some(a), Some(b)) if normal_column(a) == normal_column(b));
+            // A change of case only shows the names.
+            let text = |c: &ColumnInfo| match renamed {
+                true => format!("`{}` {}", c.name, column_text(c)),
+                false => column_text(c),
             };
-            element(Part::Column, name, text_s, text_t, column_risk(s.as_ref(), t.as_ref()))
+            let text_t = t.map(text);
+            // Equal definitions show the same text, whatever the servers wrote.
+            let text_s = if same { text_t.clone() } else { s.map(text) };
+            Some(element(Part::Column, name, text_s, text_t, column_risk(s, t)))
         })
         .collect();
 
     let pk = |t: Option<&TableInfo>| {
-        let cols: Vec<&str> = t
-            .map(|t| t.columns.iter().filter(|c| c.pk).map(|c| c.name.as_str()).collect())
-            .unwrap_or_default();
+        let cols = t.map(ddl::primary_key).unwrap_or_default();
         (!cols.is_empty()).then(|| format!("({})", cols.join(", ")))
     };
     let (sp, tp) = (pk(source), pk(target));
@@ -479,7 +588,12 @@ fn merged(t: &TableDiff, source: &TableInfo, target: &TableInfo, d: Dialect) -> 
     let mut previous: Option<&str> = None;
     for c in &source.columns {
         let change = picked(t, Part::Column).find(|e| e.name == c.name);
-        match new.columns.iter_mut().find(|n| n.column.name == c.name) {
+        let at = new.columns.iter().position(|n| n.column.name == c.name).or_else(|| {
+            new.columns.iter().position(|n| {
+                n.column.name.eq_ignore_ascii_case(&c.name) && !source.columns.iter().any(|s| s.name == n.column.name)
+            })
+        });
+        match at.and_then(|i| new.columns.get_mut(i)) {
             Some(n) => {
                 if change.is_some() {
                     let (pk, default_name) = (n.column.pk, n.column.default_name.clone());
@@ -517,7 +631,10 @@ fn merged(t: &TableDiff, source: &TableInfo, target: &TableInfo, d: Dialect) -> 
 
     if picked(t, Part::PrimaryKey).next().is_some() {
         for c in &mut new.columns {
-            c.column.pk = source.columns.iter().any(|s| s.pk && s.name == c.column.name);
+            c.column.pk = source
+                .columns
+                .iter()
+                .any(|s| s.pk && s.name.eq_ignore_ascii_case(&c.column.name));
         }
     }
     for e in picked(t, Part::Index) {
@@ -564,7 +681,17 @@ pub fn script(tables: &[TableDiff], db: &str, d: Dialect) -> Vec<String> {
             out.push(format!("ALTER TABLE {} DROP {kind} {}", qualified(t), q(&name)));
         }
     }
+    let mut schemas: Vec<&str> = Vec::new();
     for t in chosen().filter(|t| t.status() == Status::New) {
+        let known = tables.iter().any(|o| o.target.is_some() && o.schema == t.schema);
+        if d == Dialect::MsSql && !t.schema.is_empty() && !known && !schemas.contains(&t.schema.as_str()) {
+            schemas.push(&t.schema);
+            let create = ddl::string_literal(&format!("CREATE SCHEMA {}", q(&t.schema)), d);
+            out.push(format!(
+                "IF SCHEMA_ID({}) IS NULL EXEC({create})",
+                ddl::string_literal(&t.schema, d)
+            ));
+        }
         if let Some(source) = &t.source {
             let mut table = source.clone();
             table.path = path(t);
@@ -601,6 +728,7 @@ pub fn script(tables: &[TableDiff], db: &str, d: Dialect) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dbcraft_core::CheckInfo;
 
     fn col(name: &str, ty: &str) -> ColumnInfo {
         ColumnInfo {
@@ -736,5 +864,125 @@ mod tests {
         b.indexes.push(index("UQ__t__2222"));
         let diff = compare(&[a], &[b], Dialect::MsSql);
         assert!(diff.iter().all(|t| t.status() == Status::Same), "{diff:#?}");
+    }
+
+    fn only(diff: &[TableDiff], name: &str) -> Option<(bool, Option<Risk>)> {
+        diff.first().and_then(|t| element_of(t, name)).map(|e| (e.on, e.risk))
+    }
+
+    #[test]
+    fn removed_values_and_computed_columns_lose_data() {
+        let computed = ColumnInfo {
+            generated: "1".into(),
+            stored: true,
+            ..col("c", "int")
+        };
+        let diff = compare(
+            &[table(
+                "t",
+                vec![col("e", "enum('a','B')"), col("s", "enum('a','b','c')"), computed],
+            )],
+            &[table(
+                "t",
+                vec![
+                    col("e", "enum('a','B','x')"),
+                    col("s", "enum('a','b')"),
+                    col("c", "int"),
+                ],
+            )],
+            Dialect::MySql,
+        );
+        assert_eq!(only(&diff, "e"), Some((false, Some(Risk::DataLoss))));
+        assert_eq!(only(&diff, "s"), Some((true, None)));
+        assert_eq!(only(&diff, "c"), Some((false, Some(Risk::DataLoss))));
+    }
+
+    #[test]
+    fn the_primary_key_only_changes_as_ticked() {
+        let key = |name: &str| ColumnInfo {
+            pk: true,
+            nullable: false,
+            ..col(name, "int")
+        };
+        let source = table("t", vec![key("a"), col("b", "int")]);
+        let target = table("t", vec![key("a"), key("b")]);
+        let mut diff = compare(
+            std::slice::from_ref(&source),
+            std::slice::from_ref(&target),
+            Dialect::MySql,
+        );
+        for t in &mut diff {
+            assert!(t.problems(Dialect::MySql).is_empty());
+            t.set_all(true);
+            assert!(t.problems(Dialect::MySql).is_empty());
+        }
+        // Dropping a key column without ticking the key would change the key on the side.
+        let mut diff = compare(&[table("t", vec![key("a")])], &[target], Dialect::MySql);
+        for t in &mut diff {
+            for e in &mut t.elements {
+                e.on = e.name == "b";
+            }
+            assert_eq!(t.problems(Dialect::MySql), [Problem::KeyChange]);
+        }
+    }
+
+    #[test]
+    fn names_differing_in_case_are_renamed_not_dropped() {
+        let diff = compare(
+            &[table("t", vec![col("ID", "int")])],
+            &[table("t", vec![col("id", "int")])],
+            Dialect::MySql,
+        );
+        let sql = script(&diff, "b", Dialect::MySql).join(";\n");
+        assert!(
+            sql.contains("CHANGE COLUMN `id` `ID`") && !sql.contains("DROP"),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn a_column_check_survives_a_change_of_its_column() {
+        let check = CheckInfo {
+            name: "price".into(),
+            expr: "`price` > 0".into(),
+            column: true,
+        };
+        let mut a = table("t", vec![col("price", "bigint")]);
+        a.checks.push(check.clone());
+        let mut b = table("t", vec![col("price", "int")]);
+        b.checks.push(check);
+        let sql = script(&compare(&[a], &[b], Dialect::MySql), "b", Dialect::MySql).join(";\n");
+        assert!(sql.contains("CHECK (`price` > 0)"), "{sql}");
+    }
+
+    #[test]
+    fn index_prefixes_are_compared_and_written() {
+        let index = |length: &str| IndexInfo {
+            name: "i".into(),
+            columns: vec!["a".into()],
+            options: vec![("a".into(), length.into())],
+            ..IndexInfo::default()
+        };
+        let mut a = table("t", vec![col("a", "text")]);
+        a.indexes.push(index("(100)"));
+        let mut b = table("t", vec![col("a", "text")]);
+        b.indexes.push(index("(10)"));
+        let sql = script(&compare(&[a], &[b], Dialect::MySql), "b", Dialect::MySql).join(";\n");
+        assert!(sql.contains("(`a`(100))"), "{sql}");
+    }
+
+    #[test]
+    fn the_table_tick_leaves_removals_alone() {
+        let mut diff = compare(
+            &[table("t", vec![col("new", "int")])],
+            &[table("t", vec![col("old", "int")])],
+            Dialect::MySql,
+        );
+        for t in &mut diff {
+            t.toggle();
+            assert_eq!(t.selected(), 0);
+            t.toggle();
+            assert_eq!((t.selected(), t.data_losses()), (1, 0));
+        }
     }
 }

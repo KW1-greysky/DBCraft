@@ -121,6 +121,7 @@ mod ddl {
             ],
             foreign_keys: vec![],
             checks: vec![CheckInfo {
+                column: false,
                 name: "chk_name".into(),
                 expr: "`name` <> ''".into(),
             }],

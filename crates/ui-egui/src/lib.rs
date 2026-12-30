@@ -35,6 +35,17 @@ pub use dbcraft_engine::selfupdate;
 pub use dbcraft_i18n::Lang;
 pub use theme::ThemeMode;
 
+/// macOS: take this process out of the Dock. After the window is closed it still waits for the
+/// new version to confirm, and the Dock would show that one as a second app.
+pub fn leave_dock() {
+    #[cfg(target_os = "macos")]
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+        // Without success the icon stays; the update goes on either way.
+        let _ = NSApplication::sharedApplication(mtm).setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    }
+}
+
 /// Options from the command line.
 #[derive(Clone, Debug, Default)]
 pub struct Options {

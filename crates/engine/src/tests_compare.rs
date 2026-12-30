@@ -1,5 +1,5 @@
 //! Structure comparison: compare two databases on a real server, run the script, compare again.
-//! Runs when `DBCRAFT_TEST_MYSQL` is set.
+//! Runs when `DBCRAFT_TEST_MYSQL` / `DBCRAFT_TEST_MSSQL` are set.
 
 use dbcraft_core::{ConnConfig, DbKind, Limits, ObjectPath, TableInfo};
 use dbcraft_driver::{CancelToken, Connection};
@@ -17,11 +17,19 @@ fn run(conn: &mut dyn Connection, db: &str, sql: &str) -> T {
 }
 
 fn tables(conn: &mut dyn Connection, db: &str) -> Result<Vec<TableInfo>, String> {
-    let list = conn.objects(db, "").map_err(|e| e.message)?.tables;
-    list.iter()
-        .map(|(name, _)| conn.describe(&ObjectPath::new(db, "", name)).map_err(|e| e.message))
-        .collect()
+    let mut out = Vec::new();
+    for schema in conn.schemas(db).map_err(|e| e.message)? {
+        for (name, _) in conn.objects(db, &schema).map_err(|e| e.message)?.tables {
+            out.push(
+                conn.describe(&ObjectPath::new(db, &schema, &name))
+                    .map_err(|e| e.message)?,
+            );
+        }
+    }
+    Ok(out)
 }
+
+type Side<'a> = (&'a str, &'a [&'a str]);
 
 const SOURCE: &[&str] = &[
     "CREATE TABLE coupons (id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, code VARCHAR(32) NOT NULL, UNIQUE KEY code (code))",
@@ -35,28 +43,31 @@ const TARGET: &[&str] = &[
     "CREATE TABLE customers (id INT NOT NULL PRIMARY KEY, email VARCHAR(190) NOT NULL, fax VARCHAR(40) NULL)",
 ];
 
-fn round_trip(cfg: &ConnConfig, pass: &str, from: &str, to: &str) -> T {
+fn round_trip(cfg: &ConnConfig, pass: &str, d: Dialect, source: Side, target: Side) -> T {
     let mut conn = dbcraft_driver::connect(cfg, Some(pass)).map_err(|e| e.message)?;
     let conn = conn.as_mut();
-    for (db, statements) in [(from, SOURCE), (to, TARGET)] {
-        run(conn, "", &format!("DROP DATABASE IF EXISTS {db}"))?;
-        run(conn, "", &format!("CREATE DATABASE {db}"))?;
+    let (from, to) = (source.0, target.0);
+    // A database cannot be dropped while the connection is in it (SQL Server).
+    let admin = if d == Dialect::MsSql { "master" } else { "" };
+    for (db, statements) in [source, target] {
+        run(conn, admin, &format!("DROP DATABASE IF EXISTS {db}"))?;
+        run(conn, admin, &format!("CREATE DATABASE {db}"))?;
         for sql in statements {
             run(conn, db, sql)?;
         }
     }
     let (source, target) = (tables(conn, from)?, tables(conn, to)?);
-    let mut diff = compare(&source, &target, Dialect::MySql);
+    let mut diff = compare(&source, &target, d);
     // Everything, removals too: afterwards nothing may differ.
     for t in &mut diff {
         t.set_all(true);
-        assert!(t.problems(Dialect::MySql).is_empty(), "{}", t.title());
+        assert!(t.problems(d).is_empty(), "{}", t.title());
     }
-    let sql = script(&diff, to, Dialect::MySql);
+    let sql = script(&diff, to, d);
     for statement in &sql {
         run(conn, to, statement)?;
     }
-    let after = compare(&source, &tables(conn, to)?, Dialect::MySql);
+    let after = compare(&source, &tables(conn, to)?, d);
     let left: Vec<_> = after.iter().filter(|t| t.status() != Status::Same).collect();
     assert!(
         left.is_empty(),
@@ -64,7 +75,7 @@ fn round_trip(cfg: &ConnConfig, pass: &str, from: &str, to: &str) -> T {
         sql.join(";\n")
     );
     for db in [from, to] {
-        run(conn, "", &format!("DROP DATABASE {db}"))?;
+        run(conn, admin, &format!("DROP DATABASE {db}"))?;
     }
     Ok(())
 }
@@ -75,5 +86,37 @@ fn comparison_script_makes_mysql_databases_equal() -> T {
         eprintln!("skipped: DBCRAFT_TEST_MYSQL is not set");
         return Ok(());
     };
-    round_trip(&cfg, &pass, "dbcraft_dump_cmp_a", "dbcraft_dump_cmp_b")
+    round_trip(
+        &cfg,
+        &pass,
+        Dialect::MySql,
+        ("dbcraft_dump_cmp_a", SOURCE),
+        ("dbcraft_dump_cmp_b", TARGET),
+    )
+}
+
+const MS_SOURCE: &[&str] = &[
+    "CREATE TABLE dbo.coupons (id INT IDENTITY(1,1) NOT NULL PRIMARY KEY, code NVARCHAR(32) NOT NULL UNIQUE)",
+    "CREATE TABLE dbo.orders (id BIGINT NOT NULL PRIMARY KEY, coupon_id INT NULL CONSTRAINT fk_coupon REFERENCES dbo.coupons (id), currency CHAR(3) NOT NULL DEFAULT 'EUR', total DECIMAL(12,2) NOT NULL DEFAULT 0 CONSTRAINT ck_total CHECK (total >= 0))",
+    "CREATE INDEX idx_total ON dbo.orders (total, currency)",
+];
+
+const MS_TARGET: &[&str] = &[
+    "CREATE TABLE dbo.legacy (id INT NOT NULL PRIMARY KEY)",
+    "CREATE TABLE dbo.orders (id BIGINT NOT NULL PRIMARY KEY, currency CHAR(3) NOT NULL, total DECIMAL(10,2) NOT NULL DEFAULT 0, legacy_id INT NULL CONSTRAINT fk_legacy REFERENCES dbo.legacy (id))",
+];
+
+#[test]
+fn comparison_script_makes_sql_server_databases_equal() -> T {
+    let Some((cfg, pass)) = target("DBCRAFT_TEST_MSSQL", DbKind::MsSql) else {
+        eprintln!("skipped: DBCRAFT_TEST_MSSQL is not set");
+        return Ok(());
+    };
+    round_trip(
+        &cfg,
+        &pass,
+        Dialect::MsSql,
+        ("dbcraft_dump_cmp_a", MS_SOURCE),
+        ("dbcraft_dump_cmp_b", MS_TARGET),
+    )
 }

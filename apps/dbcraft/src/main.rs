@@ -144,6 +144,7 @@ fn main() -> eframe::Result {
     // The window is gone and everything is closed: now the apps can be exchanged.
     let staged = handover.lock().ok().and_then(|mut slot| slot.take());
     if let Some(staged) = staged {
+        dbcraft_ui_egui::leave_dock();
         dbcraft_ui_egui::selfupdate::apply(staged, &keep_args());
     }
     result

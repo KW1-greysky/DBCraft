@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- macOS: after an update the new version takes the old Dock icon instead of showing up as a
+  second app (from the update after next: the version doing the update must already have this).
+
 ## 0.4.0 (2026-12-30)
 
 - **Compare data:** compare the rows of two MySQL/MariaDB or two SQL Server databases, pick per table

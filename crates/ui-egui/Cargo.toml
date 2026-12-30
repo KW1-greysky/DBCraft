@@ -30,3 +30,6 @@ dbcraft-driver.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 # Native menu bar.
 muda = { version = "0.22", default-features = false }
+# Leaving the Dock while an update is being applied (both already come with muda and winit).
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication"] }

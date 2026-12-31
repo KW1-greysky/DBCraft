@@ -211,7 +211,7 @@ impl Agent {
 
     fn session(&self) -> Result<Session, String> {
         let s = match &self.source {
-            AgentSource::User => Session::load(),
+            AgentSource::User => Session::load_for_agent(),
             AgentSource::Dir(dir) => Session::load_from(crate::store::Store::new(dir.clone())),
             AgentSource::Demo => crate::demo::session(),
             AgentSource::Fixed(conns) => {

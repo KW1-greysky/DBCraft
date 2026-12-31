@@ -23,6 +23,7 @@ impl App {
         self.process_events();
         self.load_tree();
         self.load_tabs();
+        self.frame_count += 1;
         self.load_diagram();
         self.load_completion();
         // Loads started just now count as busy too.
@@ -59,21 +60,44 @@ impl App {
         }
     }
 
-    /// The visible diagram reads its tables once the connection is open.
+    /// The visible diagram shows its kept state at once and reads the tables again: when it is
+    /// opened, after structure changes made here, and when it comes back into view later.
     fn load_diagram(&mut self) {
-        let Some(Tab::Diagram(d)) = self.tabs.get(self.active) else {
+        let frame = self.frame_count;
+        let Some(Tab::Diagram(d)) = self.tabs.get_mut(self.active) else {
             return;
         };
-        if d.req.is_some() || d.data.is_some() || d.error.is_some() || !self.s.is_open(d.conn) {
+        let back = d.seen + 1 < frame;
+        d.seen = frame;
+        let (conn, db, schema) = (d.conn, d.db.clone(), d.schema.clone());
+        if !self.s.is_open(conn) {
             return;
         }
-        let params = json!({"conn": d.conn, "db": d.db, "schema": d.schema});
-        let result = self.s.execute("schema.diagram", &params);
-        if let Some(Tab::Diagram(d)) = self.tabs.get_mut(self.active) {
-            match result {
-                Ok(r) => d.req = r.get("request").and_then(Json::as_u64),
-                Err(e) => d.error = Some(e.0),
-            }
+        let changes = self.s.schema_changes(conn, &db);
+        if let Some((at, then)) = d.asked
+            && (then != changes || back && at.elapsed() >= crate::app::DIAGRAM_AGE)
+        {
+            d.wanted = true;
+        }
+        if d.req.is_some() || !d.wanted {
+            return;
+        }
+        d.wanted = false;
+        d.asked = Some((std::time::Instant::now(), changes));
+        d.error = None;
+        if d.data.is_none()
+            && let Some(kept) = self.s.cached_diagram(conn, &db, &schema)
+        {
+            let mut view = crate::diagram::View::new(&kept.data);
+            view.place(&kept.data, &kept.places);
+            d.view = Some(view);
+            d.kept = Some(crate::diagram::read_at(kept.read_at));
+            d.data = Some(kept.data);
+        }
+        let params = json!({"conn": conn, "db": db, "schema": schema});
+        match self.s.execute("diagram.load", &params) {
+            Ok(r) => d.req = r.get("request").and_then(Json::as_u64),
+            Err(e) => d.error = Some(e.0),
         }
     }
 
@@ -638,9 +662,17 @@ impl App {
             Some(Tab::Diagram(d)) if d.req == Some(req) => {
                 d.req = None;
                 match state {
-                    ReqState::Done(Reply::Diagram(data)) => {
-                        d.view = Some(crate::diagram::View::new(&data));
-                        d.data = Some(data);
+                    ReqState::Done(Reply::DiagramView(data)) => {
+                        d.kept = None;
+                        // Unchanged: nothing on screen moves.
+                        if d.data.as_ref() != Some(&data) {
+                            let mut view = crate::diagram::View::new(&data);
+                            if let (Some(old), Some(before)) = (&d.data, &d.view) {
+                                view.keep(&data, old, before);
+                            }
+                            d.view = Some(view);
+                            d.data = Some(data);
+                        }
                     }
                     ReqState::Failed(e) => d.error = Some(e),
                     _ => d.error = Some(tr("Unexpected answer").into()),

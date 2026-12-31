@@ -10,11 +10,14 @@ pub mod cmd;
 pub mod csvimport;
 pub mod datasync;
 pub mod demo;
+pub mod diagram_cache;
 pub mod dump;
 pub mod export;
 pub mod jobs;
 pub mod known_hosts;
+pub mod local_key;
 mod passwords;
+mod private_data;
 pub mod sqlfile;
 pub mod store;
 pub mod textfile;
@@ -30,6 +33,8 @@ mod tests_blob;
 mod tests_compare;
 #[cfg(test)]
 mod tests_datasync;
+#[cfg(test)]
+mod tests_diagram;
 #[cfg(test)]
 mod tests_dump;
 #[cfg(test)]
@@ -88,6 +93,12 @@ pub enum ReqKind {
     Objects(String, String),
     Describe(ObjectPath),
     Diagram,
+    /// The tables of the ER diagram; `server` tells which server and login were asked.
+    DiagramView {
+        server: Option<String>,
+        db: String,
+        schema: String,
+    },
     Ddl(ObjectPath),
     /// SQL from the user, a data page or applied changes.
     Execute {
@@ -115,6 +126,7 @@ pub enum Reply {
     Objects(ObjectList),
     Table(TableInfo),
     Diagram(std::sync::Arc<dbcraft_core::Diagram>),
+    DiagramView(std::sync::Arc<dbcraft_core::DiagramData>),
     Ddl(String),
     Statements(Vec<StmtResult>),
     Tested(ServerInfo),
@@ -234,6 +246,14 @@ impl Cache {
     }
 }
 
+/// How a session on a config folder starts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Opening {
+    Normal,
+    Unconfirmed,
+    Agent,
+}
+
 /// Log and history keep this many entries.
 const KEEP: usize = 2000;
 
@@ -242,6 +262,12 @@ pub struct Session {
     pub state: HashMap<ConnId, ConnState>,
     workers: HashMap<ConnId, Worker>,
     pub cache: Cache,
+    /// Last state of the ER diagrams.
+    pub(crate) diagrams: diagram_cache::DiagramCache,
+    /// The key for what is kept encrypted on disk.
+    pub(crate) local_key: local_key::LocalKey,
+    /// Counts the structure changes made from here, per connection and database.
+    schema_changes: HashMap<(ConnId, String), u64>,
     pub requests: BTreeMap<u64, Request>,
     pub events: Vec<Event>,
     pub log: Vec<LogLine>,
@@ -279,6 +305,13 @@ pub struct Session {
     pub update: Updater,
     /// History changed since it was last written; written at most once a second.
     history_dirty: bool,
+    history_failed: bool,
+    /// Encrypted files that exist but could not be read: never written over.
+    pub(crate) private_blocked: std::collections::HashSet<&'static str>,
+    /// Plain files of an older version that were read and may go once encrypted.
+    pub(crate) private_taken: std::collections::HashSet<&'static str>,
+    /// Nothing of history and saved queries is written until [`Session::release_private_data`].
+    pub(crate) private_hold: bool,
     history_saved: Instant,
     next_req: u64,
 }
@@ -334,7 +367,14 @@ impl Session {
             data_compares: Default::default(),
             data_syncs: Default::default(),
             update: Updater::default(),
+            diagrams: Default::default(),
+            local_key: Default::default(),
+            schema_changes: HashMap::new(),
             history_dirty: false,
+            history_failed: false,
+            private_blocked: Default::default(),
+            private_taken: Default::default(),
+            private_hold: false,
             history_saved: Instant::now(),
             next_req: 1,
         }
@@ -342,17 +382,38 @@ impl Session {
 
     /// The user's session: saved connections, settings and vault from the config folder.
     pub fn load() -> Self {
+        Self::load_user(Opening::Normal)
+    }
+
+    /// [`Session::load`] right after an update: the files of the previous version stay as they
+    /// are until [`Session::release_private_data`].
+    pub fn load_unconfirmed() -> Self {
+        Self::load_user(Opening::Unconfirmed)
+    }
+
+    /// The user's connections for an agent: history and saved queries are not touched, and the
+    /// key for them is never asked for.
+    pub(crate) fn load_for_agent() -> Self {
+        Self::load_user(Opening::Agent)
+    }
+
+    fn load_user(opening: Opening) -> Self {
         let mut s = Self::new();
         let Some(dir) = store::config_dir() else {
             s.load_error = Some(dbcraft_i18n::tr("No config folder found (HOME/APPDATA is not set)").into());
             return s;
         };
-        Self::load_from(store::Store::new(dir))
+        Self::load_with(store::Store::new(dir), local_key::KeySource::System, opening)
     }
 
     /// A session on a given config folder (tests, portable use).
     pub fn load_from(st: store::Store) -> Self {
+        Self::load_with(st, local_key::KeySource::Off, Opening::Normal)
+    }
+
+    pub(crate) fn load_with(st: store::Store, key: local_key::KeySource, opening: Opening) -> Self {
         let mut s = Self::new();
+        s.local_key.source = key;
         match st.load_connections() {
             Ok(c) => s.conns = c,
             Err(e) => s.load_error = Some(e),
@@ -360,12 +421,20 @@ impl Session {
         s.settings = st.load_settings();
         s.update.prefs = st.load_update_prefs();
         s.vault = vault::Vault::load(&st.vault_path()).ok();
-        s.saved = st.load_queries();
         s.known_hosts = known_hosts::KnownHosts::load(&st.dir().join("known_hosts"));
-        if s.settings.keep_history {
-            s.history = st.load_history();
-        }
         s.store = Some(st);
+        s.private_hold = opening == Opening::Unconfirmed;
+        if opening == Opening::Agent {
+            s.private_blocked.extend(["history", "queries"]);
+            return s;
+        }
+        s.saved = s.read_private();
+        if s.settings.keep_history {
+            s.history = s.read_private();
+        } else {
+            // Another window may have written it again after it was turned off.
+            s.delete_history_files();
+        }
         s
     }
 
@@ -734,6 +803,11 @@ impl Session {
         id
     }
 
+    /// Goes up with every structure change made from here in `db`.
+    pub fn schema_changes(&self, conn: ConnId, db: &str) -> u64 {
+        self.schema_changes.get(&(conn, db.to_string())).copied().unwrap_or(0)
+    }
+
     pub(crate) fn close(&mut self, id: ConnId) {
         // Dropping the worker closes its channel; the thread ends after its current job.
         if self.workers.remove(&id).is_some() {
@@ -849,14 +923,23 @@ impl Session {
         }
         self.history_dirty = false;
         self.history_saved = Instant::now();
-        if let Some(st) = &self.store
-            && self.settings.keep_history
-            && let Err(e) = st.save_history(&self.history)
-        {
-            self.events.push(Event::Notice(dbcraft_i18n::trf(
-                "The query history could not be saved: {error}",
-                &[("error", &e.to_string())],
-            )));
+        if !self.settings.keep_history {
+            return;
+        }
+        let history = std::mem::take(&mut self.history);
+        let written = self.write_private_list(&history);
+        self.history = history;
+        match written {
+            Ok(()) => self.history_failed = false,
+            // Once, not after every query.
+            Err(e) if !self.history_failed => {
+                self.history_failed = true;
+                self.events.push(Event::Notice(dbcraft_i18n::trf(
+                    "The query history could not be saved: {error}",
+                    &[("error", &e.to_string())],
+                )));
+            }
+            Err(_) => {}
         }
     }
 
@@ -1060,6 +1143,7 @@ impl Session {
             Answer::Objects(v) => Reply::Objects(v),
             Answer::Table(v) => Reply::Table(v),
             Answer::Diagram(v) => Reply::Diagram(std::sync::Arc::new(v)),
+            Answer::DiagramView(v) => Reply::DiagramView(std::sync::Arc::new(v)),
             Answer::Ddl(v) => Reply::Ddl(v),
             Answer::Statements(v) => Reply::Statements(v),
             Answer::Failed(e) => {
@@ -1116,6 +1200,16 @@ impl Session {
             (Reply::Objects(v), Some(ReqKind::Objects(db, s))) => {
                 self.cache.objects.insert((conn, db.clone(), s.clone()), v.clone());
             }
+            (
+                Reply::DiagramView(data),
+                Some(ReqKind::DiagramView {
+                    server: Some(server),
+                    db,
+                    schema,
+                }),
+            ) => {
+                self.diagram_read(conn, server, db, schema, data.clone());
+            }
             (Reply::Table(t), _) => {
                 self.cache.tables.insert((conn, t.path.clone()), t.clone());
             }
@@ -1144,6 +1238,7 @@ impl Session {
                 // DDL is not transactional: even after an error, earlier statements took effect.
                 if *purpose == Purpose::Ddl {
                     self.cache.forget_db(conn, db);
+                    *self.schema_changes.entry((conn, db.clone())).or_default() += 1;
                 }
             }
             _ => {}

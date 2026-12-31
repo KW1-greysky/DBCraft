@@ -446,6 +446,54 @@ pub struct Diagram {
     pub omitted: usize,
 }
 
+/// A column as the ER diagram draws it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagramColumn {
+    pub name: String,
+    pub ty: String,
+    pub nullable: bool,
+    pub pk: bool,
+}
+
+/// A table as the ER diagram draws it. Deliberately not a [`TableInfo`]: it has no indexes,
+/// defaults, comments or checks and must never be used to build statements.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagramTable {
+    pub schema: String,
+    pub name: String,
+    pub columns: Vec<DiagramColumn>,
+    pub foreign_keys: Vec<ForeignKeyInfo>,
+}
+
+impl From<TableInfo> for DiagramTable {
+    fn from(t: TableInfo) -> Self {
+        Self {
+            schema: t.path.schema,
+            name: t.path.table,
+            columns: t
+                .columns
+                .into_iter()
+                .map(|c| DiagramColumn {
+                    name: c.name,
+                    ty: c.ty,
+                    nullable: c.nullable,
+                    pk: c.pk,
+                })
+                .collect(),
+            foreign_keys: t.foreign_keys,
+        }
+    }
+}
+
+/// What the ER diagram of a database (or schema) shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagramData {
+    pub tables: Vec<DiagramTable>,
+    /// Tables left out because there are more than a diagram can show.
+    #[serde(default)]
+    pub omitted: usize,
+}
+
 /// A column in the table designer. `was` is its name on the server (None = new column), so
 /// renames and moves are told apart from drops and adds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

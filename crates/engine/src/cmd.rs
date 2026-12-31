@@ -287,6 +287,9 @@ fn conn_save(s: &mut Session, p: &Json) -> Result<Json> {
         }
     }
     remember_ssh(s, c.id, p, "saveSshSecret", true);
+    if let Some(old) = before.iter().find(|x| x.id == c.id) {
+        s.drop_diagrams(old);
+    }
     Ok(json!({ "id": c.id }))
 }
 
@@ -322,6 +325,9 @@ fn conn_delete(s: &mut Session, p: &Json) -> Result<Json> {
         return Err(e);
     }
     s.state.remove(&id);
+    if let Some(deleted) = before.iter().find(|c| c.id == id) {
+        s.drop_diagrams(deleted);
+    }
     s.session_password_forget(id);
     s.ssh_secret_forget(id);
     // The saved password goes too, unless another connection uses the same login.
@@ -487,8 +493,8 @@ fn settings_set(s: &mut Session, p: &Json) -> Result<Json> {
     }
     if let Some(v) = p.get("keepHistory").and_then(Json::as_bool) {
         next.keep_history = v;
-        if !v && let Some(st) = &s.store {
-            st.delete_history();
+        if !v {
+            s.delete_history_files();
         }
     }
     if let Some(st) = &s.store {
@@ -554,6 +560,30 @@ fn schema_diagram(s: &mut Session, p: &Json) -> Result<Json> {
     };
     s.submit(conn, ReqKind::Diagram, Job::Diagram(db, schema, limit))
         .map(request)
+}
+
+/// Like [`schema_diagram`], with only what the ER diagram draws; the result is kept.
+fn diagram_load(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let db = req_str(p, "db")?.to_string();
+    let schema = opt_str(p, "schema").to_string();
+    let server = s.conn(conn).and_then(crate::diagram_cache::identity);
+    let kind = ReqKind::DiagramView {
+        server,
+        db: db.clone(),
+        schema: schema.clone(),
+    };
+    s.submit(conn, kind, Job::DiagramView(db, schema)).map(request)
+}
+
+fn diagram_layout(s: &mut Session, p: &Json) -> Result<Json> {
+    let conn = req_conn(s, p)?;
+    let db = req_str(p, "db")?.to_string();
+    let schema = opt_str(p, "schema").to_string();
+    let places = p.get("places").cloned().unwrap_or_else(|| json!([]));
+    let places = serde_json::from_value(places).map_err(|e| EngineError(e.to_string()))?;
+    s.place_diagram(conn, &db, &schema, places);
+    Ok(json!({}))
 }
 
 /// Run the script of a structure comparison: statement by statement, stopping at the first
@@ -1470,6 +1500,7 @@ pub fn reply_json(r: &Reply) -> Result<Json> {
         Reply::Objects(o) => to_json(o)?,
         Reply::Table(t) => to_json(t)?,
         Reply::Diagram(d) => to_json(d.as_ref())?,
+        Reply::DiagramView(d) => to_json(d.as_ref())?,
         Reply::Ddl(d) => json!({ "ddl": d }),
         Reply::Tested(info) => json!({ "server": to_json(info)? }),
         Reply::Statements(list) => {
@@ -1511,9 +1542,7 @@ fn limit(p: &Json) -> usize {
 
 fn history_clear(s: &mut Session, _: &Json) -> Result<Json> {
     s.history.clear();
-    if let Some(st) = &s.store {
-        st.delete_history();
-    }
+    s.delete_history_files();
     Ok(json!({}))
 }
 
@@ -1527,11 +1556,11 @@ fn saved_list(s: &mut Session, p: &Json) -> Result<Json> {
     to_json(&list)
 }
 
-fn persist_saved(s: &Session) -> Result<()> {
-    match &s.store {
-        Some(st) => st.save_queries(&s.saved).map_err(|e| EngineError(e.to_string())),
-        None => Ok(()),
-    }
+fn persist_saved(s: &mut Session) -> Result<()> {
+    let saved = std::mem::take(&mut s.saved);
+    let written = s.write_private_list(&saved);
+    s.saved = saved;
+    written.map_err(|e| EngineError(e.to_string()))
 }
 
 fn saved_save(s: &mut Session, p: &Json) -> Result<Json> {
@@ -2277,6 +2306,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Tables with their keys (for an ER diagram)",
         "{conn, db, schema? (else all), complete? (up to 2000 tables instead of 200)}",
         schema_diagram
+    ),
+    spec!(
+        "diagram.load",
+        "Read an ER diagram",
+        "{conn, db, schema? (else all)}",
+        diagram_load
+    ),
+    spec!(
+        "diagram.layout",
+        "Keep the box positions of an ER diagram",
+        "{conn, db, schema?, places: [{schema, table, x, y}] (empty = arrange again)}",
+        diagram_layout
     ),
     spec!(
         "schema.apply",

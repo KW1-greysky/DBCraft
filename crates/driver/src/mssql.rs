@@ -21,8 +21,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use dbcraft_core::{
-    CheckInfo, ColumnInfo, ConnConfig, DbKind, ForeignKeyInfo, IndexInfo, Limits, ObjectList, ObjectPath, Outcome,
-    ResultSet, ServerInfo, TableInfo, TlsMode, Value,
+    CheckInfo, ColumnInfo, ConnConfig, DbKind, DiagramColumn, DiagramTable, ForeignKeyInfo, IndexInfo, Limits,
+    ObjectList, ObjectPath, Outcome, ResultSet, ServerInfo, TableInfo, TlsMode, Value,
 };
 use dbcraft_sql::{Dialect, TokenKind, quote_ident, tokenize};
 use futures_util::StreamExt;
@@ -955,6 +955,99 @@ impl Connection for MsSqlConn {
             }
         }
         Ok(out)
+    }
+
+    fn diagram_tables(&mut self, db: &str, schema: &str, names: &[String]) -> Result<Vec<DiagramTable>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sys = Self::sys(db);
+        let marks: Vec<String> = (0..names.len()).map(|i| format!("@P{}", i + 2)).collect();
+        let marks = marks.join(", ");
+        let own = schema_or_dbo(schema);
+        let params = || {
+            std::iter::once(nvarchar(own))
+                .chain(names.iter().map(|n| nvarchar(n)))
+                .collect::<Vec<_>>()
+        };
+        let mut tables: Vec<DiagramTable> = names
+            .iter()
+            .map(|name| DiagramTable {
+                schema: schema.to_string(),
+                name: name.clone(),
+                ..Default::default()
+            })
+            .collect();
+        for r in self.rows(
+            &format!(
+                "SELECT o.name, c.name, t.name, c.max_length, c.precision, c.scale, c.is_nullable, \
+                        t.is_user_defined, \
+                        CASE WHEN EXISTS (SELECT 1 FROM {sys}indexes i \
+                          JOIN {sys}index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+                          WHERE i.object_id = c.object_id AND i.is_primary_key = 1 \
+                            AND ic.column_id = c.column_id) THEN 1 ELSE 0 END \
+                 FROM {sys}objects o JOIN {sys}schemas s ON s.schema_id = o.schema_id \
+                 JOIN {sys}columns c ON c.object_id = o.object_id \
+                 JOIN {sys}types t ON t.user_type_id = c.user_type_id \
+                 WHERE s.name = @P1 AND o.name IN ({marks}) ORDER BY o.name, c.column_id"
+            ),
+            params(),
+        )? {
+            let table = text(&r, 0);
+            let type_name = text(&r, 2);
+            let ty = if bool_at(&r, 7) {
+                user_type(type_name)
+            } else {
+                full_type(&type_name, int(&r, 3), int(&r, 4), int(&r, 5))
+            };
+            if let Some(t) = tables.iter_mut().find(|t| t.name == table) {
+                t.columns.push(DiagramColumn {
+                    name: text(&r, 1),
+                    ty,
+                    nullable: bool_at(&r, 6),
+                    pk: int(&r, 8) == 1,
+                });
+            }
+        }
+        for r in self.rows(
+            &format!(
+                "SELECT o.name, fk.name, pc.name, rt.name, rc.name, fk.delete_referential_action_desc, \
+                        fk.update_referential_action_desc, rs.name \
+                 FROM {sys}foreign_keys fk \
+                 JOIN {sys}objects o ON o.object_id = fk.parent_object_id \
+                 JOIN {sys}schemas s ON s.schema_id = o.schema_id \
+                 JOIN {sys}foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id \
+                 JOIN {sys}columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id \
+                 JOIN {sys}objects rt ON rt.object_id = fkc.referenced_object_id \
+                 JOIN {sys}schemas rs ON rs.schema_id = rt.schema_id \
+                 JOIN {sys}columns rc ON rc.object_id = fkc.referenced_object_id \
+                   AND rc.column_id = fkc.referenced_column_id \
+                 WHERE s.name = @P1 AND o.name IN ({marks}) \
+                 ORDER BY o.name, fk.name, fkc.constraint_column_id"
+            ),
+            params(),
+        )? {
+            let (table, name) = (text(&r, 0), text(&r, 1));
+            let Some(t) = tables.iter_mut().find(|t| t.name == table) else {
+                continue;
+            };
+            match t.foreign_keys.iter_mut().find(|f| f.name == name) {
+                Some(f) => {
+                    f.columns.push(text(&r, 2));
+                    f.ref_columns.push(text(&r, 4));
+                }
+                None => t.foreign_keys.push(ForeignKeyInfo {
+                    name,
+                    columns: vec![text(&r, 2)],
+                    ref_table: text(&r, 3),
+                    ref_columns: vec![text(&r, 4)],
+                    on_delete: text(&r, 5).replace('_', " "),
+                    on_update: text(&r, 6).replace('_', " "),
+                    ref_schema: Some(text(&r, 7)).filter(|s| s != own).unwrap_or_default(),
+                }),
+            }
+        }
+        Ok(tables)
     }
 
     fn describe(&mut self, path: &ObjectPath) -> Result<TableInfo> {

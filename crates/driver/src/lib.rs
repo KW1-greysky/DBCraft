@@ -80,7 +80,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use dbcraft_core::{ConnConfig, Limits, ObjectList, ObjectPath, Outcome, ServerInfo, TableInfo, Value};
+use dbcraft_core::{ConnConfig, DiagramTable, Limits, ObjectList, ObjectPath, Outcome, ServerInfo, TableInfo, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -215,6 +215,18 @@ pub trait Connection: Send {
     fn schemas(&mut self, db: &str) -> Result<Vec<String>>;
     fn objects(&mut self, db: &str, schema: &str) -> Result<ObjectList>;
     fn describe(&mut self, path: &ObjectPath) -> Result<TableInfo>;
+
+    /// The tables `names` of one schema as an ER diagram shows them, in the order given.
+    /// Server drivers read them all with a few queries instead of one table at a time.
+    fn diagram_tables(&mut self, db: &str, schema: &str, names: &[String]) -> Result<Vec<DiagramTable>> {
+        names
+            .iter()
+            .map(|name| {
+                self.describe(&ObjectPath::new(db, schema, name))
+                    .map(DiagramTable::from)
+            })
+            .collect()
+    }
     /// CREATE statement as the server shows it (MySQL `SHOW CREATE TABLE`) or generated.
     fn ddl(&mut self, path: &ObjectPath) -> Result<String>;
     /// Run one statement in database `db`. Placeholders: `?` (MySQL), `@P1…` (T-SQL).
@@ -350,6 +362,9 @@ impl Connection for Tunneled {
     }
     fn describe(&mut self, path: &ObjectPath) -> Result<TableInfo> {
         self.inner.describe(path)
+    }
+    fn diagram_tables(&mut self, db: &str, schema: &str, names: &[String]) -> Result<Vec<DiagramTable>> {
+        self.inner.diagram_tables(db, schema, names)
     }
     fn ddl(&mut self, path: &ObjectPath) -> Result<String> {
         self.inner.ddl(path)

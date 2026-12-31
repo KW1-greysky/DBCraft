@@ -95,6 +95,9 @@ impl DbCraftApp {
         theme::install(&cc.egui_ctx, mode);
         let session = if opts.demo || opts.scene.is_some() {
             dbcraft_engine::demo::session()
+        } else if opts.update_confirm.is_some() {
+            // Until this version has shown its window, the previous one may come back.
+            dbcraft_engine::Session::load_unconfirmed()
         } else {
             dbcraft_engine::Session::load()
         };
@@ -251,6 +254,7 @@ impl eframe::App for DbCraftApp {
         if ui.ctx().cumulative_frame_nr() >= 2 {
             if self.update_confirm.as_deref().is_some_and(selfupdate::confirm) {
                 self.update_confirm = None;
+                self.app.s.release_private_data();
             }
             if let Some(bundle) = self.cleanup_due.take() {
                 selfupdate::cleanup(&bundle);

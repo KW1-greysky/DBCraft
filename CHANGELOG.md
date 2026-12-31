@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- ER diagram: loads with a few queries for the whole database instead of several per table. It
+  shows its last state at once and updates it if the database changed; moved boxes stay where
+  you put them. The kept state is encrypted.
+- Query history and saved queries are now stored encrypted (`history.enc`, `queries.enc`); the
+  plain files of earlier versions are taken over and removed. The key is kept by the system's
+  password store without asking you. Without a password store they stay plain as before.
 - macOS: after an update the new version takes the old Dock icon instead of showing up as a
   second app (from the update after next: the version doing the update must already have this).
 

@@ -46,6 +46,32 @@ pub const TABLE: &[(&str, &str)] = &[
     ("This database has no tables.", "Diese Datenbank hat keine Tabellen."),
     ("Reading the tables …", "Tabellen werden gelesen …"),
     ("Arrange", "Anordnen"),
+    (
+        "The key for your encrypted data is not available: history and saved queries are not shown or saved.",
+        "Der Schlüssel für deine verschlüsselten Daten ist nicht verfügbar: Verlauf und gespeicherte Abfragen werden weder angezeigt noch gespeichert.",
+    ),
+    (
+        "A file could not be decrypted and was set aside: {path}",
+        "Eine Datei ließ sich nicht entschlüsseln und wurde beiseitegelegt: {path}",
+    ),
+    (
+        "The key for your encrypted data is not available",
+        "Der Schlüssel für deine verschlüsselten Daten ist nicht verfügbar",
+    ),
+    (
+        "The existing file could not be read and is not overwritten",
+        "Die vorhandene Datei ließ sich nicht lesen und wird nicht überschrieben",
+    ),
+    (
+        "Saved state of {time}, updating …",
+        "Gespeicherter Stand von {time}, wird aktualisiert …",
+    ),
+    ("Saved state of {time}", "Gespeicherter Stand von {time}"),
+    ("Read an ER diagram", "ER-Diagramm lesen"),
+    (
+        "Keep the box positions of an ER diagram",
+        "Positionen eines ER-Diagramms merken",
+    ),
     ("Zoom out", "Verkleinern"),
     ("Zoom in", "Vergrößern"),
     ("Fit", "Einpassen"),

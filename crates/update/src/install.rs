@@ -35,10 +35,12 @@ pub const CONFIRM_ARG: &str = "--update-confirm";
 /// Started with this: the update did not work and the old version is back.
 pub const FAILED_ARG: &str = "--update-failed";
 /// Config files a new version must not be able to spoil.
-const CONFIG: [&str; 6] = [
+const CONFIG: [&str; 8] = [
     "connections.json",
     "queries.json",
     "history.json",
+    "queries.enc",
+    "history.enc",
     "settings.json",
     "vault.json",
     "known_hosts",

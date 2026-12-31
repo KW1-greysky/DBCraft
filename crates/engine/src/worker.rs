@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
-use dbcraft_core::{ConnConfig, Diagram, Limits, ObjectList, ObjectPath, Outcome, ServerInfo, TableInfo, Value};
+use dbcraft_core::{
+    ConnConfig, Diagram, DiagramData, Limits, ObjectList, ObjectPath, Outcome, ServerInfo, TableInfo, Value,
+};
 use dbcraft_driver::{CancelToken, Connection, DriverError, ErrorKind, SchemaChange, SshAccess};
 
 pub(crate) enum Job {
@@ -18,6 +20,7 @@ pub(crate) enum Job {
     /// Database, schema (empty = all).
     /// Database, schema (empty = all), most tables to read.
     Diagram(String, String, usize),
+    DiagramView(String, String),
     Ddl(ObjectPath),
     /// Statements run in order; the first error stops the rest and runs `on_error`
     /// (ROLLBACK for changes applied in one transaction).
@@ -55,6 +58,7 @@ pub(crate) enum Answer {
     Objects(ObjectList),
     Table(TableInfo),
     Diagram(Diagram),
+    DiagramView(DiagramData),
     Ddl(String),
     Statements(Vec<StmtResult>),
     Failed(DriverError),
@@ -297,6 +301,29 @@ fn diagram(conn: &mut dyn Connection, db: &str, schema: &str, limit: usize) -> d
     Ok(out)
 }
 
+/// The same tables as [`diagram`], but only what the ER diagram draws, read in bulk.
+fn diagram_view(conn: &mut dyn Connection, db: &str, schema: &str) -> dbcraft_driver::Result<DiagramData> {
+    let schemas = if schema.is_empty() {
+        conn.schemas(db)?
+    } else {
+        vec![schema.to_string()]
+    };
+    let mut out = DiagramData::default();
+    for schema in schemas {
+        let mut names: Vec<String> = conn
+            .objects(db, &schema)?
+            .tables
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let room = DIAGRAM_TABLES.saturating_sub(out.tables.len());
+        out.omitted += names.len().saturating_sub(room);
+        names.truncate(room);
+        out.tables.extend(conn.diagram_tables(db, &schema, &names)?);
+    }
+    Ok(out)
+}
+
 fn handle(conn: &mut dyn Connection, job: Job) -> Answer {
     let r = match job {
         Job::Databases => conn.databases().map(Answer::Databases),
@@ -304,6 +331,7 @@ fn handle(conn: &mut dyn Connection, job: Job) -> Answer {
         Job::Objects(db, schema) => conn.objects(&db, &schema).map(Answer::Objects),
         Job::Describe(p) => conn.describe(&p).map(Answer::Table),
         Job::Diagram(db, schema, limit) => diagram(conn, &db, &schema, limit).map(Answer::Diagram),
+        Job::DiagramView(db, schema) => diagram_view(conn, &db, &schema).map(Answer::DiagramView),
         Job::Ddl(p) => conn.ddl(&p).map(Answer::Ddl),
         Job::Change { change, statements } => {
             let t = Instant::now();

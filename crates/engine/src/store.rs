@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use dbcraft_core::ConnConfig;
 use serde::{Deserialize, Serialize};
 
-const SERVICE: &str = "DBCraft";
+pub(crate) const SERVICE: &str = "DBCraft";
 /// Largest config file we read.
 const MAX_FILE: u64 = 8 * 1024 * 1024;
 
@@ -118,18 +118,6 @@ pub struct SavedQuery {
 }
 
 #[derive(Serialize, Deserialize)]
-struct QueriesFile {
-    version: u32,
-    queries: Vec<SavedQuery>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct HistoryFile {
-    version: u32,
-    entries: Vec<crate::HistoryEntry>,
-}
-
-#[derive(Serialize, Deserialize)]
 struct ConnectionsFile {
     version: u32,
     connections: Vec<ConnConfig>,
@@ -174,42 +162,6 @@ impl Store {
         })
         .map_err(std::io::Error::other)?;
         write_private(&self.dir.join("connections.json"), text.as_bytes())
-    }
-
-    pub fn load_queries(&self) -> Vec<SavedQuery> {
-        read(&self.dir.join("queries.json"))
-            .and_then(|t| serde_json::from_str::<QueriesFile>(&t).ok())
-            .map(|f| f.queries)
-            .unwrap_or_default()
-    }
-
-    pub fn save_queries(&self, q: &[SavedQuery]) -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(&QueriesFile {
-            version: 1,
-            queries: q.to_vec(),
-        })
-        .map_err(std::io::Error::other)?;
-        write_private(&self.dir.join("queries.json"), text.as_bytes())
-    }
-
-    pub fn load_history(&self) -> Vec<crate::HistoryEntry> {
-        read(&self.dir.join("history.json"))
-            .and_then(|t| serde_json::from_str::<HistoryFile>(&t).ok())
-            .map(|f| f.entries)
-            .unwrap_or_default()
-    }
-
-    pub fn save_history(&self, entries: &[crate::HistoryEntry]) -> std::io::Result<()> {
-        let text = serde_json::to_string(&HistoryFile {
-            version: 1,
-            entries: entries.to_vec(),
-        })
-        .map_err(std::io::Error::other)?;
-        write_private(&self.dir.join("history.json"), text.as_bytes())
-    }
-
-    pub fn delete_history(&self) {
-        let _ = std::fs::remove_file(self.dir.join("history.json"));
     }
 
     pub fn load_settings(&self) -> Settings {

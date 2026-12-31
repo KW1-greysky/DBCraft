@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dbcraft_core::{
-    CheckInfo, ColumnInfo, ConnConfig, DbKind, ForeignKeyInfo, IndexInfo, Limits, ObjectList, ObjectPath, Outcome,
-    ResultSet, ServerInfo, TableInfo, TlsMode, Value,
+    CheckInfo, ColumnInfo, ConnConfig, DbKind, DiagramColumn, DiagramTable, ForeignKeyInfo, IndexInfo, Limits,
+    ObjectList, ObjectPath, Outcome, ResultSet, ServerInfo, TableInfo, TlsMode, Value,
 };
 use dbcraft_sql::{Dialect, quote_ident};
 use mysql_async::consts::{ColumnFlags, ColumnType};
@@ -688,6 +688,82 @@ impl Connection for MySqlConn {
             out.triggers.push(text(&r, 0));
         }
         Ok(out)
+    }
+
+    fn diagram_tables(&mut self, db: &str, schema: &str, names: &[String]) -> Result<Vec<DiagramTable>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = vec!["?"; names.len()].join(", ");
+        let params = |first: &[&str]| -> Vec<mysql_async::Value> {
+            first
+                .iter()
+                .copied()
+                .chain(names.iter().map(String::as_str))
+                .map(mysql_async::Value::from)
+                .collect()
+        };
+        let mut tables: Vec<DiagramTable> = names
+            .iter()
+            .map(|name| DiagramTable {
+                schema: schema.to_string(),
+                name: name.clone(),
+                ..Default::default()
+            })
+            .collect();
+        for r in self.rows(
+            &format!(
+                "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY \
+                 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME IN ({marks}) \
+                 ORDER BY TABLE_NAME, ORDINAL_POSITION"
+            ),
+            params(&[db]),
+        )? {
+            let table = text(&r, 0);
+            if let Some(t) = tables.iter_mut().find(|t| t.name == table) {
+                t.columns.push(DiagramColumn {
+                    name: text(&r, 1),
+                    ty: text(&r, 2),
+                    nullable: text(&r, 3) == "YES",
+                    pk: text(&r, 4) == "PRI",
+                });
+            }
+        }
+        // The schema as a constant on both sides: older servers are very slow otherwise.
+        for r in self.rows(
+            &format!(
+                "SELECT k.TABLE_NAME, k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, \
+                        k.REFERENCED_COLUMN_NAME, rc.DELETE_RULE, rc.UPDATE_RULE \
+                 FROM information_schema.KEY_COLUMN_USAGE k \
+                 JOIN information_schema.REFERENTIAL_CONSTRAINTS rc \
+                   ON rc.CONSTRAINT_SCHEMA = ? AND rc.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
+                  AND rc.TABLE_NAME = k.TABLE_NAME \
+                 WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME IN ({marks}) AND k.REFERENCED_TABLE_NAME IS NOT NULL \
+                 ORDER BY k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION"
+            ),
+            params(&[db, db]),
+        )? {
+            let (table, name) = (text(&r, 0), text(&r, 1));
+            let Some(t) = tables.iter_mut().find(|t| t.name == table) else {
+                continue;
+            };
+            match t.foreign_keys.iter_mut().find(|f| f.name == name) {
+                Some(f) => {
+                    f.columns.push(text(&r, 2));
+                    f.ref_columns.push(text(&r, 4));
+                }
+                None => t.foreign_keys.push(ForeignKeyInfo {
+                    name,
+                    columns: vec![text(&r, 2)],
+                    ref_table: text(&r, 3),
+                    ref_columns: vec![text(&r, 4)],
+                    on_delete: text(&r, 5),
+                    on_update: text(&r, 6),
+                    ref_schema: String::new(),
+                }),
+            }
+        }
+        Ok(tables)
     }
 
     fn describe(&mut self, path: &ObjectPath) -> Result<TableInfo> {

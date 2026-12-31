@@ -69,24 +69,49 @@ pub enum Tab {
     DataSync(Box<crate::datasync::DataSyncTab>),
 }
 
+/// A diagram that comes back into view after this long is read again.
+pub(crate) const DIAGRAM_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The ER diagram of a database (`schema` empty = all its schemas).
 pub struct DiagramTab {
     pub conn: ConnId,
     pub db: String,
     pub schema: String,
     pub req: Option<u64>,
-    pub data: Option<std::sync::Arc<dbcraft_core::Diagram>>,
+    pub data: Option<std::sync::Arc<dbcraft_core::DiagramData>>,
     pub error: Option<String>,
     pub view: Option<crate::diagram::View>,
+    /// Set while `data` is the kept state and not yet read again: when it was read.
+    pub kept: Option<String>,
+    /// Read again as soon as possible.
+    pub wanted: bool,
+    /// When and after how many structure changes the server was last asked.
+    pub asked: Option<(std::time::Instant, u64)>,
+    /// The frame the tab was last on screen.
+    pub seen: u64,
 }
 
 impl DiagramTab {
-    /// Read the tables again.
+    pub fn new(conn: ConnId, db: &str, schema: &str) -> Self {
+        Self {
+            conn,
+            db: db.to_string(),
+            schema: schema.to_string(),
+            req: None,
+            data: None,
+            error: None,
+            view: None,
+            kept: None,
+            wanted: true,
+            asked: None,
+            seen: 0,
+        }
+    }
+
+    /// Read the tables again; what is on screen stays until the answer is there.
     pub fn reload(&mut self) {
-        self.data = None;
         self.error = None;
-        self.view = None;
-        self.req = None;
+        self.wanted = true;
     }
 }
 
@@ -1171,6 +1196,8 @@ pub struct App {
     pub theme: ThemeMode,
     pub lang: Lang,
     pub custom_frame: bool,
+    /// Counts the passes of [`App::update`].
+    pub(crate) frame_count: u64,
     /// The system's menu bar shows the menus (macOS).
     pub native_menu: bool,
     pub expanded: HashSet<String>,
@@ -1372,6 +1399,7 @@ impl App {
             theme,
             lang,
             custom_frame: true,
+            frame_count: 0,
             native_menu: false,
             expanded: HashSet::new(),
             tree_sel: None,
@@ -2041,15 +2069,7 @@ impl App {
             self.active = i;
             return;
         }
-        self.tabs.push(Tab::Diagram(DiagramTab {
-            conn,
-            db: db.to_string(),
-            schema: schema.to_string(),
-            req: None,
-            data: None,
-            error: None,
-            view: None,
-        }));
+        self.tabs.push(Tab::Diagram(DiagramTab::new(conn, db, schema)));
         self.active = self.tabs.len() - 1;
     }
 

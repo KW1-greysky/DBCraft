@@ -4,7 +4,9 @@
 
 use std::time::{Duration, Instant};
 
-use dbcraft_core::{ConnConfig, DbKind, Limits, ObjectPath, Outcome, ResultSet, TableDesign, TlsMode, Value};
+use dbcraft_core::{
+    ConnConfig, DbKind, DiagramTable, Limits, ObjectPath, Outcome, ResultSet, TableDesign, TlsMode, Value,
+};
 use dbcraft_sql::Dialect;
 
 use crate::mssql::MsSqlConn;
@@ -587,5 +589,40 @@ fn mssql_tree_and_describe() -> T {
     assert!(ddl.contains("IDENTITY(1,1)"), "{ddl}");
     run(&mut c, "DROP TABLE dbc_child", &[])?;
     run(&mut c, "DROP TABLE dbc_parent", &[])?;
+    Ok(())
+}
+
+/// The bulk read of the ER diagram says the same as reading table by table.
+#[test]
+fn mssql_reads_the_diagram_like_table_by_table() -> T {
+    let (cfg, pass) = need_server!();
+    let mut c = open(&cfg, &pass)?;
+    let names: Vec<String> = ["erd_line", "erd_order", "erd_bare"].map(String::from).to_vec();
+    let drop = |c: &mut MsSqlConn| -> T {
+        for name in ["erd_line", "erd_order", "erd_bare"] {
+            run(c, &format!("DROP TABLE IF EXISTS {name}"), &[])?;
+        }
+        Ok(())
+    };
+    drop(&mut c)?;
+    for sql in [
+        "CREATE TABLE erd_order (shop int NOT NULL, no int NOT NULL, note varchar(40) NULL, PRIMARY KEY (shop, no))",
+        "CREATE TABLE erd_line (id int NOT NULL PRIMARY KEY, shop int NOT NULL, no int NOT NULL, \
+         price decimal(10,2) NULL, parent int NULL, \
+         CONSTRAINT erd_line_order FOREIGN KEY (shop, no) REFERENCES erd_order (shop, no) ON DELETE CASCADE, \
+         CONSTRAINT erd_line_self FOREIGN KEY (parent) REFERENCES erd_line (id))",
+        "CREATE TABLE erd_bare (x int NULL)",
+    ] {
+        run(&mut c, sql, &[])?;
+    }
+    let bulk = c.diagram_tables(DB, "dbo", &names).map_err(|e| e.message)?;
+    let mut single = Vec::new();
+    for name in &names {
+        let path = ObjectPath::new(DB, "dbo", name);
+        single.push(DiagramTable::from(c.describe(&path).map_err(|e| e.message)?));
+    }
+    drop(&mut c)?;
+    assert_eq!(bulk, single);
+    assert_eq!(bulk.first().map(|t| t.foreign_keys.len()), Some(2));
     Ok(())
 }

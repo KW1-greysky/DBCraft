@@ -1,9 +1,10 @@
 //! Entity relationship diagram: the tables of a database as boxes, foreign keys as lines.
-//! Read only; positions live as long as the tab.
+//! Read only; the last state and the box positions are kept (see `engine::diagram_cache`).
 
 use std::sync::Arc;
 
-use dbcraft_core::{Diagram, ForeignKeyInfo, TableInfo};
+use dbcraft_core::{DiagramData, DiagramTable, ForeignKeyInfo};
+use dbcraft_engine::diagram_cache::Place;
 use dbcraft_i18n::{tr, trf};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Id, Key, Margin, Modifiers, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
@@ -33,10 +34,12 @@ pub struct View {
     pub selected: Option<usize>,
     /// Fit everything into the canvas in the next frame.
     pub fit: bool,
+    /// The user moved a box: positions are worth keeping.
+    pub placed: bool,
 }
 
 impl View {
-    pub fn new(d: &Diagram) -> Self {
+    pub fn new(d: &DiagramData) -> Self {
         let sizes: Vec<Vec2> = d.tables.iter().map(box_size).collect();
         let edges: Vec<(usize, usize)> = links(d).map(|(child, parent, _)| (child, parent)).collect();
         let mut boxes: Vec<Rect> = arrange(&sizes, &edges)
@@ -64,7 +67,60 @@ impl View {
             zoom: 1.0,
             selected: None,
             fit: true,
+            placed: false,
         }
+    }
+
+    /// Put boxes where they were; tables without a kept position go below them.
+    pub fn place(&mut self, d: &DiagramData, places: &[Place]) {
+        if places.is_empty() {
+            return;
+        }
+        let find = |t: &DiagramTable| places.iter().find(|p| p.schema == t.schema && p.table == t.name);
+        let mut bottom = f32::MIN;
+        for (table, b) in d.tables.iter().zip(&mut self.boxes) {
+            if let Some(p) = find(table) {
+                *b = Rect::from_min_size(pos2(p.x, p.y), b.size());
+                bottom = bottom.max(b.bottom());
+                self.placed = true;
+            }
+        }
+        if !self.placed {
+            return;
+        }
+        let mut x = 0.0;
+        for (table, b) in d.tables.iter().zip(&mut self.boxes) {
+            if find(table).is_none() {
+                *b = Rect::from_min_size(pos2(x, bottom + GAP_Y), b.size());
+                x += b.width() + GAP_Y;
+            }
+        }
+    }
+
+    /// Take over what the user sees from the view of an older state.
+    pub fn keep(&mut self, d: &DiagramData, old: &DiagramData, before: &View) {
+        if before.placed {
+            self.place(d, &before.places(old));
+        }
+        (self.pan, self.zoom, self.fit) = (before.pan, before.zoom, before.fit);
+        self.selected = before.selected.and_then(|i| old.tables.get(i)).and_then(|was| {
+            d.tables
+                .iter()
+                .position(|t| t.schema == was.schema && t.name == was.name)
+        });
+    }
+
+    fn places(&self, d: &DiagramData) -> Vec<Place> {
+        d.tables
+            .iter()
+            .zip(&self.boxes)
+            .map(|(t, b)| Place {
+                schema: t.schema.clone(),
+                table: t.name.clone(),
+                x: b.min.x,
+                y: b.min.y,
+            })
+            .collect()
     }
 
     fn scale(&self) -> f32 {
@@ -111,9 +167,9 @@ impl View {
     }
 }
 
-fn box_size(t: &TableInfo) -> Vec2 {
+fn box_size(t: &DiagramTable) -> Vec2 {
     let chars = |s: &str| s.chars().count() as f32;
-    let name = chars(&t.path.table) * 8.5 + 48.0;
+    let name = chars(&t.name) * 8.5 + 48.0;
     let columns = t
         .columns
         .iter()
@@ -127,18 +183,18 @@ fn box_size(t: &TableInfo) -> Vec2 {
 }
 
 /// Foreign keys between tables of the diagram: (table, referenced table, key).
-fn links(d: &Diagram) -> impl Iterator<Item = (usize, usize, &ForeignKeyInfo)> {
+fn links(d: &DiagramData) -> impl Iterator<Item = (usize, usize, &ForeignKeyInfo)> {
     d.tables.iter().enumerate().flat_map(move |(i, t)| {
         t.foreign_keys.iter().filter_map(move |fk| {
             let schema = if fk.ref_schema.is_empty() {
-                &t.path.schema
+                &t.schema
             } else {
                 &fk.ref_schema
             };
             let parent = d
                 .tables
                 .iter()
-                .position(|p| p.path.schema == *schema && p.path.table.eq_ignore_ascii_case(&fk.ref_table))?;
+                .position(|p| p.schema == *schema && p.name.eq_ignore_ascii_case(&fk.ref_table))?;
             Some((i, parent, fk))
         })
     })
@@ -249,6 +305,7 @@ enum Action {
     Open(ObjRef),
     Design(ObjRef),
     Arrange,
+    Moved,
     Reload,
 }
 
@@ -275,6 +332,7 @@ pub fn diagram_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
                 tab: i,
                 conn: d.conn,
                 data: &data,
+                db: &d.db,
                 keys,
             };
             canvas(ui, t, &c, view, &mut action);
@@ -299,7 +357,9 @@ pub fn diagram_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
             if let Some(Tab::Diagram(d)) = app.tabs.get_mut(i) {
                 d.view = d.data.as_deref().map(View::new);
             }
+            keep_places(app, i);
         }
+        Some(Action::Moved) => keep_places(app, i),
         Some(Action::Reload) => {
             if let Some(Tab::Diagram(d)) = app.tabs.get_mut(i) {
                 d.reload();
@@ -307,6 +367,30 @@ pub fn diagram_tab(app: &mut App, ui: &mut Ui, t: &Tokens) {
         }
         None => {}
     }
+}
+
+/// Hand the box positions to the engine; an arranged diagram keeps none.
+fn keep_places(app: &mut App, tab: usize) {
+    let Some(Tab::Diagram(d)) = app.tabs.get(tab) else {
+        return;
+    };
+    let (Some(data), Some(view)) = (&d.data, &d.view) else {
+        return;
+    };
+    let places = if view.placed { view.places(data) } else { Vec::new() };
+    let params = serde_json::json!({"conn": d.conn, "db": d.db, "schema": d.schema, "places": places});
+    if let Err(e) = app.s.execute("diagram.layout", &params)
+        && let Some(Tab::Diagram(d)) = app.tabs.get_mut(tab)
+    {
+        d.error = Some(e.0);
+    }
+}
+
+/// When a kept diagram was read, in local time.
+pub(crate) fn read_at(at: jiff::Timestamp) -> String {
+    at.to_zoned_datetime(jiff::tz::TimeZone::system())
+        .strftime("%Y-%m-%d %H:%M")
+        .to_string()
 }
 
 fn toolbar(ui: &mut Ui, t: &Tokens, d: &mut DiagramTab, action: &mut Option<Action>) {
@@ -346,6 +430,17 @@ fn toolbar(ui: &mut Ui, t: &Tokens, d: &mut DiagramTab, action: &mut Option<Acti
                 };
                 ui.label(widgets::muted(t, text).size(12.0));
             }
+            if let Some(time) = &d.kept {
+                ui.add_space(12.0);
+                if d.req.is_some() {
+                    ui.spinner();
+                    let text = trf("Saved state of {time}, updating …", &[("time", time)]);
+                    ui.label(widgets::muted(t, text).size(12.0));
+                } else {
+                    let text = trf("Saved state of {time}", &[("time", time)]);
+                    ui.label(widgets::muted(t, text).size(12.0));
+                }
+            }
         });
     });
 }
@@ -353,13 +448,20 @@ fn toolbar(ui: &mut Ui, t: &Tokens, d: &mut DiagramTab, action: &mut Option<Acti
 struct Canvas<'a> {
     tab: usize,
     conn: dbcraft_core::ConnId,
-    data: &'a Arc<Diagram>,
+    data: &'a Arc<DiagramData>,
+    db: &'a str,
     /// Arrow and zoom keys are free.
     keys: bool,
 }
 
 fn canvas(ui: &mut Ui, t: &Tokens, c: &Canvas<'_>, view: &mut View, action: &mut Option<Action>) {
-    let Canvas { tab, conn, data, keys } = *c;
+    let Canvas {
+        tab,
+        conn,
+        data,
+        db,
+        keys,
+    } = *c;
     let canvas = ui.available_rect_before_wrap();
     ui.allocate_rect(canvas, Sense::hover());
     let mut ui = ui.new_child(UiBuilder::new().max_rect(canvas));
@@ -421,9 +523,10 @@ fn canvas(ui: &mut Ui, t: &Tokens, c: &Canvas<'_>, view: &mut View, action: &mut
             continue;
         };
         let r = screen(world);
-        let id = Id::unique(("erd_box", tab, n));
+        // By name: a drag goes on with the same table when a new state arrives.
+        let id = Id::unique(("erd_box", tab, &table.schema, &table.name));
         let resp = ui.interact(r, id, Sense::click_and_drag());
-        let name = &table.path.table;
+        let name = &table.name;
         resp.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Button, true, trf("Table {name}", &[("name", name)]))
         });
@@ -431,6 +534,10 @@ fn canvas(ui: &mut Ui, t: &Tokens, c: &Canvas<'_>, view: &mut View, action: &mut
             && let Some(b) = view.boxes.get_mut(n)
         {
             *b = b.translate(resp.drag_delta() / z);
+            view.placed = true;
+        }
+        if resp.drag_stopped() {
+            *action = Some(Action::Moved);
         }
         if resp.clicked() || resp.drag_started() {
             view.selected = Some(n);
@@ -442,7 +549,7 @@ fn canvas(ui: &mut Ui, t: &Tokens, c: &Canvas<'_>, view: &mut View, action: &mut
                 view.pan += canvas.center() - r.center();
             }
         }
-        let obj = ObjRef::new(conn, &table.path.db, &table.path.schema, name);
+        let obj = ObjRef::new(conn, db, &table.schema, name);
         let enter = resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if resp.double_clicked() || enter {
             *action = Some(Action::Open(obj.clone()));
@@ -466,7 +573,7 @@ fn canvas(ui: &mut Ui, t: &Tokens, c: &Canvas<'_>, view: &mut View, action: &mut
 }
 
 /// Height of a column's row inside its box, from the top (diagram units).
-fn row_y(table: &TableInfo, column: Option<&String>) -> f32 {
+fn row_y(table: &DiagramTable, column: Option<&String>) -> f32 {
     let at = column.and_then(|c| table.columns.iter().position(|col| col.name.eq_ignore_ascii_case(c)));
     match at {
         Some(i) if i < MAX_ROWS => HEADER_H + i as f32 * ROW_H + ROW_H / 2.0,
@@ -477,7 +584,7 @@ fn row_y(table: &TableInfo, column: Option<&String>) -> f32 {
 
 /// One line per foreign key: a fork at the referencing column (many), a bar at the referenced
 /// one (one). Lines of the selected table stand out.
-fn lines(ui: &Ui, t: &Tokens, data: &Diagram, view: &View, screen: &dyn Fn(Rect) -> Rect, z: f32) {
+fn lines(ui: &Ui, t: &Tokens, data: &DiagramData, view: &View, screen: &dyn Fn(Rect) -> Rect, z: f32) {
     for (child, parent, fk) in links(data) {
         let (Some(cb), Some(pb), Some(ct), Some(pt)) = (
             view.boxes.get(child).copied(),
@@ -526,7 +633,7 @@ fn lines(ui: &Ui, t: &Tokens, data: &Diagram, view: &View, screen: &dyn Fn(Rect)
     }
 }
 
-fn table_box(ui: &Ui, t: &Tokens, table: &TableInfo, r: Rect, z: f32, marked: bool) {
+fn table_box(ui: &Ui, t: &Tokens, table: &DiagramTable, r: Rect, z: f32, marked: bool) {
     let painter = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()).expand(2.0));
     let round = CornerRadius::same(6);
     painter.rect_filled(r, round, t.surface);
@@ -550,7 +657,7 @@ fn table_box(ui: &Ui, t: &Tokens, table: &TableInfo, r: Rect, z: f32, marked: bo
     painter.text(
         head.left_center() + vec2(10.0 * z, 0.0),
         Align2::LEFT_CENTER,
-        &table.path.table,
+        &table.name,
         FontId::proportional(13.5 * z),
         t.text,
     );
@@ -635,5 +742,36 @@ mod tests {
         }
         let x = |i: usize| pos.get(i).map_or(0.0, |p| p.x);
         assert!(x(0) < x(1) && x(1) < x(2) && x(0) < x(3));
+    }
+
+    fn table(name: &str) -> DiagramTable {
+        DiagramTable {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_new_state_keeps_moved_boxes_and_the_selection() {
+        let old = DiagramData {
+            tables: vec![table("a"), table("b")],
+            omitted: 0,
+        };
+        let mut before = View::new(&old);
+        if let Some(b) = before.boxes.get_mut(1) {
+            *b = Rect::from_min_size(pos2(500.0, 300.0), b.size());
+        }
+        (before.placed, before.selected) = (true, Some(1));
+        // A table appears in front and one goes.
+        let new = DiagramData {
+            tables: vec![table("new"), table("b")],
+            omitted: 0,
+        };
+        let mut view = View::new(&new);
+        view.keep(&new, &old, &before);
+        let at = |i: usize| view.boxes.get(i).map(|b| b.min);
+        assert_eq!(at(1), Some(pos2(500.0, 300.0)));
+        assert!(at(0).is_some_and(|p| p.y > 300.0), "new tables go below: {:?}", at(0));
+        assert_eq!(view.selected, Some(1));
     }
 }

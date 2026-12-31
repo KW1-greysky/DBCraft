@@ -1,15 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-31)
 
-- ER diagram: loads with a few queries for the whole database instead of several per table. It
-  shows its last state at once and updates it if the database changed; moved boxes stay where
-  you put them. The kept state is encrypted.
-- Query history and saved queries are now stored encrypted (`history.enc`, `queries.enc`); the
-  plain files of earlier versions are taken over and removed. The key is kept by the system's
-  password store without asking you. Without a password store they stay plain as before.
-- macOS: after an update the new version takes the old Dock icon instead of showing up as a
-  second app (from the update after next: the version doing the update must already have this).
+- **ER diagram:** loads much more directly (a few queries for the whole database instead of several per
+  table), shows its last state at once and updates it when the database changed. Moved boxes stay where
+  you put them.
+- **Encrypted local data:** query history, saved queries and the kept diagrams are stored encrypted.
+  Existing files are taken over automatically. The key is kept by the system's password store without
+  asking you. Going back to 0.4.0 or older afterwards shows history and saved queries as empty; nothing
+  is lost, 0.5.0 reads them again. Without a password store they stay unencrypted as before.
+- macOS: after an update the new version no longer shows up as a second app in the Dock. This takes
+  effect from the update after this one.
 
 ## 0.4.0 (2026-12-30)
 

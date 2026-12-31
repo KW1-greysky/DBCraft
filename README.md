@@ -11,7 +11,7 @@ can use it from the command line.
   <img alt="DBCraft: the connection tree on the left with tables, views and routines, a data tab with the orders table on the right" src="docs/images/main-en-light.png">
 </picture>
 
-> **Status: early releases (0.4.0).** The features listed here are built and tested against real MariaDB
+> **Status: early releases (0.5.0).** The features listed here are built and tested against real MariaDB
 > and SQL Server servers, and with real SQLite database files. Agents can only read: see the [MCP server](docs/MCP.md) and the
 > [control port](docs/CONTROL.md). What changed: [CHANGELOG](CHANGELOG.md).
 
@@ -76,6 +76,9 @@ every signature. Versions before 0.3.0 have to be replaced by hand once.
   attention).
 - **Explain**, query **history** (searchable; statements with passwords are left out), **saved queries**, auto-commit or manual transactions with
   a visible "transaction open" state.
+- History and saved queries are **encrypted on disk**. The system's password store keeps the key, without
+  asking you; on macOS this protects copies and backups, not against programs running as your user. Without
+  a password store they stay plain.
 
 <img alt="SQL editor with two statements and their results in tabs below" src="docs/images/query-en-light.png">
 
@@ -121,7 +124,8 @@ them into the target.
 Right-click a database or schema → **ER diagram**: every table with its columns and keys, foreign keys
 as lines. Referenced tables are placed to the left; drag boxes, scroll, and zoom with Ctrl/⌘ + wheel or
 a pinch (+, −, 0 on the keyboard). A double-click opens the table. It reads at most 200 tables and
-changes nothing; positions are not saved yet.
+changes nothing in the database. The last state and the positions of moved boxes are kept, encrypted like
+the history, so a diagram shows at once and is updated when the database changed.
 
 <img alt="ER diagram of the shop database: customers, orders, order items and products linked by their foreign keys" src="docs/images/erd-en-light.png">
 

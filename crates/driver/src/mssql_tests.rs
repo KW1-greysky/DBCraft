@@ -598,13 +598,16 @@ fn mssql_reads_the_diagram_like_table_by_table() -> T {
     let (cfg, pass) = need_server!();
     let mut c = open(&cfg, &pass)?;
     let names: Vec<String> = ["erd_line", "erd_order", "erd_bare"].map(String::from).to_vec();
-    let drop = |c: &mut MsSqlConn| -> T {
-        for name in ["erd_line", "erd_order", "erd_bare"] {
-            run(c, &format!("DROP TABLE IF EXISTS {name}"), &[])?;
-        }
-        Ok(())
+    // A database of its own: other tests list the tables of the shared one while this runs.
+    let db = "dbcraft_dump_erd";
+    let exec = |c: &mut MsSqlConn, in_db: &str, sql: &str| -> T {
+        c.execute(in_db, sql, &[], &Limits::default(), &CancelToken::new())
+            .map(|_| ())
+            .map_err(|e| format!("{sql}: {}", e.message))
     };
-    drop(&mut c)?;
+    let home = DB;
+    exec(&mut c, home, &format!("DROP DATABASE IF EXISTS {db}"))?;
+    exec(&mut c, home, &format!("CREATE DATABASE {db}"))?;
     for sql in [
         "CREATE TABLE erd_order (shop int NOT NULL, no int NOT NULL, note varchar(40) NULL, PRIMARY KEY (shop, no))",
         "CREATE TABLE erd_line (id int NOT NULL PRIMARY KEY, shop int NOT NULL, no int NOT NULL, \
@@ -613,15 +616,15 @@ fn mssql_reads_the_diagram_like_table_by_table() -> T {
          CONSTRAINT erd_line_self FOREIGN KEY (parent) REFERENCES erd_line (id))",
         "CREATE TABLE erd_bare (x int NULL)",
     ] {
-        run(&mut c, sql, &[])?;
+        exec(&mut c, db, sql)?;
     }
-    let bulk = c.diagram_tables(DB, "dbo", &names).map_err(|e| e.message)?;
+    let bulk = c.diagram_tables(db, "dbo", &names).map_err(|e| e.message)?;
     let mut single = Vec::new();
     for name in &names {
-        let path = ObjectPath::new(DB, "dbo", name);
+        let path = ObjectPath::new(db, "dbo", name);
         single.push(DiagramTable::from(c.describe(&path).map_err(|e| e.message)?));
     }
-    drop(&mut c)?;
+    exec(&mut c, home, &format!("DROP DATABASE {db}"))?;
     assert_eq!(bulk, single);
     assert_eq!(bulk.first().map(|t| t.foreign_keys.len()), Some(2));
     Ok(())

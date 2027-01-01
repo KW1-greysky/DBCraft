@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Render every clickdummy scene in light and dark mode to docs/screenshots/.
+# README images: docs/images (scaled to 1440 px; the first one joined with script/split-theme.swift).
 # SCENES="main query" THEMES=dark LANG_UI=en script/screenshots.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."

@@ -6,10 +6,7 @@ Ctrl+Enter. It changes nothing on a server before it has shown you the SQL, and 
 databases with extra care. Everything the interface can do is also a command, so scripts and AI agents
 can use it from the command line.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/main-en-dark.png">
-  <img alt="DBCraft: the connection tree on the left with tables, views and routines, a data tab with the orders table on the right" src="docs/images/main-en-light.png">
-</picture>
+<img alt="DBCraft in light and dark mode, split diagonally: the connection tree on the left, a data tab with the orders table on the right" src="docs/images/main-en-split.png">
 
 > **Status: early releases (0.5.0).** The features listed here are built and tested against real MariaDB
 > and SQL Server servers, and with real SQLite database files. Agents can only read: see the [MCP server](docs/MCP.md) and the
@@ -56,6 +53,8 @@ every signature. Versions before 0.3.0 have to be replaced by hand once.
 - **Reconnect:** a lost connection is reported and opened again. A transaction that was open is never
   repeated silently.
 
+<img alt="The dialog for a new connection: type, host, user, password, database, folder and colour, with tabs for TLS, SSH tunnel and agents" src="docs/images/connect-en-light.png">
+
 ### Browse and edit data
 - Tree: connections → databases → (schemas) → tables, views, procedures, functions, triggers. Loaded
   on demand, with a filter.
@@ -66,6 +65,8 @@ every signature. Versions before 0.3.0 have to be replaced by hand once.
 - **Value editor** for long text and JSON. Cells can be **saved to a file** or **loaded from a file**
   (BLOBs and text, up to 64 MB).
 - Copy rows as TSV, CSV, JSON or INSERT statements.
+
+<img alt="Changed cells are marked in the data grid, and a dialog lists the four SQL statements before they run in one transaction" src="docs/images/edits-en-light.png">
 
 ### SQL editor
 - One server connection per tab, with your choice of database. Syntax highlighting for the MySQL,
@@ -81,6 +82,8 @@ every signature. Versions before 0.3.0 have to be replaced by hand once.
   a password store they stay plain.
 
 <img alt="SQL editor with two statements and their results in tabs below" src="docs/images/query-en-light.png">
+
+<img alt="A query tab with two results, and below it the searchable history with connection, statement, duration and rows" src="docs/images/history-en-light.png">
 
 ### Table designer
 - Columns, indexes, foreign keys and checks, for new and existing tables.
@@ -105,6 +108,8 @@ MySQL/MariaDB or SQL Server, and bring the target up to the source.
 - Not compared: views, routines, triggers, column order, table engine and character set. A renamed column
   shows as one removed and one added. New MySQL tables get utf8mb4. SQLite is not supported yet.
 
+<img alt="Compare structure: staging as source and production as target, the differing tables on the left, columns, index and foreign key with warnings and the ALTER statements on the right" src="docs/images/compare-en-light.png">
+
 ### Compare data
 File → **Compare data…**: compare the rows of two MySQL/MariaDB or two SQL Server databases and bring
 them into the target.
@@ -119,6 +124,8 @@ them into the target.
 - Not copied safely, so left out and marked: `xml`, geometry, `sql_variant` and similar types. Tables with
   data masking, row-level security, `INSTEAD OF` triggers or without InnoDB are not written.
 - Triggers of the target run. Foreign keys or triggers the login cannot see are not taken into account.
+
+<img alt="Compare data: rows to insert, update and delete per table; deletions are not ticked" src="docs/images/datasync-en-light.png">
 
 ### ER diagram
 Right-click a database or schema → **ER diagram**: every table with its columns and keys, foreign keys
@@ -161,6 +168,8 @@ be cancelled and do not block the rest of the app.
 - Command palette (Ctrl+K), keyboard operation, and text contrast of at least 4.5:1. Colour is never the
   only signal.
 - A log of every statement sent, with secrets redacted.
+
+<img alt="The command palette finds the tables orders and order_items after typing ord" src="docs/images/palette-en-light.png">
 
 ## Keyboard
 

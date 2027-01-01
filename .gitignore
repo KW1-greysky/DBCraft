@@ -26,3 +26,4 @@ connections.json
 settings.json
 *.sql.gz
 /dumps/
+/_site/

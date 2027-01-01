@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://dbcraft.maximilian-franz.de/sitemap.xml

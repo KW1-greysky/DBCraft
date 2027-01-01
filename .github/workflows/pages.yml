@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   deploy:
-    # Off until the imprint is filled in and the owner sets the repository variable.
+    # Off until the owner sets the repository variable.
     if: vars.PAGES_ENABLED == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -33,7 +33,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
-          VERSION="$VERSION" PUBLISH=1 python3 site/build.py
+          VERSION="$VERSION" python3 site/build.py
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:

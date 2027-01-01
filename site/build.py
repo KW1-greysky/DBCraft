@@ -2,7 +2,7 @@
 """Build the website into _site/ (English at /, German at /de/). No dependencies.
 
 python3 site/build.py                 local preview
-VERSION=0.5.0 PUBLISH=1 python3 ...   for publishing: refuses to build while placeholders are left
+VERSION=0.5.0 python3 ...            for publishing: the released version
 """
 
 import html
@@ -22,10 +22,6 @@ VERSION = os.environ.get("VERSION", "").removeprefix("v") or re.search(
 ).group(1)
 if not re.fullmatch(r"\d+\.\d+\.\d+", VERSION):
     sys.exit(f"not a release version: {VERSION!r}")
-
-# The operator fills these in; the site is not published while one is missing.
-IMPRINT = {"name": "", "street": "", "city": "", "email": ""}
-
 
 SITE = "https://dbcraft.maximilian-franz.de/"
 ICONS = {
@@ -110,8 +106,6 @@ def page(lang, up, name, title, body):
 <a href="{REPO}/releases">Releases</a>
 <a href="{REPO}/blob/main/CHANGELOG.md">{t('Changes', 'Änderungen')}</a>
 <a href="{REPO}/issues">{t('Report a problem', 'Problem melden')}</a>
-<a href="imprint.html">{t('Imprint', 'Impressum')}</a>
-<a href="privacy.html">{t('Privacy', 'Datenschutz')}</a>
 {switch}
 </nav>
 </div></footer>
@@ -308,29 +302,7 @@ def home(lang, up):
     return title, body
 
 
-def legal(lang, which):
-    t = lambda en, de: text(lang, en, de)
-    who = {k: html.escape(v) if v else f'<mark>[{k}]</mark>' for k, v in IMPRINT.items()}
-    address = f"<p>{who['name']}<br>{who['street']}<br>{who['city']}<br>{who['email']}</p>"
-    if which == "imprint":
-        head = t("Imprint", "Impressum")
-        body = f"<p>{t('Responsible for this website:', 'Verantwortlich für diese Website:')}</p>{address}"
-    else:
-        head = t("Privacy", "Datenschutz")
-        body = f"""<p>{t('Responsible:', 'Verantwortlich:')}</p>{address}
-<p>{t('This website sets no cookies, runs no analytics and loads nothing from other servers.',
-      'Diese Website setzt keine Cookies, misst nichts und lädt nichts von fremden Servern.')}</p>
-<p>{t('It is hosted on GitHub Pages (GitHub, Inc., USA). GitHub receives your IP address and technical request data when you open a page, to deliver it and keep the service secure (Art. 6(1)(f) GDPR). Downloads and links to GitHub are subject to GitHub’s own privacy statement:',
-      'Sie liegt bei GitHub Pages (GitHub, Inc., USA). Beim Aufruf erhält GitHub deine IP-Adresse und technische Anfragedaten, um die Seite auszuliefern und den Dienst zu schützen (Art. 6 Abs. 1 lit. f DSGVO). Für Downloads und Links zu GitHub gilt die Datenschutzerklärung von GitHub:')}
-<a href="https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement">GitHub Privacy Statement</a></p>
-<p>{t('You may ask for access, correction or deletion of your data, object to the processing, and complain to a data protection authority.',
-      'Du kannst Auskunft, Berichtigung oder Löschung verlangen, der Verarbeitung widersprechen und dich bei einer Datenschutzbehörde beschweren.')}</p>"""
-    return f"{head} – DBCraft", f'<article class="legal wrap"><h1>{head}</h1>{body}</article>'
-
-
 def main():
-    if os.environ.get("PUBLISH") and not all(IMPRINT.values()):
-        sys.exit("imprint is incomplete: not publishing")
     shutil.rmtree(OUT, ignore_errors=True)
     shutil.copytree(HERE / "img", OUT / "img")
     for name in ("style.css", "site.js", "CNAME", "404.html", "robots.txt", "sitemap.xml"):
@@ -339,9 +311,6 @@ def main():
         folder.mkdir(exist_ok=True)
         title, body = home(lang, up)
         (folder / "index.html").write_text(page(lang, up, "index", title, body))
-        for which in ("imprint", "privacy"):
-            title, body = legal(lang, which)
-            (folder / f"{which}.html").write_text(page(lang, up, which, title, body))
     print(f"built {OUT} for {VERSION}")
 
 

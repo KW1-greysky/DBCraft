@@ -197,5 +197,3 @@ footer a { color: var(--muted); }
 .large::backdrop { background: rgb(0 0 0 / .8); }
 .large button { cursor: zoom-out; }
 .large img { max-width: 96vw; max-height: 94vh; width: auto; }
-
-.legal { padding-block: 3rem 4rem; max-width: 50rem; }
